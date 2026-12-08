@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { ipc, LANG_LABELS, LANG_SHORT, LANG_ZH_HINT } from "../shared/ipc";
 import { OverlayText } from "../shared/OverlayText";
@@ -537,6 +537,8 @@ export function SettingsApp() {
   ];
   const activeProviderLabel =
     providerMeta.find((p) => p.id === config.activeProvider)?.label ?? "DeepL";
+  const selectedProviderMeta =
+    providerMeta.find((p) => p.id === selectedProvider) ?? providerMeta[0];
 
   return (
     <div
@@ -808,8 +810,20 @@ export function SettingsApp() {
           </div>
         </header>
 
-        <div className="flex-1 overflow-y-auto px-6 py-5 select-text">
-          <div className="max-w-2xl mx-auto space-y-4">
+        <OverlayScrollArea
+          resetKey={`${tab}:${selectedProvider}`}
+          isDark={guiIsDark}
+          contentClassName={
+            tab === "appearance" ? "px-6 py-3 select-text" : "px-6 py-4 select-text"
+          }
+        >
+          <div
+            className={
+              tab === "appearance"
+                ? "max-w-2xl mx-auto space-y-2.5"
+                : "max-w-2xl mx-auto space-y-3.5"
+            }
+          >
             {tab === "providers" && (
               <>
                 <div className="grid grid-cols-3 gap-2.5">
@@ -924,6 +938,7 @@ export function SettingsApp() {
                     <FlatRow
                       label="自定义端点"
                       hint="可选，留空走官方地址"
+                      last
                       c={c}
                     >
                       <input
@@ -949,16 +964,6 @@ export function SettingsApp() {
                         }}
                       />
                     </FlatRow>
-                    <TestRow
-                      testing={testingProvider === "deepl"}
-                      applying={applyingProvider}
-                      isCurrentActive={config.activeProvider === "deepl"}
-                      providerLabel="DeepL"
-                      result={testResults.deepl}
-                      c={c}
-                      onTest={() => void handleTestConnection("deepl")}
-                      onApply={() => void handleApplyProvider("deepl")}
-                    />
                   </SectionCard>
                 )}
 
@@ -1037,7 +1042,7 @@ export function SettingsApp() {
                         </option>
                       </select>
                     </FlatRow>
-                    <FlatRow label="ProjectId" hint="默认为 0" c={c}>
+                    <FlatRow label="ProjectId" hint="默认为 0" last c={c}>
                       <input
                         type="number"
                         value={config.tencent.projectId}
@@ -1060,16 +1065,6 @@ export function SettingsApp() {
                         }}
                       />
                     </FlatRow>
-                    <TestRow
-                      testing={testingProvider === "tencent"}
-                      applying={applyingProvider}
-                      isCurrentActive={config.activeProvider === "tencent"}
-                      providerLabel="腾讯翻译"
-                      result={testResults.tencent}
-                      c={c}
-                      onTest={() => void handleTestConnection("tencent")}
-                      onApply={() => void handleApplyProvider("tencent")}
-                    />
                   </SectionCard>
                 )}
 
@@ -1222,10 +1217,7 @@ export function SettingsApp() {
                         }
                       />
                     </FlatRow>
-                    <div
-                      className="py-3 space-y-1.5"
-                      style={{ borderBottom: `1px solid ${c.border}` }}
-                    >
+                    <div className="py-3 space-y-1.5">
                       <div className="flex items-center justify-between gap-2">
                         <div className="text-xs font-medium">
                           System Prompt（支持 {"{source}"} / {"{target}"}）
@@ -1279,16 +1271,6 @@ export function SettingsApp() {
                         }}
                       />
                     </div>
-                    <TestRow
-                      testing={testingProvider === "openAiCompat"}
-                      applying={applyingProvider}
-                      isCurrentActive={config.activeProvider === "openAiCompat"}
-                      providerLabel="OpenAI 兼容"
-                      result={testResults.openAiCompat}
-                      c={c}
-                      onTest={() => void handleTestConnection("openAiCompat")}
-                      onApply={() => void handleApplyProvider("openAiCompat")}
-                    />
                   </SectionCard>
                 )}
               </>
@@ -1496,213 +1478,250 @@ export function SettingsApp() {
             {tab === "appearance" && (
               <>
                 <SectionCard c={c}>
-                  <FlatRow
-                    label="设置窗口主题"
-                    hint="独立于悬浮条配色（经典灰深色 / 清爽浅灰）"
-                    c={c}
+                  <div
+                    className="py-2 grid grid-cols-2 gap-x-5 items-center"
+                    style={{ borderBottom: `1px solid ${c.border}` }}
                   >
-                    <div
-                      className="inline-flex rounded-md p-0.5"
-                      style={{
-                        background: c.subtleBg,
-                        border: `1px solid ${c.border}`,
-                      }}
-                    >
-                      {(
-                        [
-                          { id: "system" as GuiTheme, label: "跟随系统" },
-                          { id: "dark" as GuiTheme, label: "深色" },
-                          { id: "light" as GuiTheme, label: "浅色" },
-                        ] as const
-                      ).map((opt) => {
-                        const act = guiThemeVal === opt.id;
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            onClick={() =>
-                              void patchAndSaveConfig({ guiTheme: opt.id })
-                            }
-                            className="px-2.5 py-1 rounded text-xs cursor-pointer transition-colors"
-                            style={{
-                              background: act ? c.activeNavBg : "transparent",
-                              color: act ? c.activeNavText : c.muted,
-                              fontWeight: act ? 500 : 400,
-                            }}
-                          >
-                            {opt.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </FlatRow>
-                  <FlatRow
-                    label="悬浮条不透明度"
-                    hint="默认 85%，悬停自动清晰；临时遮挡时可直接拖拽悬浮条，下次显示自动复位"
-                    c={c}
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <input
-                        type="range"
-                        min={25}
-                        max={100}
-                        value={opacityVal}
-                        onChange={(e) => {
-                          const nextVal = Number(e.target.value);
-                          setConfig({
-                            ...config,
-                            overlayOpacity: nextVal,
-                          });
-                          void ipc.updateOverlayLiveStyle({ opacity: nextVal });
-                        }}
-                        onMouseUp={() =>
-                          void patchAndSaveConfig({ overlayOpacity: opacityVal })
-                        }
-                        onKeyUp={() =>
-                          void patchAndSaveConfig({ overlayOpacity: opacityVal })
-                        }
-                        className="w-36 cursor-pointer"
-                      />
+                    <div className="flex items-center justify-between gap-2 min-w-0">
                       <span
-                        className="w-9 text-right font-mono text-[11px]"
-                        style={{ color: c.muted }}
+                        className="text-xs font-medium shrink-0"
+                        title="独立于悬浮条配色（经典灰深色 / 清爽浅灰）"
                       >
-                        {opacityVal}%
+                        设置窗口主题
                       </span>
+                      <div
+                        className="inline-flex rounded-md p-0.5 shrink-0"
+                        style={{
+                          background: c.subtleBg,
+                          border: `1px solid ${c.border}`,
+                        }}
+                      >
+                        {(
+                          [
+                            { id: "system" as GuiTheme, label: "跟随" },
+                            { id: "dark" as GuiTheme, label: "深色" },
+                            { id: "light" as GuiTheme, label: "浅色" },
+                          ] as const
+                        ).map((opt) => {
+                          const act = guiThemeVal === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() =>
+                                void patchAndSaveConfig({ guiTheme: opt.id })
+                              }
+                              className="px-2 py-0.5 rounded text-[11px] cursor-pointer transition-colors"
+                              style={{
+                                background: act ? c.activeNavBg : "transparent",
+                                color: act ? c.activeNavText : c.muted,
+                                fontWeight: act ? 500 : 400,
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
-                  </FlatRow>
-                  <FlatRow
-                    label="悬浮条字体"
-                    hint="选择悬浮译文条使用的字体"
-                    c={c}
-                  >
-                    <select
-                      value={fontFamilyVal}
-                      onChange={(e) => {
-                        const nextFont = e.target.value;
-                        void ipc.updateOverlayLiveStyle({
-                          fontFamily: nextFont,
-                        });
-                        void patchAndSaveConfig({ overlayFontFamily: nextFont });
-                      }}
-                      className="w-44 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
-                      style={{
-                        background: c.inputBg,
-                        border: `1px solid ${c.border}`,
-                        color: c.text,
-                      }}
-                    >
-                      {FONT_PRESETS.map((f) => (
-                        <option key={f.id} value={f.id}>
-                          {f.label}
-                        </option>
-                      ))}
-                    </select>
-                  </FlatRow>
-                  <FlatRow
-                    label="悬浮条字号"
-                    hint="调节悬浮译文大小（11px–20px，默认 13px）"
-                    c={c}
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <input
-                        type="range"
-                        min={11}
-                        max={20}
-                        value={fontSizeVal}
+
+                    <div className="flex items-center justify-between gap-2 min-w-0">
+                      <span
+                        className="text-xs font-medium shrink-0"
+                        title="选择悬浮译文条使用的字体"
+                      >
+                        悬浮条字体
+                      </span>
+                      <select
+                        value={fontFamilyVal}
                         onChange={(e) => {
-                          const nextSize = Number(e.target.value);
-                          setConfig({
-                            ...config,
-                            overlayFontSize: nextSize,
-                          });
+                          const nextFont = e.target.value;
                           void ipc.updateOverlayLiveStyle({
-                            fontSize: nextSize,
+                            fontFamily: nextFont,
+                          });
+                          void patchAndSaveConfig({
+                            overlayFontFamily: nextFont,
                           });
                         }}
-                        onMouseUp={() =>
-                          void patchAndSaveConfig({
-                            overlayFontSize: fontSizeVal,
-                          })
-                        }
-                        onKeyUp={() =>
-                          void patchAndSaveConfig({
-                            overlayFontSize: fontSizeVal,
-                          })
-                        }
-                        className="w-36 cursor-pointer"
-                      />
-                      <span
-                        className="w-9 text-right font-mono text-[11px]"
-                        style={{ color: c.muted }}
+                        className="w-32 sm:w-36 px-2 py-1 rounded-md text-[11.5px] focus:outline-none"
+                        style={{
+                          background: c.inputBg,
+                          border: `1px solid ${c.border}`,
+                          color: c.text,
+                        }}
                       >
-                        {fontSizeVal}px
+                        {FONT_PRESETS.map((f) => (
+                          <option key={f.id} value={f.id}>
+                            {f.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div
+                    className="py-2 grid grid-cols-2 gap-x-5 items-center"
+                    style={{ borderBottom: `1px solid ${c.border}` }}
+                  >
+                    <div className="flex items-center justify-between gap-2 min-w-0">
+                      <span
+                        className="text-xs font-medium shrink-0"
+                        title="默认 85%，悬停自动清晰；临时遮挡时可直接拖拽悬浮条，下次显示自动复位"
+                      >
+                        不透明度
                       </span>
+                      <div className="flex items-center gap-2 flex-1 max-w-[165px]">
+                        <input
+                          type="range"
+                          min={25}
+                          max={100}
+                          value={opacityVal}
+                          onChange={(e) => {
+                            const nextVal = Number(e.target.value);
+                            setConfig({
+                              ...config,
+                              overlayOpacity: nextVal,
+                            });
+                            void ipc.updateOverlayLiveStyle({
+                              opacity: nextVal,
+                            });
+                          }}
+                          onMouseUp={() =>
+                            void patchAndSaveConfig({
+                              overlayOpacity: opacityVal,
+                            })
+                          }
+                          onKeyUp={() =>
+                            void patchAndSaveConfig({
+                              overlayOpacity: opacityVal,
+                            })
+                          }
+                          className="flex-1 min-w-0 cursor-pointer"
+                        />
+                        <span
+                          className="w-8 text-right font-mono text-[11px] shrink-0"
+                          style={{ color: c.muted }}
+                        >
+                          {opacityVal}%
+                        </span>
+                      </div>
                     </div>
-                  </FlatRow>
-                  <FlatRow
-                    label="悬浮条宽度跟随输入框"
-                    hint="自动读取焦点输入框宽度并对齐（300px–860px）"
-                    c={c}
-                  >
-                    <FlatSwitch
-                      checked={config.syncInputWidth}
-                      c={c}
-                      onToggle={() =>
-                        void patchAndSaveConfig({
-                          syncInputWidth: !config.syncInputWidth,
-                        })
-                      }
-                    />
-                  </FlatRow>
-                  <FlatRow
-                    label="悬浮条最多显示行数"
-                    hint="默认 4 行，超出后自动滚动展示末尾最新译文"
-                    last
-                    c={c}
-                  >
-                    <div
-                      className="inline-flex rounded-md p-0.5"
-                      style={{
-                        background: c.subtleBg,
-                        border: `1px solid ${c.border}`,
-                      }}
-                    >
-                      {[1, 2, 3, 4, 5].map((n) => {
-                        const act = maxLinesVal === n;
-                        return (
-                          <button
-                            key={n}
-                            type="button"
-                            onClick={() =>
-                              void patchAndSaveConfig({ overlayMaxLines: n })
-                            }
-                            className="px-2.5 py-1 rounded text-xs cursor-pointer transition-colors"
-                            style={{
-                              background: act ? c.activeNavBg : "transparent",
-                              color: act ? c.activeNavText : c.muted,
-                              fontWeight: act ? 500 : 400,
-                            }}
-                          >
-                            {n} 行
-                          </button>
-                        );
-                      })}
+
+                    <div className="flex items-center justify-between gap-2 min-w-0">
+                      <span
+                        className="text-xs font-medium shrink-0"
+                        title="调节悬浮译文大小（11px–20px，默认 13px）"
+                      >
+                        悬浮条字号
+                      </span>
+                      <div className="flex items-center gap-2 flex-1 max-w-[165px]">
+                        <input
+                          type="range"
+                          min={11}
+                          max={20}
+                          value={fontSizeVal}
+                          onChange={(e) => {
+                            const nextSize = Number(e.target.value);
+                            setConfig({
+                              ...config,
+                              overlayFontSize: nextSize,
+                            });
+                            void ipc.updateOverlayLiveStyle({
+                              fontSize: nextSize,
+                            });
+                          }}
+                          onMouseUp={() =>
+                            void patchAndSaveConfig({
+                              overlayFontSize: fontSizeVal,
+                            })
+                          }
+                          onKeyUp={() =>
+                            void patchAndSaveConfig({
+                              overlayFontSize: fontSizeVal,
+                            })
+                          }
+                          className="flex-1 min-w-0 cursor-pointer"
+                        />
+                        <span
+                          className="w-8 text-right font-mono text-[11px] shrink-0"
+                          style={{ color: c.muted }}
+                        >
+                          {fontSizeVal}px
+                        </span>
+                      </div>
                     </div>
-                  </FlatRow>
+                  </div>
+
+                  <div className="py-2 grid grid-cols-2 gap-x-5 items-center">
+                    <div className="flex items-center justify-between gap-2 min-w-0">
+                      <span
+                        className="text-xs font-medium shrink-0"
+                        title="自动读取焦点输入框宽度并对齐（300px–860px）"
+                      >
+                        宽度跟随输入框
+                      </span>
+                      <FlatSwitch
+                        checked={config.syncInputWidth}
+                        c={c}
+                        onToggle={() =>
+                          void patchAndSaveConfig({
+                            syncInputWidth: !config.syncInputWidth,
+                          })
+                        }
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 min-w-0">
+                      <span
+                        className="text-xs font-medium shrink-0"
+                        title="默认 4 行，超出后自动滚动展示末尾最新译文"
+                      >
+                        最多显示行数
+                      </span>
+                      <div
+                        className="inline-flex rounded-md p-0.5 shrink-0"
+                        style={{
+                          background: c.subtleBg,
+                          border: `1px solid ${c.border}`,
+                        }}
+                      >
+                        {[1, 2, 3, 4, 5].map((n) => {
+                          const act = maxLinesVal === n;
+                          return (
+                            <button
+                              key={n}
+                              type="button"
+                              title={`最多显示 ${n} 行`}
+                              onClick={() =>
+                                void patchAndSaveConfig({ overlayMaxLines: n })
+                              }
+                              className="px-2 py-0.5 rounded text-[11px] cursor-pointer transition-colors"
+                              style={{
+                                background: act ? c.activeNavBg : "transparent",
+                                color: act ? c.activeNavText : c.muted,
+                                fontWeight: act ? 500 : 400,
+                              }}
+                            >
+                              {n}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
                 </SectionCard>
 
                 {/* Overlay Theme Selector Grid with Mini Real-Bar Previews */}
                 <div>
-                  <div className="mb-2 flex items-center justify-between">
+                  <div className="mb-1.5 flex items-center justify-between">
                     <span className="text-xs font-medium">
-                      悬浮条主题配色（8 套扁平风格，点击即时生效）
+                      悬浮条主题配色（点击即时生效）
                     </span>
                     <span className="text-[11px]" style={{ color: c.muted }}>
                       当前：{overlayTheme.name}
                     </span>
                   </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <div className="grid grid-cols-4 gap-1.5">
                     {THEME_LIST.map((item) => {
                       const selected = config.theme === item.id;
                       return (
@@ -1712,7 +1731,7 @@ export function SettingsApp() {
                           onClick={() =>
                             void patchAndSaveConfig({ theme: item.id as UiTheme })
                           }
-                          className="text-left p-2 rounded-[10px] cursor-pointer transition-colors space-y-1.5"
+                          className="text-left p-1.5 rounded-[9px] cursor-pointer transition-colors space-y-1"
                           style={{
                             background: selected ? c.accentSoft : c.cardBg,
                             border: `1.5px solid ${
@@ -1721,7 +1740,7 @@ export function SettingsApp() {
                           }}
                         >
                           <div
-                            className="h-6 rounded-[6px] px-1.5 flex items-center justify-between text-[10px]"
+                            className="h-5 rounded-[5px] px-1.5 flex items-center justify-between text-[9.5px]"
                             style={{
                               background: item.overlay.shellBg,
                               color: item.overlay.textColor,
@@ -1738,7 +1757,7 @@ export function SettingsApp() {
                               Hello
                             </span>
                             <span
-                              className="px-1 py-[1px] rounded text-[9px] leading-tight shrink-0"
+                              className="px-1 py-[1px] rounded text-[8.5px] leading-tight shrink-0"
                               style={{
                                 background: item.overlay.btnBg,
                                 color: item.overlay.btnText,
@@ -1748,7 +1767,7 @@ export function SettingsApp() {
                             </span>
                           </div>
                           <div className="flex items-center justify-between gap-1 px-0.5">
-                            <span className="text-[11.5px] font-medium truncate">
+                            <span className="text-[11px] font-medium truncate">
                               {item.name}
                             </span>
                             <span
@@ -1763,7 +1782,7 @@ export function SettingsApp() {
                 </div>
 
                 {/* Interactive Preview Sandbox */}
-                <div className="space-y-2.5 pt-1">
+                <div className="space-y-1.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-medium">实时效果预览沙盒</span>
                     <div className="flex flex-wrap items-center gap-2">
@@ -1862,7 +1881,7 @@ export function SettingsApp() {
                   </div>
 
                   <div
-                    className="rounded-[10px] p-5 flex flex-col items-center justify-center space-y-2"
+                    className="rounded-[10px] px-4 py-3 flex flex-col items-center justify-center space-y-2"
                     style={{
                       background:
                         previewBackdrop === "dark" ? "#1c1d20" : "#f1f2f4",
@@ -1977,7 +1996,7 @@ export function SettingsApp() {
                         setPreviewApplied(false);
                       }}
                       placeholder="在此输入测试实时悬浮条…"
-                      className="px-3 py-2 rounded-lg text-[13px] focus:outline-none transition-all duration-150"
+                      className="px-3 py-1.5 rounded-lg text-[12.5px] focus:outline-none transition-all duration-150"
                       style={{
                         width: `${previewInputWidth}px`,
                         maxWidth: "100%",
@@ -2085,7 +2104,30 @@ export function SettingsApp() {
               </SectionCard>
             )}
           </div>
-        </div>
+        </OverlayScrollArea>
+
+        {tab === "providers" && (
+          <div
+            className="shrink-0 px-6"
+            style={{
+              background: c.winBg,
+              borderTop: `1px solid ${c.border}`,
+            }}
+          >
+            <div className="max-w-2xl mx-auto">
+              <TestRow
+                testing={testingProvider === selectedProvider}
+                applying={applyingProvider}
+                isCurrentActive={config.activeProvider === selectedProvider}
+                providerLabel={selectedProviderMeta.label}
+                result={testResults[selectedProvider]}
+                c={c}
+                onTest={() => void handleTestConnection(selectedProvider)}
+                onApply={() => void handleApplyProvider(selectedProvider)}
+              />
+            </div>
+          </div>
+        )}
       </main>
     </div>
   );
@@ -2814,6 +2856,186 @@ function FlatSwitch({
   );
 }
 
+function OverlayScrollArea({
+  resetKey,
+  isDark,
+  contentClassName,
+  children,
+}: {
+  resetKey: string;
+  isDark: boolean;
+  contentClassName?: string;
+  children: React.ReactNode;
+}) {
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const hideTimerRef = useRef<number | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const [scrolling, setScrolling] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [metrics, setMetrics] = useState({
+    canScroll: false,
+    thumbHeight: 0,
+    thumbTop: 0,
+  });
+
+  const recomputeMetrics = useCallback(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const { scrollHeight, clientHeight, scrollTop } = vp;
+    const canScroll = scrollHeight > clientHeight + 1;
+    if (!canScroll) {
+      setMetrics({ canScroll: false, thumbHeight: 0, thumbTop: 0 });
+      return;
+    }
+    const trackHeight = Math.max(0, clientHeight - 8);
+    const thumbHeight = Math.min(
+      trackHeight,
+      Math.max(28, (clientHeight / scrollHeight) * trackHeight)
+    );
+    const maxScrollTop = Math.max(1, scrollHeight - clientHeight);
+    const maxThumbTop = Math.max(0, trackHeight - thumbHeight);
+    const ratio = Math.min(1, Math.max(0, scrollTop / maxScrollTop));
+    setMetrics({
+      canScroll: true,
+      thumbHeight,
+      thumbTop: ratio * maxThumbTop,
+    });
+  }, []);
+
+  useEffect(() => {
+    const vp = viewportRef.current;
+    const content = contentRef.current;
+    recomputeMetrics();
+    const ro = new ResizeObserver(() => recomputeMetrics());
+    if (vp) ro.observe(vp);
+    if (content) ro.observe(content);
+    const onResize = () => recomputeMetrics();
+    window.addEventListener("resize", onResize);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", onResize);
+    };
+  }, [recomputeMetrics]);
+
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (vp) vp.scrollTop = 0;
+    if (hideTimerRef.current !== null) {
+      window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
+    setScrolling(false);
+    const rafId = window.requestAnimationFrame(() => recomputeMetrics());
+    return () => window.cancelAnimationFrame(rafId);
+  }, [resetKey, recomputeMetrics]);
+
+  useEffect(() => {
+    return () => {
+      if (hideTimerRef.current !== null) {
+        window.clearTimeout(hideTimerRef.current);
+      }
+      dragCleanupRef.current?.();
+    };
+  }, []);
+
+  function handleScroll() {
+    recomputeMetrics();
+    setScrolling(true);
+    if (hideTimerRef.current !== null) {
+      window.clearTimeout(hideTimerRef.current);
+    }
+    hideTimerRef.current = window.setTimeout(() => {
+      hideTimerRef.current = null;
+      setScrolling(false);
+    }, 850);
+  }
+
+  function handleThumbPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    const vp = viewportRef.current;
+    if (!vp) return;
+    dragCleanupRef.current?.();
+
+    const startY = e.clientY;
+    const startScrollTop = vp.scrollTop;
+    setDragging(true);
+
+    const onMove = (ev: PointerEvent) => {
+      const currentVp = viewportRef.current;
+      if (!currentVp) return;
+      const { scrollHeight, clientHeight } = currentVp;
+      const trackHeight = Math.max(1, clientHeight - 8);
+      const thumbHeight = Math.min(
+        trackHeight,
+        Math.max(28, (clientHeight / Math.max(1, scrollHeight)) * trackHeight)
+      );
+      const maxThumbTop = Math.max(1, trackHeight - thumbHeight);
+      const maxScrollTop = Math.max(0, scrollHeight - clientHeight);
+      const deltaY = ev.clientY - startY;
+      currentVp.scrollTop = Math.min(
+        maxScrollTop,
+        Math.max(0, startScrollTop + (deltaY / maxThumbTop) * maxScrollTop)
+      );
+    };
+
+    const onUp = () => {
+      setDragging(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      dragCleanupRef.current = null;
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    dragCleanupRef.current = onUp;
+  }
+
+  const visible = metrics.canScroll && (scrolling || hovered || dragging);
+  const thumbColor = isDark
+    ? dragging || hovered
+      ? "rgba(255, 255, 255, 0.45)"
+      : "rgba(255, 255, 255, 0.28)"
+    : dragging || hovered
+      ? "rgba(15, 23, 42, 0.42)"
+      : "rgba(15, 23, 42, 0.24)";
+
+  return (
+    <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
+      <div
+        ref={viewportRef}
+        onScroll={handleScroll}
+        className={`flex-1 min-h-0 overflow-y-auto no-scrollbar ${
+          contentClassName ?? ""
+        }`}
+      >
+        <div ref={contentRef}>{children}</div>
+      </div>
+      {metrics.canScroll && (
+        <div
+          onMouseEnter={() => setHovered(true)}
+          onMouseLeave={() => setHovered(false)}
+          onPointerDown={handleThumbPointerDown}
+          className={`absolute right-1 z-20 w-[5px] rounded-full transition-opacity duration-200 ${
+            visible
+              ? "opacity-100 pointer-events-auto cursor-default"
+              : "opacity-0 pointer-events-none"
+          }`}
+          style={{
+            top: `${4 + metrics.thumbTop}px`,
+            height: `${metrics.thumbHeight}px`,
+            background: thumbColor,
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
 function TestRow({
   testing,
   applying,
@@ -2834,7 +3056,7 @@ function TestRow({
   onApply: () => void;
 }) {
   return (
-    <div className="py-3 space-y-2">
+    <div className="py-2.5 space-y-1.5">
       <div className="flex items-center justify-between gap-3">
         <span className="text-xs" style={{ color: c.muted }}>
           {isCurrentActive
@@ -2880,8 +3102,13 @@ function TestRow({
       </div>
       {result && (
         <div
-          className="text-xs"
+          className="text-[11.5px] leading-snug break-words line-clamp-2"
           style={{ color: result.ok ? c.successText : c.errorText }}
+          title={
+            result.ok
+              ? `连接成功 (${result.latencyMs}ms) · 示例：${result.sampleOutput}`
+              : `测试失败：${result.error}`
+          }
         >
           {result.ok
             ? `连接成功 (${result.latencyMs}ms) · 示例：${result.sampleOutput}`
