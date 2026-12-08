@@ -2,9 +2,11 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-> **Type in your language, echo in any language.**
+> **Type naturally. Express in any language.**
 
-EchoType is an open-source, lightweight, privacy-first desktop assistant for real-time **type-while-translating**. It works alongside your existing IME across desktop apps without replacing your input method or stealing focus.
+EchoType is an open-source, privacy-first desktop assistant for real-time **type-while-translating**. It works alongside your existing IME across desktop apps, floating live translations right above your input box with one-step replacement.
+
+Built with Rust and native OS graphics (Direct2D / DirectWrite) rather than a persistent WebView overlay (the Settings WebView loads on demand)—delivering a ~4 MB installer, ultra-low memory and CPU footprint, and instant responsiveness for always-on daily use.
 
 ---
 
