@@ -15,6 +15,7 @@ import type {
   AppConfig,
   GuiTheme,
   ProviderId,
+  ScopeMode,
   SecretKind,
   SecretStatus,
   TestConnectionResult,
@@ -93,8 +94,15 @@ export function SettingsApp() {
   const [tab, setTab] = useState<NavTab>("providers");
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [secrets, setSecrets] = useState<SecretStatus | null>(null);
-  const [saving, setSaving] = useState(false);
+  const [selectedProvider, setSelectedProvider] = useState<ProviderId>("deepl");
+  const [applyingProvider, setApplyingProvider] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+
+  const configRef = useRef<AppConfig | null>(null);
+  const autoSaveTimerRef = useRef<number | null>(null);
+  const processListTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const pendingSelfSavesRef = useRef(0);
 
   const [deeplKeyInput, setDeeplKeyInput] = useState("");
   const [tencentIdInput, setTencentIdInput] = useState("");
@@ -166,58 +174,31 @@ export function SettingsApp() {
   const guiIsDark = isGuiThemeDark(guiThemeVal, systemDark);
 
   useEffect(() => {
-    if (!langPickerOpen) return;
-    const onMouseDown = (ev: MouseEvent) => {
-      if (
-        langPickerRef.current &&
-        !langPickerRef.current.contains(ev.target as Node)
-      ) {
-        setLangPickerOpen(false);
-      }
-    };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        setLangPickerOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onMouseDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onMouseDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [langPickerOpen]);
-
-  useEffect(() => {
     document.documentElement.style.colorScheme = guiIsDark ? "dark" : "light";
   }, [guiIsDark]);
 
   useEffect(() => {
-    if (!langPickerOpen) return;
-    const onMouseDown = (ev: MouseEvent) => {
-      if (
-        langPickerRef.current &&
-        !langPickerRef.current.contains(ev.target as Node)
-      ) {
-        setLangPickerOpen(false);
-      }
-    };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        setLangPickerOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onMouseDown);
-    document.addEventListener("keydown", onKeyDown);
     return () => {
-      document.removeEventListener("mousedown", onMouseDown);
-      document.removeEventListener("keydown", onKeyDown);
+      if (autoSaveTimerRef.current !== null) {
+        window.clearTimeout(autoSaveTimerRef.current);
+      }
+      if (processListTimerRef.current !== null) {
+        window.clearTimeout(processListTimerRef.current);
+      }
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
     };
-  }, [langPickerOpen]);
+  }, []);
 
   useEffect(() => {
     void loadInitial();
     const unlisten = listen<AppConfig>("config:updated", (ev) => {
+      if (pendingSelfSavesRef.current > 0) {
+        pendingSelfSavesRef.current -= 1;
+        return;
+      }
+      configRef.current = ev.payload;
       setConfig(ev.payload);
       setProcessListDraft(
         (ev.payload.scopeMode === "blacklist"
@@ -237,7 +218,9 @@ export function SettingsApp() {
       ipc.getSecretStatus(),
       ipc.getAutostart().catch(() => false),
     ]);
+    configRef.current = cfg;
     setConfig(cfg);
+    setSelectedProvider(cfg.activeProvider);
     setSecrets(sec);
     setAutostart(autoEnabled);
     setProcessListDraft(
@@ -261,87 +244,186 @@ export function SettingsApp() {
 
   function showToast(msg: string) {
     setToast(msg);
-    setTimeout(() => setToast(null), 2400);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 2400);
   }
 
-  async function patchAndSaveConfig(patch: Partial<AppConfig>): Promise<boolean> {
-    if (!config) return false;
-    const prevCfg = config;
-    const nextCfg: AppConfig = { ...config, ...patch };
+  async function persistConfig(
+    nextCfg: AppConfig,
+    toastMsg?: string
+  ): Promise<boolean> {
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    const prevCfg = configRef.current;
+    configRef.current = nextCfg;
     setConfig(nextCfg);
+    pendingSelfSavesRef.current += 1;
     try {
       const saved = await ipc.saveConfig(nextCfg);
+      configRef.current = saved;
       setConfig(saved);
+      if (toastMsg) showToast(toastMsg);
       return true;
     } catch (e) {
-      setConfig(prevCfg);
+      pendingSelfSavesRef.current = Math.max(0, pendingSelfSavesRef.current - 1);
+      if (prevCfg) {
+        configRef.current = prevCfg;
+        setConfig(prevCfg);
+      }
       showToast(`保存失败: ${String(e)}`);
       return false;
     }
   }
 
+  async function patchAndSaveConfig(
+    patch: Partial<AppConfig>,
+    toastMsg?: string
+  ): Promise<boolean> {
+    const current = configRef.current;
+    if (!current) return false;
+    return persistConfig({ ...current, ...patch }, toastMsg);
+  }
+
+  function updateConfigDraftAndAutoSave(
+    updater: (prev: AppConfig) => AppConfig
+  ) {
+    const current = configRef.current;
+    if (!current) return;
+    const nextCfg = updater(current);
+    configRef.current = nextCfg;
+    setConfig(nextCfg);
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+    }
+    autoSaveTimerRef.current = window.setTimeout(() => {
+      autoSaveTimerRef.current = null;
+      if (configRef.current) {
+        void persistConfig(configRef.current);
+      }
+    }, 450);
+  }
+
+  async function flushPendingConfigSave() {
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+      if (configRef.current) {
+        await persistConfig(configRef.current);
+      }
+    }
+  }
+
   function selectPairLang(side: "secondary" | "target", code: string) {
-    if (!config) return;
+    const current = configRef.current;
+    if (!current) return;
     if (side === "secondary") {
-      if (code === config.secondaryLang) return;
+      if (code === current.secondaryLang) return;
       const nextTarget =
-        code === config.targetLang ? config.secondaryLang : config.targetLang;
+        code === current.targetLang ? current.secondaryLang : current.targetLang;
       void patchAndSaveConfig({ secondaryLang: code, targetLang: nextTarget });
     } else {
-      if (code === config.targetLang) return;
+      if (code === current.targetLang) return;
       const nextSecondary =
-        code === config.secondaryLang ? config.targetLang : config.secondaryLang;
+        code === current.secondaryLang
+          ? current.targetLang
+          : current.secondaryLang;
       void patchAndSaveConfig({ targetLang: code, secondaryLang: nextSecondary });
     }
   }
 
   function swapLangPair() {
-    if (!config) return;
+    const current = configRef.current;
+    if (!current) return;
     void patchAndSaveConfig({
-      secondaryLang: config.targetLang,
-      targetLang: config.secondaryLang,
+      secondaryLang: current.targetLang,
+      targetLang: current.secondaryLang,
     });
   }
 
-  async function handleSaveAll() {
-    if (!config) return;
-    setSaving(true);
+  async function commitSecret(
+    kind: SecretKind,
+    rawValue: string,
+    clearInput: (v: string) => void
+  ) {
+    const trimmed = rawValue.trim();
+    if (!trimmed) return;
     try {
-      const parsedList = processListDraft
-        .split(/\r?\n|,/)
-        .map((s) => s.trim().toLowerCase())
-        .filter(Boolean);
-
-      const nextCfg: AppConfig = {
-        ...config,
-        blacklist: config.scopeMode === "blacklist" ? parsedList : config.blacklist,
-        whitelist: config.scopeMode === "whitelist" ? parsedList : config.whitelist,
-      };
-
-      if (deeplKeyInput.trim()) {
-        setSecrets(await ipc.saveSecret("deeplApiKey", deeplKeyInput.trim()));
-        setDeeplKeyInput("");
-      }
-      if (tencentIdInput.trim()) {
-        setSecrets(await ipc.saveSecret("tencentSecretId", tencentIdInput.trim()));
-        setTencentIdInput("");
-      }
-      if (tencentKeyInput.trim()) {
-        setSecrets(await ipc.saveSecret("tencentSecretKey", tencentKeyInput.trim()));
-        setTencentKeyInput("");
-      }
-      if (openaiKeyInput.trim()) {
-        setSecrets(await ipc.saveSecret("openAiApiKey", openaiKeyInput.trim()));
-        setOpenaiKeyInput("");
-      }
-
-      const saved = await ipc.saveConfig(nextCfg);
-      setConfig(saved);
-      showToast("已保存");
+      const status = await ipc.saveSecret(kind, trimmed);
+      setSecrets(status);
+      clearInput("");
+      showToast("密钥已保存");
     } catch (e) {
-      showToast(`保存失败: ${String(e)}`);
+      showToast(`密钥保存失败: ${String(e)}`);
+    }
+  }
+
+  async function flushProviderSecrets(providerId: ProviderId) {
+    if (providerId === "deepl") {
+      await commitSecret("deeplApiKey", deeplKeyInput, setDeeplKeyInput);
+    } else if (providerId === "tencent") {
+      await commitSecret("tencentSecretId", tencentIdInput, setTencentIdInput);
+      await commitSecret("tencentSecretKey", tencentKeyInput, setTencentKeyInput);
+    } else if (providerId === "openAiCompat") {
+      await commitSecret("openAiApiKey", openaiKeyInput, setOpenaiKeyInput);
+    }
+  }
+
+  function parseProcessList(raw: string): string[] {
+    return raw
+      .split(/\r?\n|,/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+  }
+
+  async function commitProcessList(raw: string, modeOverride?: ScopeMode) {
+    if (processListTimerRef.current !== null) {
+      window.clearTimeout(processListTimerRef.current);
+      processListTimerRef.current = null;
+    }
+    const current = configRef.current;
+    if (!current) return;
+    const mode = modeOverride ?? current.scopeMode;
+    const parsedList = parseProcessList(raw);
+    await patchAndSaveConfig(
+      mode === "blacklist"
+        ? { blacklist: parsedList }
+        : { whitelist: parsedList }
+    );
+  }
+
+  function handleProcessListChange(raw: string) {
+    setProcessListDraft(raw);
+    if (processListTimerRef.current !== null) {
+      window.clearTimeout(processListTimerRef.current);
+    }
+    processListTimerRef.current = window.setTimeout(() => {
+      processListTimerRef.current = null;
+      void commitProcessList(raw);
+    }, 450);
+  }
+
+  async function handleApplyProvider(providerId: ProviderId) {
+    const current = configRef.current;
+    if (!current || applyingProvider) return;
+    setApplyingProvider(true);
+    try {
+      await flushProviderSecrets(providerId);
+      await flushPendingConfigSave();
+      const label =
+        providerMeta.find((p) => p.id === providerId)?.label ?? providerId;
+      await patchAndSaveConfig(
+        { activeProvider: providerId },
+        `已应用「${label}」为当前渠道`
+      );
     } finally {
-      setSaving(false);
+      setApplyingProvider(false);
     }
   }
 
@@ -352,28 +434,15 @@ export function SettingsApp() {
   }
 
   async function handleTestConnection(providerId: ProviderId) {
-    if (!config) return;
+    if (!configRef.current) return;
     setTestingProvider(providerId);
     try {
-      if (providerId === "deepl" && deeplKeyInput.trim()) {
-        setSecrets(await ipc.saveSecret("deeplApiKey", deeplKeyInput.trim()));
-        setDeeplKeyInput("");
-      }
-      if (providerId === "tencent") {
-        if (tencentIdInput.trim()) {
-          setSecrets(await ipc.saveSecret("tencentSecretId", tencentIdInput.trim()));
-          setTencentIdInput("");
-        }
-        if (tencentKeyInput.trim()) {
-          setSecrets(await ipc.saveSecret("tencentSecretKey", tencentKeyInput.trim()));
-          setTencentKeyInput("");
-        }
-      }
-      if (providerId === "openAiCompat" && openaiKeyInput.trim()) {
-        setSecrets(await ipc.saveSecret("openAiApiKey", openaiKeyInput.trim()));
-        setOpenaiKeyInput("");
-      }
-      const res = await ipc.testProviderConnection(providerId, config);
+      await flushProviderSecrets(providerId);
+      await flushPendingConfigSave();
+      const res = await ipc.testProviderConnection(
+        providerId,
+        configRef.current
+      );
       setTestResults((prev) => ({ ...prev, [providerId]: res }));
     } finally {
       setTestingProvider(null);
@@ -727,7 +796,7 @@ export function SettingsApp() {
           <div className="flex items-center gap-3 shrink-0">
             {toast && (
               <span
-                className="text-[11px] px-2 py-0.5 rounded"
+                className="text-[11px] px-2.5 py-1 rounded-md"
                 style={{
                   background: c.greenSoft,
                   color: c.successText,
@@ -736,15 +805,6 @@ export function SettingsApp() {
                 {toast}
               </span>
             )}
-            <button
-              type="button"
-              disabled={saving}
-              onClick={() => void handleSaveAll()}
-              className="px-3.5 py-1.5 rounded-[7px] text-xs font-medium cursor-pointer disabled:opacity-50"
-              style={{ background: c.btnBg, color: c.btnText }}
-            >
-              {saving ? "保存中…" : "保存"}
-            </button>
           </div>
         </header>
 
@@ -754,33 +814,64 @@ export function SettingsApp() {
               <>
                 <div className="grid grid-cols-3 gap-2.5">
                   {providerMeta.map((p) => {
-                    const act = config.activeProvider === p.id;
+                    const isViewing = selectedProvider === p.id;
+                    const isCurrentActive = config.activeProvider === p.id;
                     return (
                       <button
                         key={p.id}
                         type="button"
-                        onClick={() =>
-                          setConfig({ ...config, activeProvider: p.id })
-                        }
-                        className="text-left p-3 rounded-[10px] cursor-pointer transition-colors space-y-1"
+                        onClick={() => setSelectedProvider(p.id)}
+                        className="text-left p-3 rounded-[10px] cursor-pointer transition-all space-y-1.5"
                         style={{
-                          background: act ? c.accentSoft : c.cardBg,
-                          border: `1px solid ${act ? c.btnBg : c.border}`,
+                          background: isViewing
+                            ? c.accentSoft
+                            : isCurrentActive
+                              ? c.greenSoft
+                              : c.cardBg,
+                          border: isViewing
+                            ? `1.5px solid ${c.btnBg}`
+                            : isCurrentActive
+                              ? `1.5px solid ${c.successText}`
+                              : `1px solid ${c.border}`,
+                          boxShadow: isViewing ? c.tileShadow : undefined,
                         }}
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-[12.5px]">
-                            {p.label}
+                          <span className="font-semibold text-[12.5px] inline-flex items-center gap-1.5 min-w-0 truncate">
+                            {isViewing && !isCurrentActive && (
+                              <span
+                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                style={{ background: c.btnBg }}
+                              />
+                            )}
+                            <span className="truncate">{p.label}</span>
                           </span>
-                          <span
-                            className="text-[10px] px-1.5 py-0.5 rounded-full"
-                            style={{
-                              background: p.configured ? c.greenSoft : c.subtleBg,
-                              color: p.configured ? c.successText : c.muted,
-                            }}
-                          >
-                            {p.configured ? "已就绪" : "待配置"}
-                          </span>
+                          {isCurrentActive ? (
+                            <span
+                              className="inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded-full shrink-0"
+                              style={{
+                                background: c.greenSoft,
+                                color: c.successText,
+                                border: `1px solid ${c.successText}`,
+                              }}
+                            >
+                              <span
+                                className="w-1.5 h-1.5 rounded-full"
+                                style={{ background: c.successText }}
+                              />
+                              使用中
+                            </span>
+                          ) : (
+                            <span
+                              className="text-[10px] px-1.5 py-0.5 rounded-full shrink-0"
+                              style={{
+                                background: p.configured ? c.greenSoft : c.subtleBg,
+                                color: p.configured ? c.successText : c.muted,
+                              }}
+                            >
+                              {p.configured ? "已就绪" : "待配置"}
+                            </span>
+                          )}
                         </div>
                         <div
                           className="text-[11px] truncate"
@@ -793,7 +884,7 @@ export function SettingsApp() {
                   })}
                 </div>
 
-                {config.activeProvider === "deepl" && (
+                {selectedProvider === "deepl" && (
                   <SectionCard c={c}>
                     <FlatSecretRow
                       label="Auth Key"
@@ -803,6 +894,13 @@ export function SettingsApp() {
                       placeholder="输入 DeepL Auth Key"
                       c={c}
                       onChange={setDeeplKeyInput}
+                      onCommit={() =>
+                        void commitSecret(
+                          "deeplApiKey",
+                          deeplKeyInput,
+                          setDeeplKeyInput
+                        )
+                      }
                       onDelete={() => void handleDeleteSecret("deeplApiKey")}
                     />
                     <FlatRow
@@ -814,8 +912,7 @@ export function SettingsApp() {
                         checked={config.deepl.useFreeApi}
                         c={c}
                         onToggle={() =>
-                          setConfig({
-                            ...config,
+                          void patchAndSaveConfig({
                             deepl: {
                               ...config.deepl,
                               useFreeApi: !config.deepl.useFreeApi,
@@ -832,15 +929,17 @@ export function SettingsApp() {
                       <input
                         type="text"
                         value={config.deepl.customEndpoint}
-                        onChange={(e) =>
-                          setConfig({
-                            ...config,
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          updateConfigDraftAndAutoSave((prev) => ({
+                            ...prev,
                             deepl: {
-                              ...config.deepl,
-                              customEndpoint: e.target.value,
+                              ...prev.deepl,
+                              customEndpoint: val,
                             },
-                          })
-                        }
+                          }));
+                        }}
+                        onBlur={() => void flushPendingConfigSave()}
                         placeholder="https://..."
                         className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
                         style={{
@@ -852,14 +951,18 @@ export function SettingsApp() {
                     </FlatRow>
                     <TestRow
                       testing={testingProvider === "deepl"}
+                      applying={applyingProvider}
+                      isCurrentActive={config.activeProvider === "deepl"}
+                      providerLabel="DeepL"
                       result={testResults.deepl}
                       c={c}
                       onTest={() => void handleTestConnection("deepl")}
+                      onApply={() => void handleApplyProvider("deepl")}
                     />
                   </SectionCard>
                 )}
 
-                {config.activeProvider === "tencent" && (
+                {selectedProvider === "tencent" && (
                   <SectionCard c={c}>
                     <FlatSecretRow
                       label="SecretId"
@@ -869,6 +972,13 @@ export function SettingsApp() {
                       placeholder="输入腾讯云 SecretId"
                       c={c}
                       onChange={setTencentIdInput}
+                      onCommit={() =>
+                        void commitSecret(
+                          "tencentSecretId",
+                          tencentIdInput,
+                          setTencentIdInput
+                        )
+                      }
                       onDelete={() =>
                         void handleDeleteSecret("tencentSecretId")
                       }
@@ -881,6 +991,13 @@ export function SettingsApp() {
                       placeholder="输入腾讯云 SecretKey"
                       c={c}
                       onChange={setTencentKeyInput}
+                      onCommit={() =>
+                        void commitSecret(
+                          "tencentSecretKey",
+                          tencentKeyInput,
+                          setTencentKeyInput
+                        )
+                      }
                       onDelete={() =>
                         void handleDeleteSecret("tencentSecretKey")
                       }
@@ -889,9 +1006,11 @@ export function SettingsApp() {
                       <select
                         value={config.tencent.region}
                         onChange={(e) =>
-                          setConfig({
-                            ...config,
-                            tencent: { ...config.tencent, region: e.target.value },
+                          void patchAndSaveConfig({
+                            tencent: {
+                              ...config.tencent,
+                              region: e.target.value,
+                            },
                           })
                         }
                         className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
@@ -922,15 +1041,17 @@ export function SettingsApp() {
                       <input
                         type="number"
                         value={config.tencent.projectId}
-                        onChange={(e) =>
-                          setConfig({
-                            ...config,
+                        onChange={(e) => {
+                          const val = Number(e.target.value) || 0;
+                          updateConfigDraftAndAutoSave((prev) => ({
+                            ...prev,
                             tencent: {
-                              ...config.tencent,
-                              projectId: Number(e.target.value) || 0,
+                              ...prev.tencent,
+                              projectId: val,
                             },
-                          })
-                        }
+                          }));
+                        }}
+                        onBlur={() => void flushPendingConfigSave()}
                         className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
                         style={{
                           background: c.inputBg,
@@ -941,14 +1062,18 @@ export function SettingsApp() {
                     </FlatRow>
                     <TestRow
                       testing={testingProvider === "tencent"}
+                      applying={applyingProvider}
+                      isCurrentActive={config.activeProvider === "tencent"}
+                      providerLabel="腾讯翻译"
                       result={testResults.tencent}
                       c={c}
                       onTest={() => void handleTestConnection("tencent")}
+                      onApply={() => void handleApplyProvider("tencent")}
                     />
                   </SectionCard>
                 )}
 
-                {config.activeProvider === "openAiCompat" && (
+                {selectedProvider === "openAiCompat" && (
                   <SectionCard c={c}>
                     <div
                       className="py-3 flex items-center justify-between gap-4"
@@ -965,8 +1090,7 @@ export function SettingsApp() {
                               setFetchModelsError(null);
                               setModelDropdownOpen(false);
                               setModelFiltering(false);
-                              setConfig({
-                                ...config,
+                              void patchAndSaveConfig({
                                 openaiCompat: {
                                   ...config.openaiCompat,
                                   baseUrl: preset.baseUrl,
@@ -991,15 +1115,17 @@ export function SettingsApp() {
                         type="text"
                         value={config.openaiCompat.baseUrl}
                         onChange={(e) => {
+                          const val = e.target.value;
                           setFetchModelsError(null);
-                          setConfig({
-                            ...config,
+                          updateConfigDraftAndAutoSave((prev) => ({
+                            ...prev,
                             openaiCompat: {
-                              ...config.openaiCompat,
-                              baseUrl: e.target.value,
+                              ...prev.openaiCompat,
+                              baseUrl: val,
                             },
-                          });
+                          }));
                         }}
+                        onBlur={() => void flushPendingConfigSave()}
                         className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
                         style={{
                           background: c.inputBg,
@@ -1016,6 +1142,13 @@ export function SettingsApp() {
                       placeholder="sk-..."
                       c={c}
                       onChange={setOpenaiKeyInput}
+                      onCommit={() =>
+                        void commitSecret(
+                          "openAiApiKey",
+                          openaiKeyInput,
+                          setOpenaiKeyInput
+                        )
+                      }
                       onDelete={() => void handleDeleteSecret("openAiApiKey")}
                     />
                     <FlatRow
@@ -1044,25 +1177,25 @@ export function SettingsApp() {
                             if (openaiModels.length > 0) {
                               setModelDropdownOpen(true);
                             }
-                            setConfig({
-                              ...config,
+                            updateConfigDraftAndAutoSave((prev) => ({
+                              ...prev,
                               openaiCompat: {
-                                ...config.openaiCompat,
+                                ...prev.openaiCompat,
                                 model: nextModel,
                               },
-                            });
+                            }));
                           }}
                           onSelect={(selectedModel) => {
                             setModelDropdownOpen(false);
                             setModelFiltering(false);
-                            setConfig({
-                              ...config,
+                            void patchAndSaveConfig({
                               openaiCompat: {
                                 ...config.openaiCompat,
                                 model: selectedModel,
                               },
                             });
                           }}
+                          onBlur={() => void flushPendingConfigSave()}
                           onFetch={() => void handleFetchOpenaiModels()}
                         />
                         {fetchModelsError && (
@@ -1080,8 +1213,7 @@ export function SettingsApp() {
                         checked={config.openaiCompat.stream}
                         c={c}
                         onToggle={() =>
-                          setConfig({
-                            ...config,
+                          void patchAndSaveConfig({
                             openaiCompat: {
                               ...config.openaiCompat,
                               stream: !config.openaiCompat.stream,
@@ -1105,14 +1237,15 @@ export function SettingsApp() {
                             DEFAULT_OPENAI_SYSTEM_PROMPT
                           }
                           onClick={() => {
-                            setConfig({
-                              ...config,
-                              openaiCompat: {
-                                ...config.openaiCompat,
-                                systemPrompt: DEFAULT_OPENAI_SYSTEM_PROMPT,
+                            void patchAndSaveConfig(
+                              {
+                                openaiCompat: {
+                                  ...config.openaiCompat,
+                                  systemPrompt: DEFAULT_OPENAI_SYSTEM_PROMPT,
+                                },
                               },
-                            });
-                            showToast("已恢复默认提示词");
+                              "已恢复默认提示词"
+                            );
                           }}
                           className="px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer disabled:opacity-40 disabled:cursor-default transition-opacity"
                           style={{
@@ -1127,15 +1260,17 @@ export function SettingsApp() {
                       <textarea
                         rows={2}
                         value={config.openaiCompat.systemPrompt}
-                        onChange={(e) =>
-                          setConfig({
-                            ...config,
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          updateConfigDraftAndAutoSave((prev) => ({
+                            ...prev,
                             openaiCompat: {
-                              ...config.openaiCompat,
-                              systemPrompt: e.target.value,
+                              ...prev.openaiCompat,
+                              systemPrompt: val,
                             },
-                          })
-                        }
+                          }));
+                        }}
+                        onBlur={() => void flushPendingConfigSave()}
                         className="w-full px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
                         style={{
                           background: c.inputBg,
@@ -1146,9 +1281,13 @@ export function SettingsApp() {
                     </div>
                     <TestRow
                       testing={testingProvider === "openAiCompat"}
+                      applying={applyingProvider}
+                      isCurrentActive={config.activeProvider === "openAiCompat"}
+                      providerLabel="OpenAI 兼容"
                       result={testResults.openAiCompat}
                       c={c}
                       onTest={() => void handleTestConnection("openAiCompat")}
+                      onApply={() => void handleApplyProvider("openAiCompat")}
                     />
                   </SectionCard>
                 )}
@@ -1177,7 +1316,7 @@ export function SettingsApp() {
                     <select
                       value={config.targetLang}
                       onChange={(e) =>
-                        setConfig({ ...config, targetLang: e.target.value })
+                        void patchAndSaveConfig({ targetLang: e.target.value })
                       }
                       className="w-44 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
                       style={{
@@ -1201,7 +1340,7 @@ export function SettingsApp() {
                     <select
                       value={config.secondaryLang}
                       onChange={(e) =>
-                        setConfig({ ...config, secondaryLang: e.target.value })
+                        void patchAndSaveConfig({ secondaryLang: e.target.value })
                       }
                       className="w-44 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
                       style={{
@@ -1227,8 +1366,7 @@ export function SettingsApp() {
                       checked={config.autoBidirectional}
                       c={c}
                       onToggle={() =>
-                        setConfig({
-                          ...config,
+                        void patchAndSaveConfig({
                           autoBidirectional: !config.autoBidirectional,
                         })
                       }
@@ -1260,15 +1398,17 @@ export function SettingsApp() {
                       min={50}
                       max={1000}
                       value={config.maxTextLen}
-                      onChange={(e) =>
-                        setConfig({
-                          ...config,
-                          maxTextLen: Math.min(
-                            1000,
-                            Number(e.target.value) || 1000
-                          ),
-                        })
-                      }
+                      onChange={(e) => {
+                        const val = Math.min(
+                          1000,
+                          Number(e.target.value) || 1000
+                        );
+                        updateConfigDraftAndAutoSave((prev) => ({
+                          ...prev,
+                          maxTextLen: val,
+                        }));
+                      }}
+                      onBlur={() => void flushPendingConfigSave()}
                       className="w-44 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
                       style={{
                         background: c.inputBg,
@@ -1288,14 +1428,16 @@ export function SettingsApp() {
                       min={80}
                       max={2500}
                       value={config.debounceMsOverride ?? ""}
-                      onChange={(e) =>
-                        setConfig({
-                          ...config,
-                          debounceMsOverride: e.target.value
-                            ? Number(e.target.value)
-                            : null,
-                        })
-                      }
+                      onChange={(e) => {
+                        const val = e.target.value
+                          ? Number(e.target.value)
+                          : null;
+                        updateConfigDraftAndAutoSave((prev) => ({
+                          ...prev,
+                          debounceMsOverride: val,
+                        }));
+                      }}
+                      onBlur={() => void flushPendingConfigSave()}
                       placeholder="自动"
                       className="w-44 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
                       style={{
@@ -1396,7 +1538,7 @@ export function SettingsApp() {
                   </FlatRow>
                   <FlatRow
                     label="悬浮条不透明度"
-                    hint="默认 65%，悬停自动清晰；临时遮挡时可直接拖拽悬浮条，下次显示自动复位"
+                    hint="默认 85%，悬停自动清晰；临时遮挡时可直接拖拽悬浮条，下次显示自动复位"
                     c={c}
                   >
                     <div className="flex items-center gap-2.5">
@@ -1866,7 +2008,12 @@ export function SettingsApp() {
                     <button
                       type="button"
                       onClick={() => {
-                        setConfig({ ...config, scopeMode: "blacklist" });
+                        if (config.scopeMode === "blacklist") return;
+                        const prevParsed = parseProcessList(processListDraft);
+                        void patchAndSaveConfig({
+                          scopeMode: "blacklist",
+                          whitelist: prevParsed,
+                        });
                         setProcessListDraft(config.blacklist.join("\n"));
                       }}
                       className="px-2.5 py-1 rounded text-xs cursor-pointer"
@@ -1886,7 +2033,12 @@ export function SettingsApp() {
                     <button
                       type="button"
                       onClick={() => {
-                        setConfig({ ...config, scopeMode: "whitelist" });
+                        if (config.scopeMode === "whitelist") return;
+                        const prevParsed = parseProcessList(processListDraft);
+                        void patchAndSaveConfig({
+                          scopeMode: "whitelist",
+                          blacklist: prevParsed,
+                        });
                         setProcessListDraft(config.whitelist.join("\n"));
                       }}
                       className="px-2.5 py-1 rounded text-xs cursor-pointer"
@@ -1917,7 +2069,8 @@ export function SettingsApp() {
                   <textarea
                     rows={8}
                     value={processListDraft}
-                    onChange={(e) => setProcessListDraft(e.target.value)}
+                    onChange={(e) => handleProcessListChange(e.target.value)}
+                    onBlur={() => void commitProcessList(processListDraft)}
                     className="w-full px-3 py-2 rounded-md text-xs font-mono focus:outline-none"
                     style={{
                       background: c.inputBg,
@@ -2293,6 +2446,7 @@ function ModelCombobox({
   onOpenChange,
   onChange,
   onSelect,
+  onBlur,
   onFetch,
 }: {
   value: string;
@@ -2304,6 +2458,7 @@ function ModelCombobox({
   onOpenChange: (open: boolean) => void;
   onChange: (value: string) => void;
   onSelect: (value: string) => void;
+  onBlur?: () => void;
   onFetch: () => void;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -2371,6 +2526,7 @@ function ModelCombobox({
             }
           }}
           onChange={(e) => onChange(e.target.value)}
+          onBlur={onBlur}
           onKeyDown={handleKeyDown}
           placeholder="例如 gpt-4o-mini"
           className="w-full px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
@@ -2558,6 +2714,7 @@ function FlatSecretRow({
   placeholder,
   c,
   onChange,
+  onCommit,
   onDelete,
 }: {
   label: string;
@@ -2567,6 +2724,7 @@ function FlatSecretRow({
   placeholder: string;
   c: GuiPalette;
   onChange: (val: string) => void;
+  onCommit?: () => void;
   onDelete: () => void;
 }) {
   return (
@@ -2594,6 +2752,12 @@ function FlatSecretRow({
           type="password"
           value={value}
           onChange={(e) => onChange(e.target.value)}
+          onBlur={onCommit}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.currentTarget.blur();
+            }
+          }}
           placeholder={hasSaved ? "已配置（输入新值覆盖）" : placeholder}
           className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
           style={{
@@ -2652,34 +2816,67 @@ function FlatSwitch({
 
 function TestRow({
   testing,
+  applying,
+  isCurrentActive,
+  providerLabel,
   result,
   c,
   onTest,
+  onApply,
 }: {
   testing: boolean;
+  applying: boolean;
+  isCurrentActive: boolean;
+  providerLabel: string;
   result?: TestConnectionResult;
   c: GuiPalette;
   onTest: () => void;
+  onApply: () => void;
 }) {
   return (
     <div className="py-3 space-y-2">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-3">
         <span className="text-xs" style={{ color: c.muted }}>
-          验证密钥与接口连通性
+          {isCurrentActive
+            ? `当前正在使用「${providerLabel}」`
+            : `点击右侧「应用」将「${providerLabel}」设为当前渠道`}
         </span>
-        <button
-          type="button"
-          disabled={testing}
-          onClick={onTest}
-          className="px-3 py-1 rounded-md text-xs cursor-pointer disabled:opacity-50"
-          style={{
-            background: c.subtleBg,
-            border: `1px solid ${c.border}`,
-            color: c.text,
-          }}
-        >
-          {testing ? "测试中…" : "测试连接"}
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={testing}
+            onClick={onTest}
+            className="px-3 py-1 rounded-md text-xs cursor-pointer disabled:opacity-50"
+            style={{
+              background: c.subtleBg,
+              border: `1px solid ${c.border}`,
+              color: c.text,
+            }}
+          >
+            {testing ? "测试中…" : "测试连接"}
+          </button>
+          <button
+            type="button"
+            disabled={isCurrentActive || applying}
+            onClick={onApply}
+            className="px-3.5 py-1 rounded-md text-xs font-medium cursor-pointer disabled:cursor-default transition-colors"
+            style={
+              isCurrentActive
+                ? {
+                    background: c.subtleBg,
+                    border: `1px solid ${c.border}`,
+                    color: c.muted,
+                  }
+                : {
+                    background: c.btnBg,
+                    color: c.btnText,
+                    opacity: applying ? 0.65 : 1,
+                  }
+            }
+          >
+            {isCurrentActive ? "当前使用中" : applying ? "应用中…" : "应用"}
+          </button>
+        </div>
       </div>
       {result && (
         <div
