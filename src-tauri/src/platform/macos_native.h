@@ -1,0 +1,48 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct {
+    int32_t x, y, width, height;
+} EchoRect;
+
+typedef struct {
+    char *app_id;
+    char *text;
+    char *placeholder;
+    EchoRect rect;
+    bool secure;
+    bool editable;
+} EchoInput;
+
+enum EchoSignal {
+    EchoForeground, EchoFocus, EchoValue, EchoSelection, EchoImeStart,
+    EchoImeChange, EchoImeEnd, EchoKey, EchoDelete, EchoEnter, EchoEscape
+};
+
+typedef void (*EchoSignalCallback)(int32_t);
+typedef void (*EchoActionCallback)(int32_t, int32_t, int32_t);
+
+typedef struct {
+    const char *text;
+    const char *language;
+    const char *font;
+    uint32_t status, theme, opacity, lines, size;
+    EchoRect anchor;
+    bool pinned, sync_width;
+} EchoOverlay;
+
+bool echo_ax_trusted(void);
+bool echo_input_monitoring(void);
+void echo_request_input_monitoring(void);
+bool echo_system_dark(void);
+void echo_watch(EchoSignalCallback callback);
+bool echo_read_input(EchoInput *out, bool copy);
+void echo_free_input(EchoInput *input);
+bool echo_replace_input(const uint8_t *text, size_t length,
+                        const uint8_t *expected, size_t expected_length, const char *expected_app);
+void echo_overlay_start(EchoActionCallback callback);
+void echo_overlay_render(const EchoOverlay *overlay);
+void echo_overlay_hide(bool fade);

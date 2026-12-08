@@ -109,7 +109,7 @@ impl ScheduleOpts {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReadyReplacement {
-    Direct(String),
+    Direct { translation: String, source: String },
     TruncatedNeedsFull {
         full_text: String,
         full_char_count: usize,
@@ -635,7 +635,10 @@ impl StateMachine {
                         return;
                     }
                     if ctx.text != prev_text {
-                        sm.schedule_from_context(ctx, ScheduleOpts::normal()).await;
+                        sm.schedule_from_context(ctx, ScheduleOpts {
+                            from_key_activity: cfg!(target_os = "macos"),
+                            ..ScheduleOpts::normal()
+                        }).await;
                         return;
                     }
                 }
@@ -720,6 +723,19 @@ impl StateMachine {
         let text_shrunk = {
             let now = Instant::now();
             let mut data = self.data.lock().await;
+            if cfg!(target_os = "macos") && ctx.capability == ReadCapability::Unsupported
+                && ctx.app_id == data.last_observed_app && !ctx.is_password && !opts.force_immediate
+                && (data.overlay_visible || data.in_flight_cancel.is_some() || data.full_replace_cancel.is_some())
+            {
+                // Passive AX reads have no value for editors captured through Copy.
+                // A subsequent editing key invalidates the clipboard preview.
+                let edited = opts.from_key_activity || opts.from_delete;
+                drop(data);
+                if edited {
+                    self.dismiss().await;
+                }
+                return;
+            }
             let cancelled_full_replace = data.cancel_full_replace_if_text_changed(&ctx.text);
             if cancelled_full_replace {
                 data.last_translated_text = None;
@@ -1491,16 +1507,16 @@ impl StateMachine {
     }
 
     pub async fn accept_current(self: &Arc<Self>) -> Result<(), String> {
-        let replacement = {
+        let (replacement, expected_app) = {
             let mut data = self.data.lock().await;
             let Some(rep) = data.current_replacement.take() else {
                 return Err("当前没有可替换的译文".to_string());
             };
-            rep
+            (rep, data.last_observed_app.clone())
         };
 
         match replacement {
-            ReadyReplacement::Direct(tr) => {
+            ReadyReplacement::Direct { translation: tr, source } => {
                 {
                     let mut data = self.data.lock().await;
                     data.overlay_visible = false;
@@ -1544,7 +1560,7 @@ impl StateMachine {
                 let _ = self.bridge.hide_native_overlay(false);
 
                 let bridge = Arc::clone(&self.bridge);
-                tokio::task::spawn_blocking(move || bridge.replace_text(&tr))
+                tokio::task::spawn_blocking(move || bridge.replace_text_checked(&tr, &source, &expected_app))
                     .await
                     .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())
@@ -1649,6 +1665,7 @@ impl StateMachine {
                         pair.source_lang,
                         pair.target_lang,
                         input_rect,
+                        expected_app,
                         cancel,
                     )
                     .await;
@@ -1666,6 +1683,7 @@ impl StateMachine {
         source_lang: String,
         target_lang: String,
         input_rect: Option<ScreenRect>,
+        expected_app: String,
         cancel: CancellationToken,
     ) {
         let cfg = self.config_store.get();
@@ -1803,7 +1821,13 @@ impl StateMachine {
                 self.cache.put(cache_key, translated.clone());
                 let _ = self.bridge.hide_native_overlay(false);
                 let bridge = Arc::clone(&self.bridge);
-                let _ = tokio::task::spawn_blocking(move || bridge.replace_text(&translated)).await;
+                let replacement = tokio::task::spawn_blocking(move || {
+                    bridge.replace_text_checked(&translated, &full_text, &expected_app)
+                })
+                .await;
+                if let Ok(Err(error)) = replacement {
+                    log::warn!("Full-text replacement skipped: {error}");
+                }
             }
             Err(err) => {
                 let msg = err.to_string();
@@ -1986,6 +2010,12 @@ impl StateMachine {
 
         let anchor = if let Some(win) = self.app.get_webview_window("settings") {
             if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+                // The macOS panel and accessibility coordinates are in screen points.
+                #[cfg(target_os = "macos")]
+                let (pos, size) = {
+                    let scale = win.scale_factor().unwrap_or(1.0);
+                    (pos.to_logical::<i32>(scale), size.to_logical::<u32>(scale))
+                };
                 Some(ScreenRect {
                     x: pos.x + (size.width as i32 - 436).max(0) / 2,
                     y: pos.y + 120,
@@ -2060,7 +2090,7 @@ fn build_render_state(
 
 fn is_own_app(app_id: &str) -> bool {
     let lower = app_id.trim().to_ascii_lowercase();
-    lower == "echotype.exe" || lower == "echotype"
+    matches!(lower.as_str(), "echotype.exe" | "echotype" | "com.echotype.app")
 }
 
 pub fn is_ime_overlay_process(app_id: &str) -> bool {
@@ -2094,7 +2124,10 @@ fn build_ready_replacement(
     input_rect: Option<ScreenRect>,
 ) -> ReadyReplacement {
     if !sliced.truncated {
-        ReadyReplacement::Direct(translated.to_string())
+        ReadyReplacement::Direct {
+            translation: translated.to_string(),
+            source: full_text.to_string(),
+        }
     } else {
         ReadyReplacement::TruncatedNeedsFull {
             full_text: full_text.to_string(),
@@ -2452,7 +2485,10 @@ mod tests {
         let not_truncated = slice_for_translation("你好世界", 10, true);
         assert_eq!(
             build_ready_replacement(&not_truncated, "你好世界", "Hello world", "zh", "en", None),
-            ReadyReplacement::Direct("Hello world".to_string())
+            ReadyReplacement::Direct {
+                translation: "Hello world".to_string(),
+                source: "你好世界".to_string(),
+            }
         );
 
         let truncated = slice_for_translation("1234567890", 4, true);

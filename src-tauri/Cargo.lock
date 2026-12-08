@@ -909,6 +909,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "async-trait",
+ "cc",
  "chrono",
  "directories",
  "env_logger",

@@ -108,6 +108,16 @@ function NavIcon({ id }: { id: NavTab }) {
   );
 }
 
+const isMac = typeof navigator !== "undefined" && /Mac/.test(navigator.platform);
+
+function shortcutLabel(token: string): string {
+  const key = token.trim().toLowerCase();
+  if (key === "super" || key === "command" || key === "cmd" || key === "win") {
+    return isMac ? "Cmd" : "Win";
+  }
+  return isMac && (key === "alt" || key === "option") ? "Option" : token;
+}
+
 export function SettingsApp() {
   const initialBootstrap =
     typeof window !== "undefined" ? window.__ECHOTYPE_BOOTSTRAP__ : undefined;
@@ -124,6 +134,25 @@ export function SettingsApp() {
   );
   const [applyingProvider, setApplyingProvider] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [permissions, setPermissions] = useState<Awaited<ReturnType<typeof ipc.getPermissions>> | null>(null);
+
+  useEffect(() => {
+    if (!isMac) return;
+    let active = true;
+    const refresh = () => {
+      void ipc.getPermissions().then((value) => {
+        if (active) setPermissions(value);
+      }).catch(() => {});
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
+    const timer = window.setInterval(refresh, 1600);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", refresh);
+      window.clearInterval(timer);
+    };
+  }, []);
 
   const configRef = useRef<AppConfig | null>(initialBootstrap?.config ?? null);
   const shownReadyRef = useRef(false);
@@ -1001,6 +1030,34 @@ export function SettingsApp() {
                 : "max-w-2xl mx-auto space-y-3.5"
             }
           >
+            {isMac && permissions && (!permissions.accessibilityGranted || permissions.inputMonitoringGranted === false) && (
+              <aside
+                aria-label="macOS 权限"
+                className="p-3 rounded-[9px] flex items-center justify-between gap-3"
+                style={{ background: c.subtleBg, color: c.text }}
+              >
+                <div>
+                  <div className="text-xs font-medium">
+                    {permissions.accessibilityGranted ? "需要输入监控权限" : "需要辅助功能权限"}
+                  </div>
+                  <p className="text-[11px] mt-1" style={{ color: c.muted }}>
+                    {permissions.accessibilityGranted
+                      ? "在「隐私与安全性 → 输入监控」中允许 EchoType，启用实时键盘活动检测。"
+                      : permissions.message}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="shrink-0 px-2.5 py-1.5 rounded-md text-xs cursor-pointer"
+                  style={{ background: c.btnBg, color: c.btnText }}
+                  onClick={() => void ipc.openMacPermissions(
+                    permissions.accessibilityGranted ? "inputMonitoring" : "accessibility"
+                  ).catch((error) => setToast(String(error)))}
+                >
+                  打开系统设置
+                </button>
+              </aside>
+            )}
             {tab === "providers" && (
               <>
                 <div className="grid grid-cols-3 gap-2.5">
@@ -1079,7 +1136,7 @@ export function SettingsApp() {
                   <SectionCard c={c}>
                     <FlatSecretRow
                       label="Auth Key"
-                      hint="加密存于 Windows 凭据管理器（末尾带 :fx 自动使用免费接口）"
+                      hint={`加密存于${isMac ? " macOS 钥匙串" : " Windows 凭据管理器"}（末尾带 :fx 自动使用免费接口）`}
                       hasSaved={secrets.hasDeeplKey}
                       value={deeplKeyInput}
                       placeholder="输入 DeepL Auth Key"
@@ -1536,7 +1593,7 @@ export function SettingsApp() {
                 <SectionCard title="触发与字数限制" c={c}>
                   <FlatRow
                     label="回声模式"
-                    hint={`开启后每次输入自动实时翻译；关闭后按 ${config.acceptShortcut || "Alt+Enter"} 触发翻译，出译文后再按一次替换`}
+                    hint={`开启后每次输入自动实时翻译；关闭后按 ${(config.acceptShortcut || "Alt+Enter").split("+").map(shortcutLabel).join("+")} 触发翻译，出译文后再按一次替换`}
                     c={c}
                   >
                     <FlatSwitch
@@ -2301,9 +2358,11 @@ export function SettingsApp() {
                   style={{ borderBottom: `1px solid ${c.border}` }}
                 >
                   <div className="text-xs font-medium">
-                    {config.scopeMode === "blacklist"
-                      ? "屏蔽进程列表（每行一个，如 windowsterminal.exe）"
-                      : "允许生效进程列表（每行一个，如 chrome.exe）"}
+                    {isMac
+                      ? `${config.scopeMode === "blacklist" ? "屏蔽" : "允许"}的 App Bundle ID（每行一个，如 com.google.Chrome）`
+                      : config.scopeMode === "blacklist"
+                        ? "屏蔽进程列表（每行一个，如 windowsterminal.exe）"
+                        : "允许生效进程列表（每行一个，如 chrome.exe）"}
                   </div>
                   <textarea
                     rows={8}
@@ -2627,7 +2686,7 @@ function ShortcutRecorder({
                         color: c.text,
                       }}
                     >
-                      {mod === "Super" ? "Win" : mod}
+                      {shortcutLabel(mod)}
                     </kbd>
                   ))}
                   <span className="text-[11px]" style={{ color: c.muted }}>
@@ -2666,7 +2725,7 @@ function ShortcutRecorder({
                         color: c.text,
                       }}
                     >
-                      {tok.toLowerCase() === "super" ? "Win" : tok}
+                      {shortcutLabel(tok)}
                     </kbd>
                   </span>
                 ))
@@ -3421,7 +3480,7 @@ function UpdateModal({
             )}
             {!canInstallDirectly && (
               <div className="text-[11px]" style={{ color: c.muted }}>
-                当前 Release 暂未附上 Windows 安装包，请前往 GitHub 页面手动下载。
+                当前 Release 暂未附上适用于这台电脑的安装包，请前往 GitHub 页面查看。
               </div>
             )}
           </div>
@@ -3518,7 +3577,7 @@ function UpdateModal({
                   color: c.btnText,
                 }}
               >
-                {downloading ? "正在更新…" : "下载并安装"}
+                {downloading ? "正在更新…" : isMac ? "下载并打开 DMG" : "下载并安装"}
               </button>
             )}
           </div>

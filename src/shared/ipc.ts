@@ -11,6 +11,13 @@ import type {
 } from "./types";
 
 export const ipc = {
+  getPermissions: () => invoke<{
+    accessibilityGranted: boolean;
+    inputMonitoringGranted?: boolean;
+    message?: string;
+  }>("get_permissions"),
+  openMacPermissions: (permission: "accessibility" | "inputMonitoring") =>
+    invoke<void>("open_macos_permission_settings", { permission }),
   getConfig: () => invoke<AppConfig>("get_config"),
   saveConfig: (nextConfig: AppConfig) =>
     invoke<AppConfig>("save_config", { nextConfig }),

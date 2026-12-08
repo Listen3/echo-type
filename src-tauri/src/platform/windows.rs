@@ -645,6 +645,7 @@ impl PlatformBridge for WindowsBridge {
 
     fn check_permissions(&self) -> PermissionStatus {
         PermissionStatus {
+            input_monitoring_granted: None,
             accessibility_granted: true,
             message: None,
         }

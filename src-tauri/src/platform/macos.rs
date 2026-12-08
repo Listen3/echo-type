@@ -1,52 +1,235 @@
+use std::ffi::{c_char, CStr, CString};
+use std::sync::{Mutex, OnceLock};
+
 use anyhow::{anyhow, Result};
 use tokio::sync::mpsc::Sender;
 
-use crate::platform::{
-    FocusedInputContext, InputSignal, OverlayAction, OverlayRenderState, PermissionStatus,
-    PlatformBridge,
+use super::{
+    macos_overlay, FocusedInputContext, InputSignal, OverlayAction, OverlayRenderState,
+    PermissionStatus, PlatformBridge, ReadCapability, ScreenRect,
 };
 
-pub struct MacosBridge;
+static SIGNALS: OnceLock<Sender<InputSignal>> = OnceLock::new();
+
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct NativeRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl From<ScreenRect> for NativeRect {
+    fn from(rect: ScreenRect) -> Self {
+        Self {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct NativeInput {
+    app_id: *mut c_char,
+    text: *mut c_char,
+    placeholder: *mut c_char,
+    rect: NativeRect,
+    secure: bool,
+    editable: bool,
+}
+
+extern "C" {
+    fn echo_ax_trusted() -> bool;
+    fn echo_input_monitoring() -> bool;
+    fn echo_request_input_monitoring();
+    fn echo_system_dark() -> bool;
+    fn echo_watch(callback: extern "C" fn(i32));
+    fn echo_read_input(output: *mut NativeInput, copy: bool) -> bool;
+    fn echo_free_input(input: *mut NativeInput);
+    fn echo_replace_input(
+        text: *const u8,
+        length: usize,
+        expected: *const u8,
+        expected_length: usize,
+        expected_app: *const c_char,
+    ) -> bool;
+}
+
+impl Drop for NativeInput {
+    fn drop(&mut self) {
+        // The native bridge owns and frees all three strings.
+        unsafe { echo_free_input(self) };
+    }
+}
+
+pub(crate) fn system_prefers_dark() -> bool {
+    unsafe { echo_system_dark() }
+}
+
+pub(crate) fn input_monitoring_granted() -> bool {
+    unsafe { echo_input_monitoring() }
+}
+
+pub(crate) fn request_input_monitoring() {
+    unsafe { echo_request_input_monitoring() };
+}
+
+extern "C" fn signal_received(signal: i32) {
+    let signal = match signal {
+        0 => InputSignal::ForegroundChanged,
+        1 => InputSignal::FocusChanged,
+        2 => InputSignal::ValueChanged,
+        3 => InputSignal::TextSelectionChanged,
+        4 => InputSignal::ImeComposing,
+        5 => InputSignal::ImeChanged,
+        6 => InputSignal::ImeEnded,
+        7 => InputSignal::KeyActivity,
+        8 => InputSignal::DeleteActivity,
+        9 => InputSignal::EnterPressed,
+        10 => InputSignal::EscapePressed,
+        _ => return,
+    };
+    if let Some(tx) = SIGNALS.get() {
+        let _ = tx.try_send(signal);
+    }
+}
+
+pub struct MacosBridge {
+    clipboard: Mutex<()>,
+}
 
 impl MacosBridge {
     pub fn new() -> Self {
-        Self
+        Self {
+            clipboard: Mutex::new(()),
+        }
+    }
+
+    fn write_input(
+        &self,
+        translated: &str,
+        source: Option<&str>,
+        app_id: Option<&str>,
+    ) -> Result<()> {
+        let _guard = self
+            .clipboard
+            .lock()
+            .map_err(|_| anyhow!("macOS 剪贴板暂不可用"))?;
+        let app_id = app_id.map(CString::new).transpose()?;
+        let (expected, expected_length) =
+            source.map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+        let replaced = unsafe {
+            echo_replace_input(
+                translated.as_ptr(),
+                translated.len(),
+                expected,
+                expected_length,
+                app_id.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
+            )
+        };
+        if replaced {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "无法替换。请确认原输入内容和焦点未变化，并检查辅助功能权限"
+            ))
+        }
+    }
+
+    fn read_input(&self, copy: bool) -> Option<FocusedInputContext> {
+        let mut input = NativeInput::default();
+        if !unsafe { echo_read_input(&mut input, copy) } {
+            return None;
+        }
+        let read = |ptr: *const c_char| {
+            if ptr.is_null() {
+                return None;
+            }
+            // Pointers are NUL-terminated UTF-8 and valid until NativeInput drops.
+            Some(
+                unsafe { CStr::from_ptr(ptr) }
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        };
+        let rect = &input.rect;
+        Some(FocusedInputContext {
+            app_id: read(input.app_id).unwrap_or_default(),
+            text: read(input.text).unwrap_or_default(),
+            placeholder_hint: read(input.placeholder),
+            input_rect: (rect.width > 0 && rect.height > 0).then_some(ScreenRect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            }),
+            is_password: input.secure,
+            is_editable: input.editable,
+            capability: if input.text.is_null() {
+                ReadCapability::Unsupported
+            } else {
+                ReadCapability::FullText
+            },
+        })
     }
 }
 
 impl PlatformBridge for MacosBridge {
     fn get_focused_context(&self) -> Result<Option<FocusedInputContext>> {
-        Ok(None)
+        Ok(self.read_input(false))
     }
 
-    fn start_watcher(&self, _tx: Sender<InputSignal>) -> Result<()> {
-        Err(anyhow!("macOS AXUIElement adapter planned for Phase 3"))
-    }
-
-    fn start_overlay_host(&self, _action_tx: Sender<OverlayAction>) -> Result<()> {
+    fn start_watcher(&self, tx: Sender<InputSignal>) -> Result<()> {
+        SIGNALS
+            .set(tx)
+            .map_err(|_| anyhow!("macOS input watcher already started"))?;
+        unsafe { echo_watch(signal_received) };
         Ok(())
     }
 
-    fn replace_text(&self, _translated: &str) -> Result<()> {
-        Err(anyhow!("macOS replace_text planned for Phase 3"))
+    fn start_overlay_host(&self, action_tx: Sender<OverlayAction>) -> Result<()> {
+        macos_overlay::start(action_tx)
+    }
+
+    fn replace_text(&self, translated: &str) -> Result<()> {
+        self.write_input(translated, None, None)
+    }
+
+    fn replace_text_checked(&self, translated: &str, source: &str, app_id: &str) -> Result<()> {
+        self.write_input(translated, Some(source), Some(app_id))
     }
 
     fn capture_via_clipboard(&self) -> Result<Option<FocusedInputContext>> {
-        Ok(None)
+        let _guard = self
+            .clipboard
+            .lock()
+            .map_err(|_| anyhow!("macOS 剪贴板暂不可用"))?;
+        Ok(self
+            .read_input(true)
+            .filter(|ctx| !ctx.is_password && !ctx.text.trim().is_empty()))
     }
 
-    fn render_overlay(&self, _state: OverlayRenderState) -> Result<()> {
+    fn render_overlay(&self, state: OverlayRenderState) -> Result<()> {
+        macos_overlay::render(state);
         Ok(())
     }
 
-    fn hide_native_overlay(&self, _fade: bool) -> Result<()> {
+    fn hide_native_overlay(&self, fade: bool) -> Result<()> {
+        macos_overlay::hide(fade);
         Ok(())
     }
 
     fn check_permissions(&self) -> PermissionStatus {
+        let accessibility_granted = unsafe { echo_ax_trusted() };
         PermissionStatus {
-            accessibility_granted: false,
-            message: Some("macOS 辅助功能适配将在 Phase 3 提供".to_string()),
+            accessibility_granted,
+            input_monitoring_granted: Some(input_monitoring_granted()),
+            message: (!accessibility_granted)
+                .then(|| "请在系统设置的「隐私与安全性 → 辅助功能」中允许 EchoType。".to_string()),
         }
     }
 }

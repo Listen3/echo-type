@@ -4,6 +4,8 @@ pub mod single_instance;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(target_os = "macos")]
+mod macos_overlay;
 #[cfg(target_os = "windows")]
 pub mod windows;
 #[cfg(target_os = "windows")]
@@ -64,6 +66,8 @@ pub enum InputSignal {
 #[serde(rename_all = "camelCase")]
 pub struct PermissionStatus {
     pub accessibility_granted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_monitoring_granted: Option<bool>,
     pub message: Option<String>,
 }
 
@@ -101,6 +105,9 @@ pub trait PlatformBridge: Send + Sync {
     fn start_watcher(&self, tx: Sender<InputSignal>) -> Result<()>;
     fn start_overlay_host(&self, action_tx: Sender<OverlayAction>) -> Result<()>;
     fn replace_text(&self, translated: &str) -> Result<()>;
+    fn replace_text_checked(&self, translated: &str, _source: &str, _app_id: &str) -> Result<()> {
+        self.replace_text(translated)
+    }
     fn capture_via_clipboard(&self) -> Result<Option<FocusedInputContext>>;
     fn render_overlay(&self, state: OverlayRenderState) -> Result<()>;
     fn hide_native_overlay(&self, fade: bool) -> Result<()>;

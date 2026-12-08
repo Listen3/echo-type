@@ -91,7 +91,107 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::fs::{self, File, OpenOptions, TryLockError};
+    use std::io;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::UnixDatagram;
+    use std::path::PathBuf;
+    use std::thread;
+    use std::time::Duration;
+
+    pub struct SingleInstanceGuard {
+        _lock: File,
+        socket_path: PathBuf,
+        socket: UnixDatagram,
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.socket_path);
+        }
+    }
+
+    pub fn acquire_or_notify() -> Option<SingleInstanceGuard> {
+        match acquire() {
+            Ok(guard) => guard,
+            Err(error) => {
+                log::error!("Could not acquire the EchoType instance lock: {error}");
+                None
+            }
+        }
+    }
+
+    fn acquire() -> io::Result<Option<SingleInstanceGuard>> {
+        let directory = std::env::temp_dir().join("com.echotype.app");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&directory)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("instance.lock"))?;
+        let socket_path = directory.join("wake.sock");
+        let client = UnixDatagram::unbound()?;
+        client.set_nonblocking(true)?;
+        for _ in 0..40 {
+            match lock.try_lock() {
+                Ok(()) => {
+                    // Only the lock holder may clean up sockets left by interrupted launches.
+                    match fs::remove_file(&socket_path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                    let socket = UnixDatagram::bind(&socket_path)?;
+                    return Ok(Some(SingleInstanceGuard {
+                        _lock: lock,
+                        socket_path,
+                        socket,
+                    }));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    if client.send_to(b"wake", &socket_path).is_ok() {
+                        return Ok(None);
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "EchoType wake socket unavailable",
+        ))
+    }
+
+    impl SingleInstanceGuard {
+        pub fn spawn_wake_listener<F>(&self, on_wake: F)
+        where
+            F: Fn() + Send + 'static,
+        {
+            let Ok(socket) = self.socket.try_clone() else {
+                return;
+            };
+            let _ = thread::Builder::new()
+                .name("echotype-single-instance".to_string())
+                .spawn(move || {
+                    let mut buffer = [0u8; 32];
+                    while let Ok(length) = socket.recv(&mut buffer) {
+                        if &buffer[..length] == b"wake" {
+                            on_wake();
+                        }
+                    }
+                });
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod imp {
     pub struct SingleInstanceGuard {}
 

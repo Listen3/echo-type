@@ -125,6 +125,33 @@ fn get_permissions(state: State<'_, AppState>) -> PermissionStatus {
 }
 
 #[tauri::command]
+fn open_macos_permission_settings(permission: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let anchor = match permission {
+            "accessibility" => "Privacy_Accessibility",
+            "inputMonitoring" => {
+                if !platform::macos::input_monitoring_granted() {
+                    platform::macos::request_input_monitoring();
+                }
+                "Privacy_ListenEvent"
+            }
+            _ => return Err("未知的 macOS 权限".to_string()),
+        };
+        std::process::Command::new("/usr/bin/open")
+            .arg(format!("x-apple.systempreferences:com.apple.settings.PrivacySecuritySettings?{anchor}"))
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = permission;
+        Err("此设置仅适用于 macOS".to_string())
+    }
+}
+
+#[tauri::command]
 async fn get_runtime_status(state: State<'_, AppState>) -> Result<RuntimeStatus, String> {
     Ok(state.state_machine.runtime_status().await)
 }
@@ -354,7 +381,12 @@ fn system_prefers_dark() -> bool {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn system_prefers_dark() -> bool {
+    platform::macos::system_prefers_dark()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn system_prefers_dark() -> bool {
     false
 }
@@ -750,6 +782,7 @@ pub fn run() {
             get_autostart,
             set_autostart,
             get_permissions,
+            open_macos_permission_settings,
             get_runtime_status,
             test_provider_connection,
             list_openai_models,
@@ -777,6 +810,10 @@ pub fn run() {
     });
 
     app.run(move |_app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if matches!(event, tauri::RunEvent::Reopen { .. }) {
+            show_settings_window(_app_handle);
+        }
         let _keep_alive = &instance_guard;
         if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
             if code.is_none() {

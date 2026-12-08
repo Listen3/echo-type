@@ -84,6 +84,7 @@ pub fn compare_semver(a: &str, b: &str) -> Ordering {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn select_windows_installer_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
     let lower_name = |a: &&GitHubAsset| a.name.to_ascii_lowercase();
     assets
@@ -101,7 +102,26 @@ fn select_windows_installer_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset
         .or_else(|| assets.iter().find(|a| lower_name(a).ends_with(".msi")))
 }
 
-fn sanitize_installer_filename(asset_name: &str) -> Result<String> {
+#[cfg(any(target_os = "macos", test))]
+fn select_macos_installer_asset<'a>(assets: &'a [GitHubAsset], arch: &str) -> Option<&'a GitHubAsset> {
+    let matches_arch = |name: &str, arch: &str| match arch {
+        "aarch64" => name.ends_with("_aarch64") || name.ends_with("_arm64")
+            || name.ends_with("-aarch64") || name.ends_with("-arm64"),
+        "x86_64" => name.ends_with("_x64") || name.ends_with("_x86_64")
+            || name.ends_with("-x64") || name.ends_with("-x86_64"),
+        _ => false,
+    };
+    let dmgs = assets.iter().filter_map(|asset| {
+        let name = asset.name.to_ascii_lowercase();
+        Some((asset, name.strip_suffix(".dmg")?.to_string()))
+    });
+    dmgs.clone()
+        .find(|(_, name)| matches_arch(name, arch))
+        .or_else(|| dmgs.clone().find(|(_, name)| name.ends_with("_universal") || name.ends_with("-universal")))
+        .map(|(asset, _)| asset)
+}
+
+fn sanitize_installer_filename(asset_name: &str, extensions: &[&str]) -> Result<String> {
     let trimmed = asset_name.trim();
     if trimmed.is_empty()
         || trimmed.contains('/')
@@ -116,8 +136,8 @@ fn sanitize_installer_filename(asset_name: &str) -> Result<String> {
         .filter(|s| *s == trimmed)
         .ok_or_else(|| anyhow!("无效的安装包文件名：{}", asset_name))?;
     let lower = file_name.to_ascii_lowercase();
-    if !lower.ends_with(".exe") && !lower.ends_with(".msi") {
-        return Err(anyhow!("仅支持 .exe 或 .msi 安装包"));
+    if !extensions.iter().any(|extension| lower.ends_with(extension)) {
+        return Err(anyhow!("当前平台仅支持 {} 安装包", extensions.join(" 或 ")));
     }
     Ok(file_name.to_string())
 }
@@ -157,7 +177,12 @@ pub async fn check_latest_release() -> Result<UpdateInfo> {
     let release: GitHubRelease = resp.json().await.context("解析 GitHub Release 响应失败")?;
     let latest_version = release.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
     let has_update = compare_semver(&latest_version, CURRENT_VERSION) == Ordering::Greater;
+    #[cfg(target_os = "windows")]
     let selected_asset = select_windows_installer_asset(&release.assets);
+    #[cfg(target_os = "macos")]
+    let selected_asset = select_macos_installer_asset(&release.assets, std::env::consts::ARCH);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let selected_asset: Option<&GitHubAsset> = None;
 
     Ok(UpdateInfo {
         current_version: CURRENT_VERSION.to_string(),
@@ -182,7 +207,12 @@ pub async fn download_and_install_update(
     asset_name: &str,
 ) -> Result<()> {
     validate_download_url(download_url)?;
-    let safe_name = sanitize_installer_filename(asset_name)?;
+    let extensions: &[&str] = if cfg!(target_os = "macos") {
+        &[".dmg"]
+    } else {
+        &[".exe", ".msi"]
+    };
+    let safe_name = sanitize_installer_filename(asset_name, extensions)?;
 
     let updates_dir: PathBuf = std::env::temp_dir().join("echotype-updates");
     tokio::fs::create_dir_all(&updates_dir)
@@ -286,11 +316,26 @@ pub async fn download_and_install_update(
         Ok(())
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let status = tokio::process::Command::new("/usr/bin/open")
+            .arg(&final_path)
+            .status()
+            .await
+            .context("无法打开新版 DMG")?;
+        if !status.success() {
+            return Err(anyhow!("无法打开新版 DMG：{status}"));
+        }
+        // Release the installed app so Finder can replace it.
+        app.exit(0);
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = final_path;
         Err(anyhow!(
-            "当前仅支持在 Windows 上自动启动安装程序，请前往 GitHub Releases 页面手动下载"
+            "当前平台不支持自动启动安装程序，请前往 GitHub Releases 页面手动下载"
         ))
     }
 }
@@ -373,12 +418,25 @@ mod tests {
     }
 
     #[test]
+    fn macos_prefers_matching_dmg_with_universal_fallback() {
+        let assets = ["EchoType_0.2.0_universal.dmg", "EchoType_0.2.0_aarch64.dmg",
+            "EchoType_0.2.0_x64.dmg", "EchoType_0.2.0_x64-setup.exe"]
+            .map(|name| GitHubAsset { name: name.to_string(), browser_download_url: String::new(), size: 0 });
+        assert_eq!(select_macos_installer_asset(&assets, "aarch64").unwrap().name, assets[1].name);
+        assert_eq!(select_macos_installer_asset(&assets, "x86_64").unwrap().name, assets[2].name);
+        assert_eq!(select_macos_installer_asset(&assets[..2], "x86_64").unwrap().name, assets[0].name);
+        assert!(select_macos_installer_asset(&assets[1..2], "x86_64").is_none());
+        assert!(sanitize_installer_filename(&assets[0].name, &[".dmg"]).is_ok());
+        assert!(sanitize_installer_filename(&assets[3].name, &[".dmg"]).is_err());
+    }
+
+    #[test]
     fn rejects_path_traversal_and_untrusted_urls() {
-        assert!(sanitize_installer_filename("../evil.exe").is_err());
-        assert!(sanitize_installer_filename("dir/EchoType-setup.exe").is_err());
-        assert!(sanitize_installer_filename("readme.txt").is_err());
+        assert!(sanitize_installer_filename("../evil.exe", &[".exe", ".msi"]).is_err());
+        assert!(sanitize_installer_filename("dir/EchoType-setup.exe", &[".exe", ".msi"]).is_err());
+        assert!(sanitize_installer_filename("readme.txt", &[".exe", ".msi"]).is_err());
         assert_eq!(
-            sanitize_installer_filename("EchoType_0.2.0_x64-setup.exe").unwrap(),
+            sanitize_installer_filename("EchoType_0.2.0_x64-setup.exe", &[".exe", ".msi"]).unwrap(),
             "EchoType_0.2.0_x64-setup.exe"
         );
 

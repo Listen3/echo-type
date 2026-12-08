@@ -9,7 +9,7 @@ pub enum FilterDecision {
 
 pub fn is_app_allowed_by_scope(app_id: &str, config: &AppConfig) -> bool {
     let app = app_id.trim().to_ascii_lowercase();
-    if app == "echotype.exe" {
+    if matches!(app.as_str(), "echotype.exe" | "com.echotype.app") {
         return false;
     }
     match config.scope_mode {
@@ -42,7 +42,7 @@ pub fn evaluate_context(ctx: &FocusedInputContext, config: &AppConfig) -> Filter
     }
 
     let app = ctx.app_id.trim().to_ascii_lowercase();
-    if app == "echotype.exe" {
+    if matches!(app.as_str(), "echotype.exe" | "com.echotype.app") {
         return FilterDecision::Skip("self_process");
     }
 
