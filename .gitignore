@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+dist-ssr/
+src-tauri/target/
+
+# OS & Logs
+.DS_Store
+Thumbs.db
+*.log
+
+# Local env
+.env
+.env.local

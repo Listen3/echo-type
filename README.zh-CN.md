@@ -1,0 +1,101 @@
+# EchoType（回声译）
+
+[English](./README.md) | 简体中文
+
+> **Type in your language, echo in any language.**  
+> 母语落笔，外语回声。
+
+EchoType 是一款开源、轻量、隐私优先的桌面端「边写边译」助手。无需替换你习惯的输入法，在桌面各类输入框打字时自动在上方无感悬浮实时译文条，支持一键或快捷键将译文回填替换。
+
+---
+
+## 核心特性
+
+- **不抢占焦点的原生悬浮条**：通过 Windows UI Automation（UIA）定位焦点输入框，由 Direct2D / DirectWrite 原生分层窗口贴边渲染，打字过程零打断。
+- **低延迟即打即译与删字重译**：默认防抖优化至快译 `300ms` / AI `420ms`，内置 TLS/TCP 连接预热、输入法拼音组词防误触，以及删改文本后的快速重译与会话缓存秒级回溯。
+- **一键替换原文**：按 `Alt+Enter` 或点击译文 / **使用** 按钮即可安全替换输入框内容（自动备份并还原原有剪贴板文本）。
+- **自绘窗口兜底模式**：针对未暴露完整 UIA 文本接口的自绘或特殊输入框，支持按 `Alt+T` 通过剪贴板主动抓词预览并替换。
+- **BYOK 多引擎路由**：支持 DeepL（Free / Pro）、腾讯云翻译 TMT（TC3-HMAC-SHA256 签名）以及 OpenAI 兼容协议（OpenAI、DeepSeek、硅基流动、阿里百炼、本地 Ollama 等，支持 SSE 流式输出）。
+- **隐私与作用域控制**：所有 API Key 均存储在系统原生凭据库（Windows Credential Manager / macOS Keychain），不明文落盘；自动跳过密码框，并支持进程黑白名单。
+
+---
+
+## 使用说明
+
+### 1. 首次配置
+
+1. 启动 EchoType（右键系统托盘图标 → **打开设置**）。
+2. 在 **翻译引擎** 中选择 `DeepL`、`腾讯翻译` 或 `AI 兼容`，填入密钥或本地 Ollama 地址并点击 **测试连接**。
+3. 在 **常规设置** 中选择目标语种（如 `en` / `zh` / `ja` / `ko`）及是否启用中英双向互译。
+
+### 2. 日常输入与操作
+
+在浏览器、聊天工具或编辑器等输入框中正常输入，停顿片刻即可在输入栏正上方看到实时译文；增删文字会自动更新译文，也可拖动译文条固定位置。
+
+### 快捷键与交互
+
+| 操作 | 默认方式 | 说明 |
+| --- | --- | --- |
+| 采纳并替换原文 | `Alt+Enter` / 点击译文或 **使用** | 自动备份并还原剪贴板原有文本 |
+| 兜底抓词预览 | `Alt+T` | 用于不支持 UIA 读值的自绘输入框 |
+| 全局暂停 / 恢复 | `Ctrl+Shift+E` | 可在设置中自定义组合键 |
+| 关闭本次悬浮条 | `Esc` / 点击 `×` | 忽略当前条目的翻译提示 |
+| 切换目标语种 | 点击语种标签 / 托盘菜单 | 在 `en` / `zh` / `ja` / `ko` 间切换并立即重译 |
+
+---
+
+## 支持的翻译引擎
+
+| 引擎 | 类型 | 默认防抖 | 说明 |
+| --- | --- | --- | --- |
+| **DeepL API** | 传统快译 | `300 ms` | 支持 Free（`:fx`）、Pro 及自定义端点 |
+| **腾讯云机器翻译 TMT** | 传统快译 | `300 ms` | 原生 TC3-HMAC-SHA256 签名直连 |
+| **OpenAI 兼容协议** | 大模型 / 流式 | `420 ms` | 支持 OpenAI、DeepSeek、硅基流动、Ollama 及自定义 Prompt |
+
+> 可在 **设置 → 常规** 中自定义防抖延迟（`80 ms` – `2500 ms`）；输入纯拼音未上屏时会自动延长等待窗口。
+
+---
+
+## 本地开发与构建
+
+### 前置依赖（Windows）
+
+- Node.js `>= 20` 与 `pnpm`
+- Rust（`stable-x86_64-pc-windows-msvc`）与 Visual Studio Build Tools（C++ 桌面开发工作负载 + Windows SDK）
+- Microsoft Edge WebView2 Runtime
+
+### 常用命令
+
+```bash
+# 安装前端依赖
+pnpm install
+
+# 启动本地开发调试
+pnpm tauri dev
+
+# 前端检查构建与 Rust 单元测试
+pnpm build
+cargo test --manifest-path src-tauri/Cargo.toml
+
+# 编译 Release 版本并生成 NSIS 安装包
+pnpm tauri build
+```
+
+---
+
+## 技术栈
+
+- **桌面框架**：Tauri v2
+- **后端与系统层**：Rust（`tokio`、`reqwest`、`windows` UIA / Win32 / Direct2D / DirectWrite、`keyring`、`whatlang`、`lru`、`arboard`）
+- **设置窗口 UI**：React 19 + TypeScript + Tailwind CSS v4
+
+## 路线图
+
+- [x] **Phase 1**：Windows UIA 实时监听 + Direct2D 不抢焦点悬浮条 + DeepL / 腾讯翻译 / OpenAI 兼容接入
+- [ ] **Phase 2**：复杂富文本与自绘窗口兼容打磨
+- [ ] **Phase 3**：macOS（`AXUIElement` + `NSPanel`）适配
+- [ ] **Phase 4**：Linux（X11 + AT-SPI2）实验性支持
+
+## License
+
+[MIT](./LICENSE)

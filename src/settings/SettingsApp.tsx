@@ -1,0 +1,2681 @@
+import { useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { ipc, LANG_LABELS, LANG_SHORT, LANG_ZH_HINT } from "../shared/ipc";
+import { OverlayText } from "../shared/OverlayText";
+import {
+  FONT_PRESETS,
+  type GuiPalette,
+  isGuiThemeDark,
+  resolveFontFamily,
+  resolveGuiSettingsPalette,
+  THEME_LIST,
+  THEMES,
+} from "../shared/themes";
+import type {
+  AppConfig,
+  GuiTheme,
+  ProviderId,
+  SecretKind,
+  SecretStatus,
+  TestConnectionResult,
+  UiTheme,
+} from "../shared/types";
+
+type NavTab = "providers" | "general" | "appearance" | "privacy";
+
+const LLM_PRESETS = [
+  { name: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+  { name: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+  { name: "硅基流动", baseUrl: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-7B-Instruct" },
+  { name: "Ollama", baseUrl: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b" },
+];
+
+const SAMPLE_PREVIEW: Record<string, string> = {
+  "你好，下午方便开个短会吗？": "Hi, are you free for a quick meeting this afternoon?",
+  "三端协同开发方案已经确认": "The cross-platform development plan is confirmed",
+  "好的，我马上发给你": "Sure, I'll send it to you right away.",
+  "这是第一句上下文说明，后面还有一段更长的跨平台技术实现细节和排期同步，用于测试悬浮条在内容过长时的多行换行与尾部优先显示效果。":
+    "Here is the initial context overview, followed by a much longer section covering cross-platform architecture details, UIA thread isolation, and milestone schedules so you can test multi-line wrapping and tail-first scrolling right here.",
+};
+
+function mockPreviewTranslate(text: string): string {
+  const t = text.trim();
+  if (!t) return "";
+  if (SAMPLE_PREVIEW[t]) return SAMPLE_PREVIEW[t];
+  if (/^[\x00-\x7F]+$/.test(t)) return `（中文译文）${t}`;
+  return `Translated preview: "${t}"`;
+}
+
+function NavIcon({ id }: { id: NavTab }) {
+  const props = {
+    viewBox: "0 0 16 16",
+    className: "w-3.5 h-3.5 shrink-0",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.65,
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+  };
+  if (id === "providers") {
+    return (
+      <svg {...props}>
+        <path d="M8.5 1.8L4 9h4l-.5 5.2L12 7H8l.5-5.2z" />
+      </svg>
+    );
+  }
+  if (id === "general") {
+    return (
+      <svg {...props}>
+        <circle cx="8" cy="8" r="5.5" />
+        <path d="M2.5 8h11M8 2.5c1.9 2.1 1.9 8.9 0 11" />
+      </svg>
+    );
+  }
+  if (id === "appearance") {
+    return (
+      <svg {...props}>
+        <rect x="2.2" y="2.8" width="11.6" height="10.4" rx="2.2" />
+        <path d="M2.2 6.5h11.6" />
+      </svg>
+    );
+  }
+  return (
+    <svg {...props}>
+      <path d="M8 1.8l4.8 1.9v3.9c0 3.1-2 5.3-4.8 6.3-2.8-1-4.8-3.2-4.8-6.3V3.7z" />
+    </svg>
+  );
+}
+
+export function SettingsApp() {
+  const [tab, setTab] = useState<NavTab>("providers");
+  const [config, setConfig] = useState<AppConfig | null>(null);
+  const [secrets, setSecrets] = useState<SecretStatus | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const [deeplKeyInput, setDeeplKeyInput] = useState("");
+  const [tencentIdInput, setTencentIdInput] = useState("");
+  const [tencentKeyInput, setTencentKeyInput] = useState("");
+  const [openaiKeyInput, setOpenaiKeyInput] = useState("");
+
+  const [testingProvider, setTestingProvider] = useState<ProviderId | null>(null);
+  const [testResults, setTestResults] = useState<
+    Partial<Record<ProviderId, TestConnectionResult>>
+  >({});
+
+  const [processListDraft, setProcessListDraft] = useState("");
+  const [autostart, setAutostart] = useState(false);
+  const [autostartBusy, setAutostartBusy] = useState(false);
+  const [langPickerOpen, setLangPickerOpen] = useState(false);
+  const langPickerRef = useRef<HTMLDivElement>(null);
+
+  // OpenAI-compatible model list state
+  const [openaiModels, setOpenaiModels] = useState<string[]>([]);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [fetchModelsError, setFetchModelsError] = useState<string | null>(null);
+  const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
+  const [modelFiltering, setModelFiltering] = useState(false);
+
+  // Live theme preview sandbox states
+  const [previewBackdrop, setPreviewBackdrop] = useState<"dark" | "light">("dark");
+  const [previewInput, setPreviewInput] = useState("你好，下午方便开个短会吗？");
+  const [previewApplied, setPreviewApplied] = useState(false);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewBoxWidth, setPreviewBoxWidth] = useState<"narrow" | "wide">("wide");
+  const [systemDark, setSystemDark] = useState<boolean>(() =>
+    typeof window !== "undefined" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches
+  );
+
+  useEffect(() => {
+    if (!langPickerOpen) return;
+    const onMouseDown = (ev: MouseEvent) => {
+      if (
+        langPickerRef.current &&
+        !langPickerRef.current.contains(ev.target as Node)
+      ) {
+        setLangPickerOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setLangPickerOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [langPickerOpen]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (ev: MediaQueryListEvent) => setSystemDark(ev.matches);
+    setSystemDark(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  const guiThemeVal: GuiTheme = config?.guiTheme ?? "system";
+  const guiIsDark = isGuiThemeDark(guiThemeVal, systemDark);
+
+  useEffect(() => {
+    if (!langPickerOpen) return;
+    const onMouseDown = (ev: MouseEvent) => {
+      if (
+        langPickerRef.current &&
+        !langPickerRef.current.contains(ev.target as Node)
+      ) {
+        setLangPickerOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setLangPickerOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [langPickerOpen]);
+
+  useEffect(() => {
+    document.documentElement.style.colorScheme = guiIsDark ? "dark" : "light";
+  }, [guiIsDark]);
+
+  useEffect(() => {
+    if (!langPickerOpen) return;
+    const onMouseDown = (ev: MouseEvent) => {
+      if (
+        langPickerRef.current &&
+        !langPickerRef.current.contains(ev.target as Node)
+      ) {
+        setLangPickerOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setLangPickerOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [langPickerOpen]);
+
+  useEffect(() => {
+    void loadInitial();
+    const unlisten = listen<AppConfig>("config:updated", (ev) => {
+      setConfig(ev.payload);
+      setProcessListDraft(
+        (ev.payload.scopeMode === "blacklist"
+          ? ev.payload.blacklist
+          : ev.payload.whitelist
+        ).join("\n")
+      );
+    });
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  }, []);
+
+  async function loadInitial() {
+    const [cfg, sec, autoEnabled] = await Promise.all([
+      ipc.getConfig(),
+      ipc.getSecretStatus(),
+      ipc.getAutostart().catch(() => false),
+    ]);
+    setConfig(cfg);
+    setSecrets(sec);
+    setAutostart(autoEnabled);
+    setProcessListDraft(
+      (cfg.scopeMode === "blacklist" ? cfg.blacklist : cfg.whitelist).join("\n")
+    );
+  }
+
+  async function handleToggleAutostart() {
+    if (autostartBusy) return;
+    setAutostartBusy(true);
+    try {
+      const next = await ipc.setAutostart(!autostart);
+      setAutostart(next);
+      showToast(next ? "已开启开机自启" : "已关闭开机自启");
+    } catch (e) {
+      showToast(`设置开机自启失败: ${String(e)}`);
+    } finally {
+      setAutostartBusy(false);
+    }
+  }
+
+  function showToast(msg: string) {
+    setToast(msg);
+    setTimeout(() => setToast(null), 2400);
+  }
+
+  async function patchAndSaveConfig(patch: Partial<AppConfig>): Promise<boolean> {
+    if (!config) return false;
+    const prevCfg = config;
+    const nextCfg: AppConfig = { ...config, ...patch };
+    setConfig(nextCfg);
+    try {
+      const saved = await ipc.saveConfig(nextCfg);
+      setConfig(saved);
+      return true;
+    } catch (e) {
+      setConfig(prevCfg);
+      showToast(`保存失败: ${String(e)}`);
+      return false;
+    }
+  }
+
+  function selectPairLang(side: "secondary" | "target", code: string) {
+    if (!config) return;
+    if (side === "secondary") {
+      if (code === config.secondaryLang) return;
+      const nextTarget =
+        code === config.targetLang ? config.secondaryLang : config.targetLang;
+      void patchAndSaveConfig({ secondaryLang: code, targetLang: nextTarget });
+    } else {
+      if (code === config.targetLang) return;
+      const nextSecondary =
+        code === config.secondaryLang ? config.targetLang : config.secondaryLang;
+      void patchAndSaveConfig({ targetLang: code, secondaryLang: nextSecondary });
+    }
+  }
+
+  function swapLangPair() {
+    if (!config) return;
+    void patchAndSaveConfig({
+      secondaryLang: config.targetLang,
+      targetLang: config.secondaryLang,
+    });
+  }
+
+  async function handleSaveAll() {
+    if (!config) return;
+    setSaving(true);
+    try {
+      const parsedList = processListDraft
+        .split(/\r?\n|,/)
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+
+      const nextCfg: AppConfig = {
+        ...config,
+        blacklist: config.scopeMode === "blacklist" ? parsedList : config.blacklist,
+        whitelist: config.scopeMode === "whitelist" ? parsedList : config.whitelist,
+      };
+
+      if (deeplKeyInput.trim()) {
+        setSecrets(await ipc.saveSecret("deeplApiKey", deeplKeyInput.trim()));
+        setDeeplKeyInput("");
+      }
+      if (tencentIdInput.trim()) {
+        setSecrets(await ipc.saveSecret("tencentSecretId", tencentIdInput.trim()));
+        setTencentIdInput("");
+      }
+      if (tencentKeyInput.trim()) {
+        setSecrets(await ipc.saveSecret("tencentSecretKey", tencentKeyInput.trim()));
+        setTencentKeyInput("");
+      }
+      if (openaiKeyInput.trim()) {
+        setSecrets(await ipc.saveSecret("openAiApiKey", openaiKeyInput.trim()));
+        setOpenaiKeyInput("");
+      }
+
+      const saved = await ipc.saveConfig(nextCfg);
+      setConfig(saved);
+      showToast("已保存");
+    } catch (e) {
+      showToast(`保存失败: ${String(e)}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleDeleteSecret(kind: SecretKind) {
+    const status = await ipc.deleteSecret(kind);
+    setSecrets(status);
+    showToast("已清除密钥");
+  }
+
+  async function handleTestConnection(providerId: ProviderId) {
+    if (!config) return;
+    setTestingProvider(providerId);
+    try {
+      if (providerId === "deepl" && deeplKeyInput.trim()) {
+        setSecrets(await ipc.saveSecret("deeplApiKey", deeplKeyInput.trim()));
+        setDeeplKeyInput("");
+      }
+      if (providerId === "tencent") {
+        if (tencentIdInput.trim()) {
+          setSecrets(await ipc.saveSecret("tencentSecretId", tencentIdInput.trim()));
+          setTencentIdInput("");
+        }
+        if (tencentKeyInput.trim()) {
+          setSecrets(await ipc.saveSecret("tencentSecretKey", tencentKeyInput.trim()));
+          setTencentKeyInput("");
+        }
+      }
+      if (providerId === "openAiCompat" && openaiKeyInput.trim()) {
+        setSecrets(await ipc.saveSecret("openAiApiKey", openaiKeyInput.trim()));
+        setOpenaiKeyInput("");
+      }
+      const res = await ipc.testProviderConnection(providerId, config);
+      setTestResults((prev) => ({ ...prev, [providerId]: res }));
+    } finally {
+      setTestingProvider(null);
+    }
+  }
+
+  async function handleFetchOpenaiModels() {
+    if (!config || fetchingModels) return;
+    setFetchingModels(true);
+    setFetchModelsError(null);
+    try {
+      const models = await ipc.listOpenaiModels(
+        config.openaiCompat.baseUrl,
+        openaiKeyInput.trim() || undefined
+      );
+      setOpenaiModels(models);
+      setModelFiltering(false);
+      setModelDropdownOpen(true);
+      showToast(`已获取 ${models.length} 个模型`);
+    } catch (e) {
+      setFetchModelsError(String(e));
+    } finally {
+      setFetchingModels(false);
+    }
+  }
+
+  if (!config || !secrets) {
+    const loadingPalette = resolveGuiSettingsPalette("system", systemDark);
+    return (
+      <div
+        className="h-screen w-screen flex items-center justify-center text-xs"
+        style={{ background: loadingPalette.railBg, color: loadingPalette.muted }}
+      >
+        正在加载配置…
+      </div>
+    );
+  }
+
+  const c = resolveGuiSettingsPalette(guiThemeVal, systemDark);
+  const overlayTheme = THEMES[config.theme] ?? THEMES.midnightInk;
+  const opacityVal = config.overlayOpacity ?? 65;
+  const maxLinesVal = config.overlayMaxLines ?? 4;
+  const fontFamilyVal = config.overlayFontFamily ?? "system";
+  const fontSizeVal = config.overlayFontSize ?? 13;
+  const resolvedPreviewFont = resolveFontFamily(fontFamilyVal);
+  const previewTranslated = mockPreviewTranslate(previewInput);
+  const previewInputWidth = previewBoxWidth === "narrow" ? 320 : 480;
+  const estPreviewPx = Math.max(
+    260,
+    Math.min(
+      config.syncInputWidth ? previewInputWidth : 440,
+      Math.ceil(previewTranslated.length * (fontSizeVal * 0.64) + 104)
+    )
+  );
+  const previewOverlayWidth = `${estPreviewPx}px`;
+
+  const navItems: { id: NavTab; label: string; desc: string }[] = [
+    { id: "providers", label: "翻译引擎", desc: "管理 DeepL / 腾讯翻译 / AI 兼容接口与本地加密凭据" },
+    { id: "general", label: "通用与语种", desc: "配置自启策略、双向互译规则、字数上限与全局快捷键" },
+    { id: "appearance", label: "外观与主题", desc: "独立控制设置窗口主题，以及悬浮条配色、透明度与字体排版" },
+    { id: "privacy", label: "隐私与范围", desc: "通过黑/白名单管理监听进程，系统密码框自动硬件级静默" },
+  ];
+
+  const activeNavMeta = navItems.find((n) => n.id === tab) ?? navItems[0];
+  const providerMeta: {
+    id: ProviderId;
+    label: string;
+    desc: string;
+    configured: boolean;
+  }[] = [
+    {
+      id: "deepl",
+      label: "DeepL",
+      desc: "译文自然精准 · 支持 :fx 免费密钥",
+      configured: secrets.hasDeeplKey,
+    },
+    {
+      id: "tencent",
+      label: "腾讯翻译",
+      desc: "国内直连低延迟 · 稳定可靠",
+      configured: secrets.hasTencentId && secrets.hasTencentKey,
+    },
+    {
+      id: "openAiCompat",
+      label: "OpenAI 兼容",
+      desc: "DeepSeek / Ollama 流式大模型",
+      configured:
+        secrets.hasOpenaiKey ||
+        config.openaiCompat.baseUrl.includes("127.0.0.1") ||
+        config.openaiCompat.baseUrl.includes("localhost"),
+    },
+  ];
+  const activeProviderLabel =
+    providerMeta.find((p) => p.id === config.activeProvider)?.label ?? "DeepL";
+
+  return (
+    <div
+      className="h-screen w-screen flex p-2.5 pl-0 overflow-hidden text-xs select-none"
+      style={{ background: c.railBg, color: c.text }}
+    >
+      {/* Arc Spatial Recessed Left Sidebar */}
+      <aside className="w-[210px] shrink-0 px-3 py-1.5 flex flex-col justify-between">
+        <div className="space-y-3">
+          {/* Brand Row */}
+          <div className="px-1 pt-0.5 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <span
+                className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center text-[11px] font-bold tracking-tight"
+                style={{ background: c.btnBg, color: c.btnText }}
+              >
+                ET
+              </span>
+              <span className="font-semibold text-[13px] tracking-tight">
+                EchoType
+              </span>
+            </div>
+            <span
+              className="text-[10px] font-mono px-1.5 py-0.5 rounded"
+              style={{
+                background: c.subtleBg,
+                border: `1px solid ${c.border}`,
+                color: c.muted,
+              }}
+            >
+              v0.1
+            </span>
+          </div>
+
+          {/* Arc Pinned Quick-Status Tiles */}
+          <div ref={langPickerRef} className="relative">
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => void ipc.toggleEnabled()}
+                title="点击快速启用 / 暂停实时翻译"
+                className="text-left p-2 rounded-[9px] cursor-pointer transition-colors"
+                style={{
+                  background: c.subtleBg,
+                  border: `1px solid ${c.border}`,
+                  boxShadow: c.tileShadow,
+                }}
+              >
+                <div className="flex items-center justify-between mb-1">
+                  <span
+                    className="w-2 h-2 rounded-full"
+                    style={{
+                      background: config.enabled ? c.successText : c.muted,
+                    }}
+                  />
+                  <span
+                    className="text-[10px] truncate max-w-[54px]"
+                    style={{ color: c.muted }}
+                  >
+                    {activeProviderLabel}
+                  </span>
+                </div>
+                <div className="text-[11px] font-semibold">
+                  {config.enabled ? "运行中" : "已暂停"}
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setLangPickerOpen((prev) => !prev)}
+                aria-expanded={langPickerOpen}
+                title="点击选择互译语种"
+                className="text-left p-2 rounded-[9px] cursor-pointer transition-colors"
+                style={{
+                  background: langPickerOpen ? c.accentSoft : c.subtleBg,
+                  border: `1px solid ${langPickerOpen ? c.btnBg : c.border}`,
+                  boxShadow: c.tileShadow,
+                }}
+              >
+                <div
+                  className="flex items-center justify-between text-[10px] mb-1"
+                  style={{ color: c.muted }}
+                >
+                  <span>当前互译</span>
+                  <span className="text-[9px] leading-none opacity-80">
+                    {langPickerOpen ? "▴" : "▾"}
+                  </span>
+                </div>
+                <div className="text-[11px] font-semibold truncate">
+                  {LANG_SHORT[config.secondaryLang] ??
+                    config.secondaryLang.toUpperCase()}{" "}
+                  ⇄{" "}
+                  {LANG_SHORT[config.targetLang] ??
+                    config.targetLang.toUpperCase()}
+                </div>
+              </button>
+            </div>
+
+            {langPickerOpen && (
+              <div
+                className="absolute left-0 top-full mt-1.5 z-50 w-[236px] rounded-[11px] p-2.5"
+                style={{
+                  background: c.winBg,
+                  border: `1px solid ${c.border}`,
+                  boxShadow:
+                    "0 12px 32px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.18)",
+                }}
+              >
+                <div
+                  className="flex items-center justify-between gap-1.5 pb-2 mb-2"
+                  style={{ borderBottom: `1px solid ${c.border}` }}
+                >
+                  <span
+                    className="flex-1 text-center text-[10px] font-medium"
+                    style={{ color: c.muted }}
+                  >
+                    母语 ·{" "}
+                    <span style={{ color: c.text }}>
+                      {LANG_SHORT[config.secondaryLang] ??
+                        config.secondaryLang.toUpperCase()}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={swapLangPair}
+                    title="对调互译方向"
+                    className="px-2 py-0.5 rounded-[6px] text-[11px] font-medium cursor-pointer transition-colors"
+                    style={{
+                      background: c.subtleBg,
+                      border: `1px solid ${c.border}`,
+                      color: c.text,
+                    }}
+                  >
+                    ⇄
+                  </button>
+                  <span
+                    className="flex-1 text-center text-[10px] font-medium"
+                    style={{ color: c.muted }}
+                  >
+                    目标 ·{" "}
+                    <span style={{ color: c.text }}>
+                      {LANG_SHORT[config.targetLang] ??
+                        config.targetLang.toUpperCase()}
+                    </span>
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(
+                    [
+                      { side: "secondary", selected: config.secondaryLang },
+                      { side: "target", selected: config.targetLang },
+                    ] as const
+                  ).map((col) => (
+                    <div key={col.side} className="space-y-1">
+                      {Object.keys(LANG_ZH_HINT).map((code) => {
+                        const active = col.selected === code;
+                        return (
+                          <button
+                            key={`${col.side}-${code}`}
+                            type="button"
+                            onClick={() => selectPairLang(col.side, code)}
+                            className="w-full px-2 py-1.5 rounded-[7px] flex items-center justify-between text-left cursor-pointer transition-colors"
+                            style={{
+                              background: active ? c.accentSoft : c.subtleBg,
+                              border: `1px solid ${active ? c.btnBg : "transparent"}`,
+                              color: c.text,
+                            }}
+                          >
+                            <span className="text-[11px] font-semibold">
+                              {LANG_SHORT[code] ?? code.toUpperCase()}
+                            </span>
+                            <span
+                              className="text-[10px]"
+                              style={{ color: active ? c.text : c.muted }}
+                            >
+                              {LANG_ZH_HINT[code]}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Left Navigation List */}
+          <nav className="space-y-1 pt-0.5">
+            {navItems.map((item) => {
+              const act = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setTab(item.id)}
+                  className="w-full text-left px-2.5 py-2 rounded-[8px] cursor-pointer transition-all flex items-center gap-2.5"
+                  style={{
+                    background: act ? c.activeNavBg : "transparent",
+                    color: act ? c.activeNavText : c.muted,
+                    fontWeight: act ? 500 : 400,
+                    border: act
+                      ? `1px solid ${c.border}`
+                      : "1px solid transparent",
+                    boxShadow: act ? c.tileShadow : undefined,
+                  }}
+                >
+                  <NavIcon id={item.id} />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+
+        {/* Bottom Master Switch */}
+        <div
+          className="px-2.5 py-2 rounded-[9px] flex items-center justify-between"
+          style={{
+            background: c.subtleBg,
+            border: `1px solid ${c.border}`,
+          }}
+        >
+          <span className="text-[11.5px]" style={{ color: c.text }}>
+            实时监听
+          </span>
+          <FlatSwitch
+            checked={config.enabled}
+            c={c}
+            onToggle={() => void ipc.toggleEnabled()}
+          />
+        </div>
+      </aside>
+
+      {/* Right Elevated Floating Sheet */}
+      <main
+        className="flex-1 flex flex-col min-w-0 rounded-[14px] overflow-hidden"
+        style={{
+          background: c.winBg,
+          border: `1px solid ${c.border}`,
+          boxShadow: c.sheetShadow,
+        }}
+      >
+        <header
+          className="px-6 py-3.5 flex items-center justify-between gap-4 shrink-0"
+          style={{ borderBottom: `1px solid ${c.border}` }}
+        >
+          <div className="min-w-0">
+            <h1 className="font-semibold text-[15px] leading-tight">
+              {activeNavMeta.label}
+            </h1>
+            <p className="text-[11px] mt-0.5 truncate" style={{ color: c.muted }}>
+              {activeNavMeta.desc}
+            </p>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            {toast && (
+              <span
+                className="text-[11px] px-2 py-0.5 rounded"
+                style={{
+                  background: c.greenSoft,
+                  color: c.successText,
+                }}
+              >
+                {toast}
+              </span>
+            )}
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void handleSaveAll()}
+              className="px-3.5 py-1.5 rounded-[7px] text-xs font-medium cursor-pointer disabled:opacity-50"
+              style={{ background: c.btnBg, color: c.btnText }}
+            >
+              {saving ? "保存中…" : "保存"}
+            </button>
+          </div>
+        </header>
+
+        <div className="flex-1 overflow-y-auto px-6 py-5 select-text">
+          <div className="max-w-2xl mx-auto space-y-4">
+            {tab === "providers" && (
+              <>
+                <div className="grid grid-cols-3 gap-2.5">
+                  {providerMeta.map((p) => {
+                    const act = config.activeProvider === p.id;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() =>
+                          setConfig({ ...config, activeProvider: p.id })
+                        }
+                        className="text-left p-3 rounded-[10px] cursor-pointer transition-colors space-y-1"
+                        style={{
+                          background: act ? c.accentSoft : c.cardBg,
+                          border: `1px solid ${act ? c.btnBg : c.border}`,
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-[12.5px]">
+                            {p.label}
+                          </span>
+                          <span
+                            className="text-[10px] px-1.5 py-0.5 rounded-full"
+                            style={{
+                              background: p.configured ? c.greenSoft : c.subtleBg,
+                              color: p.configured ? c.successText : c.muted,
+                            }}
+                          >
+                            {p.configured ? "已就绪" : "待配置"}
+                          </span>
+                        </div>
+                        <div
+                          className="text-[11px] truncate"
+                          style={{ color: c.muted }}
+                        >
+                          {p.desc}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {config.activeProvider === "deepl" && (
+                  <SectionCard c={c}>
+                    <FlatSecretRow
+                      label="Auth Key"
+                      hint="加密存于 Windows 凭据管理器（末尾带 :fx 自动使用免费接口）"
+                      hasSaved={secrets.hasDeeplKey}
+                      value={deeplKeyInput}
+                      placeholder="输入 DeepL Auth Key"
+                      c={c}
+                      onChange={setDeeplKeyInput}
+                      onDelete={() => void handleDeleteSecret("deeplApiKey")}
+                    />
+                    <FlatRow
+                      label="使用 Free 端点"
+                      hint="api-free.deepl.com"
+                      c={c}
+                    >
+                      <FlatSwitch
+                        checked={config.deepl.useFreeApi}
+                        c={c}
+                        onToggle={() =>
+                          setConfig({
+                            ...config,
+                            deepl: {
+                              ...config.deepl,
+                              useFreeApi: !config.deepl.useFreeApi,
+                            },
+                          })
+                        }
+                      />
+                    </FlatRow>
+                    <FlatRow
+                      label="自定义端点"
+                      hint="可选，留空走官方地址"
+                      c={c}
+                    >
+                      <input
+                        type="text"
+                        value={config.deepl.customEndpoint}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            deepl: {
+                              ...config.deepl,
+                              customEndpoint: e.target.value,
+                            },
+                          })
+                        }
+                        placeholder="https://..."
+                        className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
+                        style={{
+                          background: c.inputBg,
+                          border: `1px solid ${c.border}`,
+                          color: c.text,
+                        }}
+                      />
+                    </FlatRow>
+                    <TestRow
+                      testing={testingProvider === "deepl"}
+                      result={testResults.deepl}
+                      c={c}
+                      onTest={() => void handleTestConnection("deepl")}
+                    />
+                  </SectionCard>
+                )}
+
+                {config.activeProvider === "tencent" && (
+                  <SectionCard c={c}>
+                    <FlatSecretRow
+                      label="SecretId"
+                      hint="腾讯云访问密钥 ID"
+                      hasSaved={secrets.hasTencentId}
+                      value={tencentIdInput}
+                      placeholder="输入腾讯云 SecretId"
+                      c={c}
+                      onChange={setTencentIdInput}
+                      onDelete={() =>
+                        void handleDeleteSecret("tencentSecretId")
+                      }
+                    />
+                    <FlatSecretRow
+                      label="SecretKey"
+                      hint="腾讯云访问密钥 Key"
+                      hasSaved={secrets.hasTencentKey}
+                      value={tencentKeyInput}
+                      placeholder="输入腾讯云 SecretKey"
+                      c={c}
+                      onChange={setTencentKeyInput}
+                      onDelete={() =>
+                        void handleDeleteSecret("tencentSecretKey")
+                      }
+                    />
+                    <FlatRow label="地域 (Region)" c={c}>
+                      <select
+                        value={config.tencent.region}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            tencent: { ...config.tencent, region: e.target.value },
+                          })
+                        }
+                        className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
+                        style={{
+                          background: c.inputBg,
+                          border: `1px solid ${c.border}`,
+                          color: c.text,
+                        }}
+                      >
+                        <option value="ap-guangzhou">
+                          华南地区（广州 ap-guangzhou）
+                        </option>
+                        <option value="ap-shanghai">
+                          华东地区（上海 ap-shanghai）
+                        </option>
+                        <option value="ap-beijing">
+                          华北地区（北京 ap-beijing）
+                        </option>
+                        <option value="ap-hongkong">
+                          港澳台（香港 ap-hongkong）
+                        </option>
+                        <option value="ap-singapore">
+                          亚太东南（新加坡 ap-singapore）
+                        </option>
+                      </select>
+                    </FlatRow>
+                    <FlatRow label="ProjectId" hint="默认为 0" c={c}>
+                      <input
+                        type="number"
+                        value={config.tencent.projectId}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            tencent: {
+                              ...config.tencent,
+                              projectId: Number(e.target.value) || 0,
+                            },
+                          })
+                        }
+                        className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
+                        style={{
+                          background: c.inputBg,
+                          border: `1px solid ${c.border}`,
+                          color: c.text,
+                        }}
+                      />
+                    </FlatRow>
+                    <TestRow
+                      testing={testingProvider === "tencent"}
+                      result={testResults.tencent}
+                      c={c}
+                      onTest={() => void handleTestConnection("tencent")}
+                    />
+                  </SectionCard>
+                )}
+
+                {config.activeProvider === "openAiCompat" && (
+                  <SectionCard c={c}>
+                    <div
+                      className="py-3 flex items-center justify-between gap-4"
+                      style={{ borderBottom: `1px solid ${c.border}` }}
+                    >
+                      <span className="text-xs font-medium">快捷预设</span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {LLM_PRESETS.map((preset) => (
+                          <button
+                            key={preset.name}
+                            type="button"
+                            onClick={() => {
+                              setOpenaiModels([]);
+                              setFetchModelsError(null);
+                              setModelDropdownOpen(false);
+                              setModelFiltering(false);
+                              setConfig({
+                                ...config,
+                                openaiCompat: {
+                                  ...config.openaiCompat,
+                                  baseUrl: preset.baseUrl,
+                                  model: preset.model,
+                                },
+                              });
+                            }}
+                            className="px-2.5 py-1 rounded-md text-xs cursor-pointer"
+                            style={{
+                              background: c.subtleBg,
+                              border: `1px solid ${c.border}`,
+                              color: c.text,
+                            }}
+                          >
+                            {preset.name}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <FlatRow label="Base URL" c={c}>
+                      <input
+                        type="text"
+                        value={config.openaiCompat.baseUrl}
+                        onChange={(e) => {
+                          setFetchModelsError(null);
+                          setConfig({
+                            ...config,
+                            openaiCompat: {
+                              ...config.openaiCompat,
+                              baseUrl: e.target.value,
+                            },
+                          });
+                        }}
+                        className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
+                        style={{
+                          background: c.inputBg,
+                          border: `1px solid ${c.border}`,
+                          color: c.text,
+                        }}
+                      />
+                    </FlatRow>
+                    <FlatSecretRow
+                      label="API Key"
+                      hint="本地 Ollama 可留空"
+                      hasSaved={secrets.hasOpenaiKey}
+                      value={openaiKeyInput}
+                      placeholder="sk-..."
+                      c={c}
+                      onChange={setOpenaiKeyInput}
+                      onDelete={() => void handleDeleteSecret("openAiApiKey")}
+                    />
+                    <FlatRow
+                      label="Model"
+                      hint={
+                        openaiModels.length > 0
+                          ? `已加载 ${openaiModels.length} 个模型，输入关键词可实时搜索`
+                          : "点击右侧获取模型列表，或直接输入模型 ID"
+                      }
+                      c={c}
+                    >
+                      <div className="flex flex-col items-end gap-1">
+                        <ModelCombobox
+                          value={config.openaiCompat.model}
+                          models={openaiModels}
+                          open={modelDropdownOpen}
+                          filtering={modelFiltering}
+                          fetching={fetchingModels}
+                          c={c}
+                          onOpenChange={(nextOpen) => {
+                            setModelDropdownOpen(nextOpen);
+                            if (!nextOpen) setModelFiltering(false);
+                          }}
+                          onChange={(nextModel) => {
+                            setModelFiltering(true);
+                            if (openaiModels.length > 0) {
+                              setModelDropdownOpen(true);
+                            }
+                            setConfig({
+                              ...config,
+                              openaiCompat: {
+                                ...config.openaiCompat,
+                                model: nextModel,
+                              },
+                            });
+                          }}
+                          onSelect={(selectedModel) => {
+                            setModelDropdownOpen(false);
+                            setModelFiltering(false);
+                            setConfig({
+                              ...config,
+                              openaiCompat: {
+                                ...config.openaiCompat,
+                                model: selectedModel,
+                              },
+                            });
+                          }}
+                          onFetch={() => void handleFetchOpenaiModels()}
+                        />
+                        {fetchModelsError && (
+                          <div
+                            className="text-[11px] max-w-[320px] text-right"
+                            style={{ color: c.errorText }}
+                          >
+                            {fetchModelsError}
+                          </div>
+                        )}
+                      </div>
+                    </FlatRow>
+                    <FlatRow label="流式输出" hint="边生成边上屏" c={c}>
+                      <FlatSwitch
+                        checked={config.openaiCompat.stream}
+                        c={c}
+                        onToggle={() =>
+                          setConfig({
+                            ...config,
+                            openaiCompat: {
+                              ...config.openaiCompat,
+                              stream: !config.openaiCompat.stream,
+                            },
+                          })
+                        }
+                      />
+                    </FlatRow>
+                    <div
+                      className="py-3 space-y-1.5"
+                      style={{ borderBottom: `1px solid ${c.border}` }}
+                    >
+                      <div className="text-xs font-medium">
+                        System Prompt（支持 {"{source}"} / {"{target}"}）
+                      </div>
+                      <textarea
+                        rows={2}
+                        value={config.openaiCompat.systemPrompt}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            openaiCompat: {
+                              ...config.openaiCompat,
+                              systemPrompt: e.target.value,
+                            },
+                          })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
+                        style={{
+                          background: c.inputBg,
+                          border: `1px solid ${c.border}`,
+                          color: c.text,
+                        }}
+                      />
+                    </div>
+                    <TestRow
+                      testing={testingProvider === "openAiCompat"}
+                      result={testResults.openAiCompat}
+                      c={c}
+                      onTest={() => void handleTestConnection("openAiCompat")}
+                    />
+                  </SectionCard>
+                )}
+              </>
+            )}
+
+            {tab === "general" && (
+              <>
+                <SectionCard title="启动与语种" c={c}>
+                  <FlatRow
+                    label="开机自启"
+                    hint="登录系统后自动静默启动至系统托盘"
+                    c={c}
+                  >
+                    <FlatSwitch
+                      checked={autostart}
+                      c={c}
+                      onToggle={() => void handleToggleAutostart()}
+                    />
+                  </FlatRow>
+                  <FlatRow
+                    label="默认目标语种"
+                    hint="点击左侧栏或悬浮条语种缩写可快速切换"
+                    c={c}
+                  >
+                    <select
+                      value={config.targetLang}
+                      onChange={(e) =>
+                        setConfig({ ...config, targetLang: e.target.value })
+                      }
+                      className="w-44 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
+                      style={{
+                        background: c.inputBg,
+                        border: `1px solid ${c.border}`,
+                        color: c.text,
+                      }}
+                    >
+                      {Object.entries(LANG_LABELS).map(([code, name]) => (
+                        <option key={code} value={code}>
+                          {name} ({code})
+                        </option>
+                      ))}
+                    </select>
+                  </FlatRow>
+                  <FlatRow
+                    label="双向互译第二语种"
+                    hint="通常为你的母语"
+                    c={c}
+                  >
+                    <select
+                      value={config.secondaryLang}
+                      onChange={(e) =>
+                        setConfig({ ...config, secondaryLang: e.target.value })
+                      }
+                      className="w-44 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
+                      style={{
+                        background: c.inputBg,
+                        border: `1px solid ${c.border}`,
+                        color: c.text,
+                      }}
+                    >
+                      {Object.entries(LANG_LABELS).map(([code, name]) => (
+                        <option key={code} value={code}>
+                          {name} ({code})
+                        </option>
+                      ))}
+                    </select>
+                  </FlatRow>
+                  <FlatRow
+                    label="自动双向互译"
+                    hint="输入已是目标语种时自动翻回第二语种"
+                    last
+                    c={c}
+                  >
+                    <FlatSwitch
+                      checked={config.autoBidirectional}
+                      c={c}
+                      onToggle={() =>
+                        setConfig({
+                          ...config,
+                          autoBidirectional: !config.autoBidirectional,
+                        })
+                      }
+                    />
+                  </FlatRow>
+                </SectionCard>
+
+                <SectionCard title="触发与字数限制" c={c}>
+                  <FlatRow
+                    label="翻译字数限制"
+                    hint="交给翻译 API 理解的最大字符数（上限 1000，超出时自动截断保留尾部）"
+                    c={c}
+                  >
+                    <input
+                      type="number"
+                      min={50}
+                      max={1000}
+                      value={config.maxTextLen}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          maxTextLen: Math.min(
+                            1000,
+                            Number(e.target.value) || 1000
+                          ),
+                        })
+                      }
+                      className="w-44 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
+                      style={{
+                        background: c.inputBg,
+                        border: `1px solid ${c.border}`,
+                        color: c.text,
+                      }}
+                    />
+                  </FlatRow>
+                  <FlatRow
+                    label="自定义防抖延迟 (ms)"
+                    hint="留空走默认（快译 300 / AI 420，拼音自动延长）"
+                    last
+                    c={c}
+                  >
+                    <input
+                      type="number"
+                      min={80}
+                      max={2500}
+                      value={config.debounceMsOverride ?? ""}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          debounceMsOverride: e.target.value
+                            ? Number(e.target.value)
+                            : null,
+                        })
+                      }
+                      placeholder="自动"
+                      className="w-44 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
+                      style={{
+                        background: c.inputBg,
+                        border: `1px solid ${c.border}`,
+                        color: c.text,
+                      }}
+                    />
+                  </FlatRow>
+                </SectionCard>
+
+                <SectionCard title="全局快捷键（点击按键框即可录入组合键）" c={c}>
+                  <FlatRow
+                    label="采纳并替换快捷键"
+                    hint="将当前翻译结果直接写回输入框"
+                    c={c}
+                  >
+                    <ShortcutRecorder
+                      value={config.acceptShortcut}
+                      conflictValues={[
+                        {
+                          label: "兜底抓词",
+                          value: config.fallbackCaptureShortcut,
+                        },
+                        { label: "全局暂停 / 恢复", value: config.toggleShortcut },
+                      ]}
+                      c={c}
+                      onCommit={async (nextValue) => {
+                        const ok = await patchAndSaveConfig({
+                          acceptShortcut: nextValue,
+                        });
+                        if (ok) showToast(`已更新快捷键：${nextValue}`);
+                      }}
+                    />
+                  </FlatRow>
+                  <FlatRow
+                    label="兜底抓词快捷键"
+                    hint="用于自绘聊天输入框手动触发取词"
+                    c={c}
+                  >
+                    <ShortcutRecorder
+                      value={config.fallbackCaptureShortcut}
+                      conflictValues={[
+                        { label: "采纳并替换", value: config.acceptShortcut },
+                        { label: "全局暂停 / 恢复", value: config.toggleShortcut },
+                      ]}
+                      c={c}
+                      onCommit={async (nextValue) => {
+                        const ok = await patchAndSaveConfig({
+                          fallbackCaptureShortcut: nextValue,
+                        });
+                        if (ok) showToast(`已更新快捷键：${nextValue}`);
+                      }}
+                    />
+                  </FlatRow>
+                  <FlatRow
+                    label="全局暂停 / 恢复"
+                    hint="一键开启或暂停实时翻译监听"
+                    last
+                    c={c}
+                  >
+                    <ShortcutRecorder
+                      value={config.toggleShortcut}
+                      conflictValues={[
+                        { label: "采纳并替换", value: config.acceptShortcut },
+                        {
+                          label: "兜底抓词",
+                          value: config.fallbackCaptureShortcut,
+                        },
+                      ]}
+                      c={c}
+                      onCommit={async (nextValue) => {
+                        const ok = await patchAndSaveConfig({
+                          toggleShortcut: nextValue,
+                        });
+                        if (ok) showToast(`已更新快捷键：${nextValue}`);
+                      }}
+                    />
+                  </FlatRow>
+                </SectionCard>
+              </>
+            )}
+
+            {tab === "appearance" && (
+              <>
+                <SectionCard c={c}>
+                  <FlatRow
+                    label="设置窗口主题"
+                    hint="独立于悬浮条配色（经典灰深色 / 清爽浅灰）"
+                    c={c}
+                  >
+                    <div
+                      className="inline-flex rounded-md p-0.5"
+                      style={{
+                        background: c.subtleBg,
+                        border: `1px solid ${c.border}`,
+                      }}
+                    >
+                      {(
+                        [
+                          { id: "system" as GuiTheme, label: "跟随系统" },
+                          { id: "dark" as GuiTheme, label: "深色" },
+                          { id: "light" as GuiTheme, label: "浅色" },
+                        ] as const
+                      ).map((opt) => {
+                        const act = guiThemeVal === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() =>
+                              void patchAndSaveConfig({ guiTheme: opt.id })
+                            }
+                            className="px-2.5 py-1 rounded text-xs cursor-pointer transition-colors"
+                            style={{
+                              background: act ? c.activeNavBg : "transparent",
+                              color: act ? c.activeNavText : c.muted,
+                              fontWeight: act ? 500 : 400,
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </FlatRow>
+                  <FlatRow
+                    label="悬浮条不透明度"
+                    hint="默认 65%，悬停自动清晰；临时遮挡时可直接拖拽悬浮条，下次显示自动复位"
+                    c={c}
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <input
+                        type="range"
+                        min={25}
+                        max={100}
+                        value={opacityVal}
+                        onChange={(e) => {
+                          const nextVal = Number(e.target.value);
+                          setConfig({
+                            ...config,
+                            overlayOpacity: nextVal,
+                          });
+                          void ipc.updateOverlayLiveStyle({ opacity: nextVal });
+                        }}
+                        onMouseUp={() =>
+                          void patchAndSaveConfig({ overlayOpacity: opacityVal })
+                        }
+                        onKeyUp={() =>
+                          void patchAndSaveConfig({ overlayOpacity: opacityVal })
+                        }
+                        className="w-36 cursor-pointer"
+                      />
+                      <span
+                        className="w-9 text-right font-mono text-[11px]"
+                        style={{ color: c.muted }}
+                      >
+                        {opacityVal}%
+                      </span>
+                    </div>
+                  </FlatRow>
+                  <FlatRow
+                    label="悬浮条字体"
+                    hint="选择悬浮译文条使用的字体"
+                    c={c}
+                  >
+                    <select
+                      value={fontFamilyVal}
+                      onChange={(e) => {
+                        const nextFont = e.target.value;
+                        void ipc.updateOverlayLiveStyle({
+                          fontFamily: nextFont,
+                        });
+                        void patchAndSaveConfig({ overlayFontFamily: nextFont });
+                      }}
+                      className="w-44 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
+                      style={{
+                        background: c.inputBg,
+                        border: `1px solid ${c.border}`,
+                        color: c.text,
+                      }}
+                    >
+                      {FONT_PRESETS.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.label}
+                        </option>
+                      ))}
+                    </select>
+                  </FlatRow>
+                  <FlatRow
+                    label="悬浮条字号"
+                    hint="调节悬浮译文大小（11px–20px，默认 13px）"
+                    c={c}
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <input
+                        type="range"
+                        min={11}
+                        max={20}
+                        value={fontSizeVal}
+                        onChange={(e) => {
+                          const nextSize = Number(e.target.value);
+                          setConfig({
+                            ...config,
+                            overlayFontSize: nextSize,
+                          });
+                          void ipc.updateOverlayLiveStyle({
+                            fontSize: nextSize,
+                          });
+                        }}
+                        onMouseUp={() =>
+                          void patchAndSaveConfig({
+                            overlayFontSize: fontSizeVal,
+                          })
+                        }
+                        onKeyUp={() =>
+                          void patchAndSaveConfig({
+                            overlayFontSize: fontSizeVal,
+                          })
+                        }
+                        className="w-36 cursor-pointer"
+                      />
+                      <span
+                        className="w-9 text-right font-mono text-[11px]"
+                        style={{ color: c.muted }}
+                      >
+                        {fontSizeVal}px
+                      </span>
+                    </div>
+                  </FlatRow>
+                  <FlatRow
+                    label="悬浮条宽度跟随输入框"
+                    hint="自动读取焦点输入框宽度并对齐（300px–860px）"
+                    c={c}
+                  >
+                    <FlatSwitch
+                      checked={config.syncInputWidth}
+                      c={c}
+                      onToggle={() =>
+                        void patchAndSaveConfig({
+                          syncInputWidth: !config.syncInputWidth,
+                        })
+                      }
+                    />
+                  </FlatRow>
+                  <FlatRow
+                    label="悬浮条最多显示行数"
+                    hint="默认 4 行，超出后自动滚动展示末尾最新译文"
+                    last
+                    c={c}
+                  >
+                    <div
+                      className="inline-flex rounded-md p-0.5"
+                      style={{
+                        background: c.subtleBg,
+                        border: `1px solid ${c.border}`,
+                      }}
+                    >
+                      {[1, 2, 3, 4, 5].map((n) => {
+                        const act = maxLinesVal === n;
+                        return (
+                          <button
+                            key={n}
+                            type="button"
+                            onClick={() =>
+                              void patchAndSaveConfig({ overlayMaxLines: n })
+                            }
+                            className="px-2.5 py-1 rounded text-xs cursor-pointer transition-colors"
+                            style={{
+                              background: act ? c.activeNavBg : "transparent",
+                              color: act ? c.activeNavText : c.muted,
+                              fontWeight: act ? 500 : 400,
+                            }}
+                          >
+                            {n} 行
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </FlatRow>
+                </SectionCard>
+
+                {/* Overlay Theme Selector Grid with Mini Real-Bar Previews */}
+                <div>
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="text-xs font-medium">
+                      悬浮条主题配色（8 套扁平风格，点击即时生效）
+                    </span>
+                    <span className="text-[11px]" style={{ color: c.muted }}>
+                      当前：{overlayTheme.name}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {THEME_LIST.map((item) => {
+                      const selected = config.theme === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() =>
+                            void patchAndSaveConfig({ theme: item.id as UiTheme })
+                          }
+                          className="text-left p-2 rounded-[10px] cursor-pointer transition-colors space-y-1.5"
+                          style={{
+                            background: selected ? c.accentSoft : c.cardBg,
+                            border: `1.5px solid ${
+                              selected ? c.btnBg : c.border
+                            }`,
+                          }}
+                        >
+                          <div
+                            className="h-6 rounded-[6px] px-1.5 flex items-center justify-between text-[10px]"
+                            style={{
+                              background: item.overlay.shellBg,
+                              color: item.overlay.textColor,
+                              border: `1px solid ${item.overlay.shellBorder}`,
+                            }}
+                          >
+                            <span className="truncate">
+                              <span
+                                className="mr-1 font-medium"
+                                style={{ color: item.overlay.mutedColor }}
+                              >
+                                EN
+                              </span>
+                              Hello
+                            </span>
+                            <span
+                              className="px-1 py-[1px] rounded text-[9px] leading-tight shrink-0"
+                              style={{
+                                background: item.overlay.btnBg,
+                                color: item.overlay.btnText,
+                              }}
+                            >
+                              用
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-1 px-0.5">
+                            <span className="text-[11.5px] font-medium truncate">
+                              {item.name}
+                            </span>
+                            <span
+                              className="w-1.5 h-1.5 rounded-full shrink-0"
+                              style={{ background: item.overlay.loadingAccent }}
+                            />
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Interactive Preview Sandbox */}
+                <div className="space-y-2.5 pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-medium">实时效果预览沙盒</span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPreviewInput(
+                            "这是第一句上下文说明，后面还有一段更长的跨平台技术实现细节和排期同步，用于测试悬浮条在内容过长时的多行换行与尾部优先显示效果。"
+                          );
+                          setPreviewApplied(false);
+                        }}
+                        className="px-2 py-0.5 rounded text-[11px] cursor-pointer"
+                        style={{
+                          background: c.subtleBg,
+                          border: `1px solid ${c.border}`,
+                          color: c.muted,
+                        }}
+                      >
+                        填入长文本
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewLoading((v) => !v)}
+                        className="px-2 py-0.5 rounded text-[11px] cursor-pointer"
+                        style={{
+                          background: previewLoading
+                            ? c.accentSoft
+                            : c.subtleBg,
+                          border: `1px solid ${
+                            previewLoading ? c.btnBg : c.border
+                          }`,
+                          color: previewLoading ? c.text : c.muted,
+                        }}
+                      >
+                        {previewLoading ? "Loading 动画中" : "模拟 Loading 态"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPreviewBoxWidth((w) =>
+                            w === "wide" ? "narrow" : "wide"
+                          )
+                        }
+                        className="px-2 py-0.5 rounded text-[11px] cursor-pointer"
+                        style={{
+                          background: c.subtleBg,
+                          border: `1px solid ${c.border}`,
+                          color: c.muted,
+                        }}
+                      >
+                        {previewBoxWidth === "wide" ? "宽输入框" : "窄输入框"}
+                      </button>
+                      <div
+                        className="inline-flex rounded p-0.5 text-[11px]"
+                        style={{
+                          background: c.subtleBg,
+                          border: `1px solid ${c.border}`,
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setPreviewBackdrop("dark")}
+                          className="px-2 py-0.5 rounded cursor-pointer"
+                          style={{
+                            background:
+                              previewBackdrop === "dark"
+                                ? c.activeNavBg
+                                : "transparent",
+                            color:
+                              previewBackdrop === "dark"
+                                ? c.activeNavText
+                                : c.muted,
+                          }}
+                        >
+                          深色
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPreviewBackdrop("light")}
+                          className="px-2 py-0.5 rounded cursor-pointer"
+                          style={{
+                            background:
+                              previewBackdrop === "light"
+                                ? c.activeNavBg
+                                : "transparent",
+                            color:
+                              previewBackdrop === "light"
+                                ? c.activeNavText
+                                : c.muted,
+                          }}
+                        >
+                          浅色
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div
+                    className="rounded-[10px] p-5 flex flex-col items-center justify-center space-y-2"
+                    style={{
+                      background:
+                        previewBackdrop === "dark" ? "#1c1d20" : "#f1f2f4",
+                      border: `1px solid ${c.border}`,
+                    }}
+                  >
+                    <div
+                      className="min-h-[34px] flex items-end transition-all duration-150"
+                      style={{ width: previewOverlayWidth, maxWidth: "100%" }}
+                    >
+                      {!previewApplied && previewInput.trim().length >= 2 ? (
+                        <div
+                          className={`relative w-full flex justify-between gap-1.5 pl-2 pr-1.5 overflow-hidden transition-opacity group hover:!opacity-100 ${
+                            maxLinesVal > 1
+                              ? "items-start py-1.5"
+                              : "items-center py-1"
+                          }`}
+                          style={{
+                            minHeight: `${Math.min(
+                              overlayTheme.overlay.heightPx,
+                              32
+                            )}px`,
+                            background: overlayTheme.overlay.shellBg,
+                            border: `1px solid ${overlayTheme.overlay.shellBorder}`,
+                            borderRadius: overlayTheme.overlay.radius,
+                            boxShadow: overlayTheme.overlay.shellShadow,
+                            backdropFilter: overlayTheme.overlay.backdropBlur
+                              ? "blur(10px)"
+                              : undefined,
+                            opacity: opacityVal / 100,
+                          }}
+                        >
+                          <div
+                            className={`flex gap-1.5 min-w-0 flex-1 ${
+                              maxLinesVal > 1 ? "items-start" : "items-center"
+                            }`}
+                          >
+                            <span
+                              className="relative inline-flex items-center text-[10px] font-medium shrink-0 opacity-70 leading-[19px]"
+                              style={{
+                                color: overlayTheme.overlay.mutedColor,
+                              }}
+                            >
+                              <span>
+                                {LANG_SHORT[config.targetLang] ??
+                                  config.targetLang.toUpperCase()}
+                              </span>
+                              {previewLoading && (
+                                <span
+                                  className="absolute top-0.5 -right-1.5 w-[5px] h-[5px] rounded-full echotype-breathe-dot pointer-events-none"
+                                  style={{
+                                    background:
+                                      overlayTheme.overlay.loadingAccent,
+                                  }}
+                                />
+                              )}
+                            </span>
+                            <OverlayText
+                              text={previewTranslated}
+                              maxLines={maxLinesVal}
+                              fontSize={fontSizeVal}
+                              fontFamily={resolvedPreviewFont}
+                              color={overlayTheme.overlay.textColor}
+                              opacity={previewLoading ? 0.65 : 1}
+                              canClick={true}
+                              title="点击填入"
+                              onClick={() => {
+                                setPreviewInput(previewTranslated);
+                                setPreviewApplied(true);
+                              }}
+                            />
+                          </div>
+                          <div className="flex items-center gap-0.5 shrink-0 opacity-60 group-hover:opacity-100 transition-opacity leading-[19px]">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPreviewInput(previewTranslated);
+                                setPreviewApplied(true);
+                              }}
+                              className="px-1.5 py-[1px] rounded text-[10px] leading-[16px] cursor-pointer"
+                              style={{
+                                background: overlayTheme.overlay.btnBg,
+                                color: overlayTheme.overlay.btnText,
+                              }}
+                            >
+                              使用
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPreviewApplied(true)}
+                              className="w-4 h-4 inline-flex items-center justify-center rounded text-[11px] leading-none cursor-pointer"
+                              style={{
+                                color: overlayTheme.overlay.mutedColor,
+                              }}
+                            >
+                              ×
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <span className="text-[11px] text-[#71717a]">
+                          已替换或忽略，在下方输入框重新打字可再次预览
+                        </span>
+                      )}
+                    </div>
+
+                    <input
+                      type="text"
+                      value={previewInput}
+                      onChange={(e) => {
+                        setPreviewInput(e.target.value);
+                        setPreviewApplied(false);
+                      }}
+                      placeholder="在此输入测试实时悬浮条…"
+                      className="px-3 py-2 rounded-lg text-[13px] focus:outline-none transition-all duration-150"
+                      style={{
+                        width: `${previewInputWidth}px`,
+                        maxWidth: "100%",
+                        background:
+                          previewBackdrop === "dark" ? "#26282e" : "#ffffff",
+                        border: `1px solid ${
+                          previewBackdrop === "dark" ? "#3b3e46" : "#d4d4d8"
+                        }`,
+                        color:
+                          previewBackdrop === "dark" ? "#e6e8ec" : "#18181b",
+                      }}
+                    />
+                  </div>
+                </div>
+              </>
+            )}
+
+            {tab === "privacy" && (
+              <SectionCard c={c}>
+                <FlatRow label="生效范围模式" c={c}>
+                  <div
+                    className="inline-flex rounded-md p-0.5"
+                    style={{
+                      background: c.subtleBg,
+                      border: `1px solid ${c.border}`,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfig({ ...config, scopeMode: "blacklist" });
+                        setProcessListDraft(config.blacklist.join("\n"));
+                      }}
+                      className="px-2.5 py-1 rounded text-xs cursor-pointer"
+                      style={{
+                        background:
+                          config.scopeMode === "blacklist"
+                            ? c.activeNavBg
+                            : "transparent",
+                        color:
+                          config.scopeMode === "blacklist"
+                            ? c.activeNavText
+                            : c.muted,
+                      }}
+                    >
+                      黑名单模式
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfig({ ...config, scopeMode: "whitelist" });
+                        setProcessListDraft(config.whitelist.join("\n"));
+                      }}
+                      className="px-2.5 py-1 rounded text-xs cursor-pointer"
+                      style={{
+                        background:
+                          config.scopeMode === "whitelist"
+                            ? c.activeNavBg
+                            : "transparent",
+                        color:
+                          config.scopeMode === "whitelist"
+                            ? c.activeNavText
+                            : c.muted,
+                      }}
+                    >
+                      仅白名单
+                    </button>
+                  </div>
+                </FlatRow>
+                <div
+                  className="py-3 space-y-2"
+                  style={{ borderBottom: `1px solid ${c.border}` }}
+                >
+                  <div className="text-xs font-medium">
+                    {config.scopeMode === "blacklist"
+                      ? "屏蔽进程列表（每行一个，如 windowsterminal.exe）"
+                      : "允许生效进程列表（每行一个，如 chrome.exe）"}
+                  </div>
+                  <textarea
+                    rows={8}
+                    value={processListDraft}
+                    onChange={(e) => setProcessListDraft(e.target.value)}
+                    className="w-full px-3 py-2 rounded-md text-xs font-mono focus:outline-none"
+                    style={{
+                      background: c.inputBg,
+                      border: `1px solid ${c.border}`,
+                      color: c.text,
+                    }}
+                  />
+                </div>
+                <div className="py-3 text-[11px]" style={{ color: c.muted }}>
+                  系统密码框自动硬件级静默 · 仅直连所选翻译服务 · 密钥加密保存于系统凭据管理器
+                </div>
+              </SectionCard>
+            )}
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}
+
+const MODIFIER_CODES = new Set([
+  "ControlLeft",
+  "ControlRight",
+  "ShiftLeft",
+  "ShiftRight",
+  "AltLeft",
+  "AltRight",
+  "MetaLeft",
+  "MetaRight",
+  "OSLeft",
+  "OSRight",
+]);
+
+const CODE_TO_HOTKEY_TOKEN: Record<string, string> = {
+  Space: "Space",
+  Enter: "Enter",
+  Tab: "Tab",
+  Backspace: "Backspace",
+  Delete: "Delete",
+  Insert: "Insert",
+  Home: "Home",
+  End: "End",
+  PageUp: "PageUp",
+  PageDown: "PageDown",
+  Pause: "Pause",
+  PrintScreen: "PrintScreen",
+  ScrollLock: "ScrollLock",
+  CapsLock: "CapsLock",
+  NumLock: "NumLock",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  Backquote: "`",
+  Minus: "-",
+  Equal: "=",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Backslash: "\\",
+  Semicolon: ";",
+  Quote: "'",
+  Comma: ",",
+  Period: ".",
+  Slash: "/",
+  NumpadAdd: "NumpadAdd",
+  NumpadSubtract: "NumpadSubtract",
+  NumpadMultiply: "NumpadMultiply",
+  NumpadDivide: "NumpadDivide",
+  NumpadDecimal: "NumpadDecimal",
+  NumpadEnter: "NumpadEnter",
+};
+
+function mapKeyboardCodeToHotkeyToken(code: string, key: string): string | null {
+  const letter = /^Key([A-Z])$/.exec(code);
+  if (letter) return letter[1];
+  const digit = /^Digit([0-9])$/.exec(code);
+  if (digit) return digit[1];
+  const fnKey = /^F([1-9]|1[0-9]|2[0-4])$/.exec(code);
+  if (fnKey) return code;
+  const numDigit = /^Numpad([0-9])$/.exec(code);
+  if (numDigit) return code;
+  if (CODE_TO_HOTKEY_TOKEN[code]) return CODE_TO_HOTKEY_TOKEN[code];
+  if (code === "Unidentified" && /^[a-z0-9]$/i.test(key)) {
+    return key.toUpperCase();
+  }
+  return null;
+}
+
+function normalizeHotkeyForCompare(raw: string): string {
+  const parts = raw
+    .split("+")
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  if (parts.length === 0) return "";
+  const mods: string[] = [];
+  let main = "";
+  for (const p of parts) {
+    if (p === "ctrl" || p === "control") mods.push("ctrl");
+    else if (p === "alt" || p === "option") mods.push("alt");
+    else if (p === "shift") mods.push("shift");
+    else if (p === "super" || p === "command" || p === "cmd" || p === "win")
+      mods.push("super");
+    else main = p;
+  }
+  mods.sort();
+  return [...mods, main].join("+");
+}
+
+function ShortcutRecorder({
+  value,
+  conflictValues,
+  c,
+  onCommit,
+}: {
+  value: string;
+  conflictValues: { label: string; value: string }[];
+  c: GuiPalette;
+  onCommit: (nextValue: string) => Promise<void> | void;
+}) {
+  const [recording, setRecording] = useState(false);
+  const [liveMods, setLiveMods] = useState<string[]>([]);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const boxRef = useRef<HTMLDivElement>(null);
+  const recordingRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (recordingRef.current) {
+        recordingRef.current = false;
+        void ipc.setShortcutsPaused(false);
+      }
+    };
+  }, []);
+
+  function startRecording() {
+    if (recordingRef.current) {
+      boxRef.current?.focus();
+      return;
+    }
+    recordingRef.current = true;
+    setRecording(true);
+    setLiveMods([]);
+    setErrorMsg(null);
+    void ipc.setShortcutsPaused(true);
+    boxRef.current?.focus();
+  }
+
+  function stopRecording(clearError = true) {
+    const wasRecording = recordingRef.current;
+    recordingRef.current = false;
+    setRecording(false);
+    setLiveMods([]);
+    if (clearError) setErrorMsg(null);
+    if (wasRecording) {
+      void ipc.setShortcutsPaused(false);
+    }
+  }
+
+  function handleKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (!recording) {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        startRecording();
+      }
+      return;
+    }
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    const mods: string[] = [];
+    if (e.ctrlKey) mods.push("Ctrl");
+    if (e.altKey) mods.push("Alt");
+    if (e.shiftKey) mods.push("Shift");
+    if (e.metaKey) mods.push("Super");
+
+    if (MODIFIER_CODES.has(e.code)) {
+      setLiveMods(mods);
+      setErrorMsg(null);
+      return;
+    }
+
+    if (e.code === "Escape" && mods.length === 0) {
+      stopRecording(true);
+      boxRef.current?.blur();
+      return;
+    }
+
+    if (mods.length === 0) {
+      setLiveMods([]);
+      setErrorMsg("必须使用组合快捷键（需包含 Ctrl / Alt / Shift / Win）");
+      return;
+    }
+
+    const mainToken = mapKeyboardCodeToHotkeyToken(e.code, e.key);
+    if (!mainToken) {
+      setErrorMsg("暂不支持该按键，请尝试字母、数字、方向键或功能键");
+      return;
+    }
+
+    const combo = [...mods, mainToken].join("+");
+    const normCombo = normalizeHotkeyForCompare(combo);
+    const conflict = conflictValues.find(
+      (item) => normalizeHotkeyForCompare(item.value) === normCombo
+    );
+    if (conflict) {
+      setLiveMods([]);
+      setErrorMsg(`与「${conflict.label}」冲突，请改用其他组合键`);
+      return;
+    }
+
+    stopRecording(true);
+    boxRef.current?.blur();
+    if (normalizeHotkeyForCompare(combo) !== normalizeHotkeyForCompare(value)) {
+      void onCommit(combo);
+    }
+  }
+
+  function handleKeyUp(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (!recording) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const mods: string[] = [];
+    if (e.ctrlKey) mods.push("Ctrl");
+    if (e.altKey) mods.push("Alt");
+    if (e.shiftKey) mods.push("Shift");
+    if (e.metaKey) mods.push("Super");
+    setLiveMods(mods);
+  }
+
+  const tokens = value
+    .split("+")
+    .map((t) => t.trim())
+    .filter(Boolean);
+
+  return (
+    <div className="flex flex-col items-end gap-1">
+      <div
+        ref={boxRef}
+        role="button"
+        tabIndex={0}
+        onClick={startRecording}
+        onKeyDown={handleKeyDown}
+        onKeyUp={handleKeyUp}
+        onBlur={() => stopRecording(true)}
+        className="w-56 min-h-[32px] px-2.5 py-1 rounded-[7px] flex items-center justify-between gap-2 cursor-pointer focus:outline-none transition-colors"
+        style={{
+          background: recording ? c.accentSoft : c.inputBg,
+          border: `1px ${recording ? "dashed" : "solid"} ${
+            errorMsg ? c.errorText : recording ? c.btnBg : c.border
+          }`,
+          color: c.text,
+        }}
+        title={
+          recording
+            ? "请按下修饰键 + 主键，Esc 取消"
+            : "点击后键入组合快捷键（不能为单键）"
+        }
+      >
+        {recording ? (
+          <>
+            <div className="flex items-center gap-1 min-w-0 truncate">
+              {liveMods.length > 0 ? (
+                <>
+                  {liveMods.map((mod) => (
+                    <kbd
+                      key={mod}
+                      className="px-1.5 py-0.5 rounded text-[10.5px] font-mono leading-none"
+                      style={{
+                        background: c.winBg,
+                        border: `1px solid ${c.border}`,
+                        color: c.text,
+                      }}
+                    >
+                      {mod === "Super" ? "Win" : mod}
+                    </kbd>
+                  ))}
+                  <span className="text-[11px]" style={{ color: c.muted }}>
+                    + 按键…
+                  </span>
+                </>
+              ) : (
+                <span className="text-[11px] font-medium" style={{ color: c.btnBg }}>
+                  请键入组合快捷键…
+                </span>
+              )}
+            </div>
+            <span
+              className="text-[10px] shrink-0"
+              style={{ color: c.muted }}
+            >
+              Esc 取消
+            </span>
+          </>
+        ) : (
+          <>
+            <div className="flex items-center gap-1 min-w-0 flex-wrap">
+              {tokens.length > 0 ? (
+                tokens.map((tok, idx) => (
+                  <span key={`${tok}-${idx}`} className="inline-flex items-center gap-1">
+                    {idx > 0 && (
+                      <span className="text-[10px]" style={{ color: c.muted }}>
+                        +
+                      </span>
+                    )}
+                    <kbd
+                      className="px-1.5 py-0.5 rounded text-[11px] font-mono leading-none"
+                      style={{
+                        background: c.subtleBg,
+                        border: `1px solid ${c.border}`,
+                        color: c.text,
+                      }}
+                    >
+                      {tok.toLowerCase() === "super" ? "Win" : tok}
+                    </kbd>
+                  </span>
+                ))
+              ) : (
+                <span className="text-[11px]" style={{ color: c.muted }}>
+                  未设置
+                </span>
+              )}
+            </div>
+            <span className="text-[10px] shrink-0" style={{ color: c.muted }}>
+              点击录制
+            </span>
+          </>
+        )}
+      </div>
+      {errorMsg && (
+        <div className="text-[10.5px]" style={{ color: c.errorText }}>
+          {errorMsg}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function filterAndRankModels(
+  models: string[],
+  query: string,
+  filtering: boolean
+): string[] {
+  if (!filtering) return models;
+  const q = query.trim().toLowerCase();
+  if (!q) return models;
+  const tokens = q.split(/\s+/).filter(Boolean);
+  const scored: { model: string; rank: number }[] = [];
+
+  for (const model of models) {
+    const lower = model.toLowerCase();
+    if (!tokens.every((t) => lower.includes(t))) continue;
+    let rank = 3;
+    if (lower === q) rank = 0;
+    else if (lower.startsWith(q)) rank = 1;
+    else if (lower.includes(q)) rank = 2;
+    scored.push({ model, rank });
+  }
+
+  scored.sort(
+    (a, b) => a.rank - b.rank || a.model.length - b.model.length
+  );
+  return scored.map((item) => item.model);
+}
+
+function ModelCombobox({
+  value,
+  models,
+  open,
+  filtering,
+  fetching,
+  c,
+  onOpenChange,
+  onChange,
+  onSelect,
+  onFetch,
+}: {
+  value: string;
+  models: string[];
+  open: boolean;
+  filtering: boolean;
+  fetching: boolean;
+  c: GuiPalette;
+  onOpenChange: (open: boolean) => void;
+  onChange: (value: string) => void;
+  onSelect: (value: string) => void;
+  onFetch: () => void;
+}) {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const [activeIdx, setActiveIdx] = useState(0);
+
+  const visibleModels = filterAndRankModels(models, value, filtering);
+
+  useEffect(() => {
+    if (!open) return;
+    const onMouseDown = (ev: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(ev.target as Node)) {
+        onOpenChange(false);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    return () => document.removeEventListener("mousedown", onMouseDown);
+  }, [open, onOpenChange]);
+
+  useEffect(() => {
+    setActiveIdx(0);
+  }, [value, filtering, models]);
+
+  useEffect(() => {
+    if (!open || !listRef.current) return;
+    const el = listRef.current.children[activeIdx] as HTMLElement | undefined;
+    el?.scrollIntoView({ block: "nearest" });
+  }, [activeIdx, open]);
+
+  function handleKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.key === "ArrowDown") {
+      if (models.length === 0) return;
+      e.preventDefault();
+      if (!open) {
+        onOpenChange(true);
+        setActiveIdx(0);
+      } else if (visibleModels.length > 0) {
+        setActiveIdx((prev) => (prev + 1) % visibleModels.length);
+      }
+    } else if (e.key === "ArrowUp") {
+      if (!open || visibleModels.length === 0) return;
+      e.preventDefault();
+      setActiveIdx(
+        (prev) => (prev - 1 + visibleModels.length) % visibleModels.length
+      );
+    } else if (e.key === "Enter" && open && visibleModels.length > 0) {
+      e.preventDefault();
+      const chosen = visibleModels[activeIdx] ?? visibleModels[0];
+      if (chosen) onSelect(chosen);
+    } else if (e.key === "Escape" && open) {
+      e.preventDefault();
+      onOpenChange(false);
+    }
+  }
+
+  return (
+    <div className="flex items-center gap-1.5">
+      <div ref={wrapRef} className="relative w-60">
+        <input
+          type="text"
+          value={value}
+          onFocus={() => {
+            if (models.length > 0) {
+              onOpenChange(true);
+            }
+          }}
+          onChange={(e) => onChange(e.target.value)}
+          onKeyDown={handleKeyDown}
+          placeholder="例如 gpt-4o-mini"
+          className="w-full px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
+          style={{
+            paddingRight: models.length > 0 ? "26px" : "10px",
+            background: c.inputBg,
+            border: `1px solid ${open ? c.btnBg : c.border}`,
+            color: c.text,
+          }}
+        />
+        {models.length > 0 && (
+          <button
+            type="button"
+            tabIndex={-1}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              onOpenChange(!open);
+            }}
+            aria-label="展开模型列表"
+            className="absolute right-1 top-1/2 -translate-y-1/2 w-5 h-5 rounded flex items-center justify-center text-[10px] cursor-pointer"
+            style={{ color: c.muted }}
+          >
+            {open ? "▴" : "▾"}
+          </button>
+        )}
+
+        {open && models.length > 0 && (
+          <div
+            className="absolute right-0 top-full mt-1 z-50 min-w-full w-[280px] rounded-[9px] overflow-hidden"
+            style={{
+              background: c.winBg,
+              border: `1px solid ${c.border}`,
+              boxShadow:
+                "0 12px 32px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.18)",
+            }}
+          >
+            <div
+              ref={listRef}
+              className="max-h-52 overflow-y-auto p-1 space-y-0.5"
+            >
+              {visibleModels.length > 0 ? (
+                visibleModels.map((model, idx) => {
+                  const selected = model === value;
+                  const highlighted = idx === activeIdx;
+                  return (
+                    <button
+                      key={model}
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        onSelect(model);
+                      }}
+                      onMouseEnter={() => setActiveIdx(idx)}
+                      className="w-full px-2 py-1.5 rounded-[6px] flex items-center justify-between gap-2 text-left text-[11.5px] font-mono cursor-pointer transition-colors"
+                      style={{
+                        background: highlighted
+                          ? c.accentSoft
+                          : selected
+                            ? c.subtleBg
+                            : "transparent",
+                        color: c.text,
+                      }}
+                    >
+                      <span className="truncate">{model}</span>
+                      {selected && (
+                        <span
+                          className="text-[11px] shrink-0"
+                          style={{ color: c.btnBg }}
+                        >
+                          ✓
+                        </span>
+                      )}
+                    </button>
+                  );
+                })
+              ) : (
+                <div
+                  className="px-2.5 py-3 text-[11px] text-center"
+                  style={{ color: c.muted }}
+                >
+                  无匹配模型，将直接使用当前输入值
+                </div>
+              )}
+            </div>
+            <div
+              className="px-2.5 py-1 text-[10px] flex items-center justify-between"
+              style={{
+                borderTop: `1px solid ${c.border}`,
+                background: c.subtleBg,
+                color: c.muted,
+              }}
+            >
+              <span>
+                匹配 {visibleModels.length} / {models.length} 个模型
+              </span>
+              <span>↑↓ 选择 · Enter 确认</span>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <button
+        type="button"
+        disabled={fetching}
+        onClick={onFetch}
+        className="px-2.5 py-1.5 rounded-md text-xs cursor-pointer shrink-0 disabled:opacity-50"
+        style={{
+          background: c.subtleBg,
+          border: `1px solid ${c.border}`,
+          color: c.text,
+        }}
+        title="从当前 Base URL 的 /models 接口获取可用模型列表"
+      >
+        {fetching ? "获取中…" : "获取列表"}
+      </button>
+    </div>
+  );
+}
+
+function SectionCard({
+  title,
+  c,
+  children,
+}: {
+  title?: string;
+  c: GuiPalette;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="space-y-1.5">
+      {title && (
+        <div
+          className="text-[11px] font-semibold px-1"
+          style={{ color: c.muted }}
+        >
+          {title}
+        </div>
+      )}
+      <div
+        className="rounded-[10px] px-4"
+        style={{ background: c.cardBg, border: `1px solid ${c.border}` }}
+      >
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function FlatRow({
+  label,
+  hint,
+  last,
+  c,
+  children,
+}: {
+  label: string;
+  hint?: string;
+  last?: boolean;
+  c: GuiPalette;
+  children: React.ReactNode;
+}) {
+  return (
+    <div
+      className="py-3 flex items-center justify-between gap-4"
+      style={{ borderBottom: last ? undefined : `1px solid ${c.border}` }}
+    >
+      <div>
+        <div className="text-xs font-medium">{label}</div>
+        {hint && (
+          <div className="text-[11px]" style={{ color: c.muted }}>
+            {hint}
+          </div>
+        )}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function FlatSecretRow({
+  label,
+  hint,
+  hasSaved,
+  value,
+  placeholder,
+  c,
+  onChange,
+  onDelete,
+}: {
+  label: string;
+  hint?: string;
+  hasSaved: boolean;
+  value: string;
+  placeholder: string;
+  c: GuiPalette;
+  onChange: (val: string) => void;
+  onDelete: () => void;
+}) {
+  return (
+    <div
+      className="py-3 flex items-center justify-between gap-4"
+      style={{ borderBottom: `1px solid ${c.border}` }}
+    >
+      <div>
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-medium">{label}</span>
+          {hasSaved && (
+            <span className="text-[11px]" style={{ color: c.successText }}>
+              已保存
+            </span>
+          )}
+        </div>
+        {hint && (
+          <div className="text-[11px]" style={{ color: c.muted }}>
+            {hint}
+          </div>
+        )}
+      </div>
+      <div className="flex items-center gap-1.5">
+        <input
+          type="password"
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={hasSaved ? "已配置（输入新值覆盖）" : placeholder}
+          className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
+          style={{
+            background: c.inputBg,
+            border: `1px solid ${c.border}`,
+            color: c.text,
+          }}
+        />
+        {hasSaved && (
+          <button
+            type="button"
+            onClick={onDelete}
+            className="px-2 py-1.5 rounded-md text-xs cursor-pointer"
+            style={{
+              background: c.subtleBg,
+              border: `1px solid ${c.border}`,
+              color: c.muted,
+            }}
+            title="清除密钥"
+          >
+            清除
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function FlatSwitch({
+  checked,
+  c,
+  onToggle,
+}: {
+  checked: boolean;
+  c: GuiPalette;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-pressed={checked}
+      className="relative inline-flex items-center w-8 h-[18px] rounded-full transition-colors cursor-pointer shrink-0"
+      style={{ background: checked ? c.switchOn : c.switchOff }}
+    >
+      <span
+        className="w-3.5 h-3.5 rounded-full transition-transform"
+        style={{
+          background: c.switchDot,
+          transform: checked ? "translateX(15px)" : "translateX(2px)",
+        }}
+      />
+    </button>
+  );
+}
+
+function TestRow({
+  testing,
+  result,
+  c,
+  onTest,
+}: {
+  testing: boolean;
+  result?: TestConnectionResult;
+  c: GuiPalette;
+  onTest: () => void;
+}) {
+  return (
+    <div className="py-3 space-y-2">
+      <div className="flex items-center justify-between">
+        <span className="text-xs" style={{ color: c.muted }}>
+          验证密钥与接口连通性
+        </span>
+        <button
+          type="button"
+          disabled={testing}
+          onClick={onTest}
+          className="px-3 py-1 rounded-md text-xs cursor-pointer disabled:opacity-50"
+          style={{
+            background: c.subtleBg,
+            border: `1px solid ${c.border}`,
+            color: c.text,
+          }}
+        >
+          {testing ? "测试中…" : "测试连接"}
+        </button>
+      </div>
+      {result && (
+        <div
+          className="text-xs"
+          style={{ color: result.ok ? c.successText : c.errorText }}
+        >
+          {result.ok
+            ? `连接成功 (${result.latencyMs}ms) · 示例：${result.sampleOutput}`
+            : `测试失败：${result.error}`}
+        </div>
+      )}
+    </div>
+  );
+}

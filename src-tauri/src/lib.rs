@@ -1,0 +1,586 @@
+pub mod config;
+pub mod core;
+pub mod platform;
+pub mod translator;
+
+use serde::{Deserialize, Serialize};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{
+    AppConfig, ConfigStore, ProviderId, SecretKind, SecretStatus, SecretStore, UiTheme,
+};
+use crate::core::{LiveOverlayStyle, RuntimeStatus, StateMachine};
+use crate::platform::{
+    create_platform_bridge, InputSignal, OverlayAction, PermissionStatus, PlatformBridge,
+};
+use crate::translator::{TranslateRequest, TranslatorRouter};
+
+pub struct AppState {
+    pub config_store: Arc<ConfigStore>,
+    pub secrets: Arc<SecretStore>,
+    pub router: Arc<TranslatorRouter>,
+    pub bridge: Arc<Box<dyn PlatformBridge>>,
+    pub state_machine: Arc<StateMachine>,
+    pub shortcuts_paused: AtomicBool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestConnectionResult {
+    pub ok: bool,
+    pub latency_ms: u128,
+    pub sample_output: Option<String>,
+    pub error: Option<String>,
+}
+
+#[tauri::command]
+fn get_config(state: State<'_, AppState>) -> AppConfig {
+    state.config_store.get()
+}
+
+#[tauri::command]
+async fn save_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    next_config: AppConfig,
+) -> Result<AppConfig, String> {
+    validate_shortcuts(&next_config)?;
+    let saved = state
+        .config_store
+        .save(next_config)
+        .map_err(|e| e.to_string())?;
+    state.state_machine.clear_cache();
+    state.shortcuts_paused.store(false, Ordering::SeqCst);
+    register_shortcuts(&app, &saved);
+    let _ = app.emit("config:updated", &saved);
+    state.state_machine.refresh_overlay_appearance().await;
+    Ok(saved)
+}
+
+#[tauri::command]
+fn set_shortcuts_paused(app: AppHandle, state: State<'_, AppState>, paused: bool) {
+    let was_paused = state.shortcuts_paused.swap(paused, Ordering::SeqCst);
+    if paused {
+        let _ = app.global_shortcut().unregister_all();
+    } else if was_paused {
+        let cfg = state.config_store.get();
+        register_shortcuts(&app, &cfg);
+    }
+}
+
+#[tauri::command]
+fn save_secret(state: State<'_, AppState>, kind: SecretKind, value: String) -> Result<SecretStatus, String> {
+    state
+        .secrets
+        .set(kind, &value)
+        .map_err(|e| e.to_string())?;
+    state.state_machine.clear_cache();
+    Ok(state.secrets.status())
+}
+
+#[tauri::command]
+fn delete_secret(state: State<'_, AppState>, kind: SecretKind) -> Result<SecretStatus, String> {
+    state.secrets.delete(kind).map_err(|e| e.to_string())?;
+    state.state_machine.clear_cache();
+    Ok(state.secrets.status())
+}
+
+#[tauri::command]
+fn get_secret_status(state: State<'_, AppState>) -> SecretStatus {
+    state.secrets.status()
+}
+
+#[tauri::command]
+fn get_autostart() -> Result<bool, String> {
+    crate::platform::autostart::is_autostart_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_autostart(enabled: bool) -> Result<bool, String> {
+    crate::platform::autostart::set_autostart_enabled(enabled).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_permissions(state: State<'_, AppState>) -> PermissionStatus {
+    state.bridge.check_permissions()
+}
+
+#[tauri::command]
+async fn get_runtime_status(state: State<'_, AppState>) -> Result<RuntimeStatus, String> {
+    Ok(state.state_machine.runtime_status().await)
+}
+
+#[tauri::command]
+async fn test_provider_connection(
+    state: State<'_, AppState>,
+    provider_id: ProviderId,
+    draft_config: Option<AppConfig>,
+) -> Result<TestConnectionResult, String> {
+    let cfg = draft_config.unwrap_or_else(|| state.config_store.get());
+    let provider = match state.router.build_provider_for(provider_id, &cfg, &state.secrets) {
+        Ok(p) => p,
+        Err(e) => {
+            return Ok(TestConnectionResult {
+                ok: false,
+                latency_ms: 0,
+                sample_output: None,
+                error: Some(e.to_string()),
+            });
+        }
+    };
+
+    let req = TranslateRequest {
+        text: "你好，很高兴认识你。".to_string(),
+        source_lang: "zh".to_string(),
+        target_lang: "en".to_string(),
+    };
+    let started = Instant::now();
+    let res = provider.translate(req, CancellationToken::new()).await;
+    let latency_ms = started.elapsed().as_millis();
+
+    match res {
+        Ok(out) => Ok(TestConnectionResult {
+            ok: true,
+            latency_ms,
+            sample_output: Some(out),
+            error: None,
+        }),
+        Err(e) => Ok(TestConnectionResult {
+            ok: false,
+            latency_ms,
+            sample_output: None,
+            error: Some(e.to_string()),
+        }),
+    }
+}
+
+#[tauri::command]
+async fn list_openai_models(
+    state: State<'_, AppState>,
+    base_url: String,
+    draft_api_key: Option<String>,
+) -> Result<Vec<String>, String> {
+    let api_key = draft_api_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .or_else(|| state.secrets.get(SecretKind::OpenAiApiKey))
+        .unwrap_or_default();
+
+    state
+        .router
+        .list_openai_models(&base_url, &api_key)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn accept_translation(state: State<'_, AppState>) -> Result<(), String> {
+    state.state_machine.accept_current().await
+}
+
+#[tauri::command]
+async fn dismiss_overlay(state: State<'_, AppState>) -> Result<(), String> {
+    state.state_machine.dismiss().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn cycle_target_lang(state: State<'_, AppState>) -> Result<String, String> {
+    state.state_machine.cycle_target_lang().await
+}
+
+#[tauri::command]
+async fn toggle_enabled(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    let updated = state
+        .config_store
+        .update(|cfg| {
+            cfg.enabled = !cfg.enabled;
+        })
+        .map_err(|e| e.to_string())?;
+    if !updated.enabled {
+        state.state_machine.dismiss().await;
+    }
+    let _ = app.emit("config:updated", &updated);
+    Ok(updated.enabled)
+}
+
+#[tauri::command]
+fn open_settings(app: AppHandle) {
+    show_settings_window(&app);
+}
+
+#[tauri::command]
+async fn preview_overlay(state: State<'_, AppState>) -> Result<(), String> {
+    state.state_machine.preview_sample_overlay().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn update_overlay_live_style(
+    state: State<'_, AppState>,
+    opacity: Option<u8>,
+    font_family: Option<String>,
+    font_size: Option<u8>,
+    theme: Option<UiTheme>,
+    max_lines: Option<u8>,
+) -> Result<(), String> {
+    state
+        .state_machine
+        .update_live_style(LiveOverlayStyle {
+            opacity,
+            font_family,
+            font_size,
+            theme,
+            max_lines,
+        })
+        .await;
+    Ok(())
+}
+
+fn show_settings_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+        return;
+    }
+
+    match tauri::WebviewWindowBuilder::new(
+        app,
+        "settings",
+        tauri::WebviewUrl::App("settings.html".into()),
+    )
+    .title("EchoType Settings")
+    .inner_size(840.0, 620.0)
+    .min_inner_size(720.0, 520.0)
+    .resizable(true)
+    .center()
+    .visible(true)
+    .build()
+    {
+        Ok(win) => {
+            let _ = win.set_focus();
+        }
+        Err(e) => {
+            log::warn!("Failed to create settings window: {}", e);
+        }
+    }
+}
+
+fn validate_combo_shortcut(label: &str, raw: &str) -> Result<Option<Shortcut>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed = Shortcut::from_str(trimmed)
+        .map_err(|_| format!("{} 格式无效：{}", label, trimmed))?;
+    if parsed.mods.is_empty() {
+        return Err(format!(
+            "{} 必须为组合快捷键（需包含 Ctrl / Alt / Shift / Win），不能使用单个按键",
+            label
+        ));
+    }
+    Ok(Some(parsed))
+}
+
+fn validate_shortcuts(config: &AppConfig) -> Result<(), String> {
+    let entries = [
+        ("采纳并替换快捷键", config.accept_shortcut.as_str()),
+        ("兜底抓词快捷键", config.fallback_capture_shortcut.as_str()),
+        ("全局暂停 / 恢复快捷键", config.toggle_shortcut.as_str()),
+    ];
+    let mut seen: Vec<(&str, Shortcut)> = Vec::new();
+    for (label, raw) in entries {
+        if let Some(parsed) = validate_combo_shortcut(label, raw)? {
+            if let Some((other_label, _)) = seen.iter().find(|(_, s)| *s == parsed) {
+                return Err(format!("{} 与「{}」重复，请改用其他组合键", label, other_label));
+            }
+            seen.push((label, parsed));
+        }
+    }
+    Ok(())
+}
+
+fn register_shortcuts(app: &AppHandle, config: &AppConfig) {
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+
+    let accept_key = config.accept_shortcut.clone();
+    if !accept_key.trim().is_empty() {
+        if let Err(e) = gs.on_shortcut(accept_key.as_str(), |app_handle, _shortcut, event| {
+            if event.state() == ShortcutState::Pressed {
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = handle.state::<AppState>();
+                    if st.state_machine.is_overlay_visible().await {
+                        let _ = st.state_machine.accept_current().await;
+                    }
+                });
+            }
+        }) {
+            log::warn!("Failed to register accept shortcut {}: {}", accept_key, e);
+        }
+    }
+
+    let toggle_key = config.toggle_shortcut.clone();
+    if !toggle_key.trim().is_empty() {
+        if let Err(e) = gs.on_shortcut(toggle_key.as_str(), |app_handle, _shortcut, event| {
+            if event.state() == ShortcutState::Pressed {
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = handle.state::<AppState>();
+                    if let Ok(updated) = st.config_store.update(|c| c.enabled = !c.enabled) {
+                        if !updated.enabled {
+                            st.state_machine.dismiss().await;
+                        }
+                        let _ = handle.emit("config:updated", &updated);
+                    }
+                });
+            }
+        }) {
+            log::warn!("Failed to register toggle shortcut {}: {}", toggle_key, e);
+        }
+    }
+
+    let fallback_key = config.fallback_capture_shortcut.clone();
+    if !fallback_key.trim().is_empty() {
+        if let Err(e) = gs.on_shortcut(fallback_key.as_str(), |app_handle, _shortcut, event| {
+            if event.state() == ShortcutState::Pressed {
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = handle.state::<AppState>();
+                    st.state_machine.trigger_fallback_capture().await;
+                });
+            }
+        }) {
+            log::warn!(
+                "Failed to register fallback shortcut {}: {}",
+                fallback_key,
+                e
+            );
+        }
+    }
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let toggle_item = MenuItemBuilder::with_id("toggle", "启用 / 暂停边写边译").build(app)?;
+    let lang_en = MenuItemBuilder::with_id("lang_en", "目标语种: English (en)").build(app)?;
+    let lang_zh = MenuItemBuilder::with_id("lang_zh", "目标语种: 中文 (zh)").build(app)?;
+    let lang_ja = MenuItemBuilder::with_id("lang_ja", "目标语种: 日本語 (ja)").build(app)?;
+    let lang_ko = MenuItemBuilder::with_id("lang_ko", "目标语种: 한국어 (ko)").build(app)?;
+    let lang_menu = SubmenuBuilder::with_id(app, "lang_sub", "切换目标语种")
+        .items(&[&lang_en, &lang_zh, &lang_ja, &lang_ko])
+        .build()?;
+    let settings_item = MenuItemBuilder::with_id("settings", "打开设置").build(app)?;
+    let quit_item = MenuItemBuilder::with_id("quit", "退出 EchoType").build(app)?;
+
+    let menu = MenuBuilder::new(app)
+        .items(&[&toggle_item, &lang_menu, &settings_item])
+        .separator()
+        .item(&quit_item)
+        .build()?;
+
+    let mut builder = TrayIconBuilder::with_id("main-tray")
+        .tooltip("EchoType - 回声译")
+        .menu(&menu)
+        .show_menu_on_left_click(false);
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    builder
+        .on_menu_event(|app_handle, event| {
+            let id = event.id().as_ref();
+            match id {
+                "toggle" => {
+                    let handle = app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let st = handle.state::<AppState>();
+                        if let Ok(updated) = st.config_store.update(|c| c.enabled = !c.enabled) {
+                            if !updated.enabled {
+                                st.state_machine.dismiss().await;
+                            }
+                            let _ = handle.emit("config:updated", &updated);
+                        }
+                    });
+                }
+                "lang_en" | "lang_zh" | "lang_ja" | "lang_ko" => {
+                    let target = id.trim_start_matches("lang_").to_string();
+                    let handle = app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let st = handle.state::<AppState>();
+                        if let Ok(updated) =
+                            st.config_store.update(|c| c.target_lang = target.clone())
+                        {
+                            let _ = handle.emit("config:updated", &updated);
+                            st.state_machine.retranslate_current().await;
+                        }
+                    });
+                }
+                "settings" => show_settings_window(app_handle),
+                "quit" => app_handle.exit(0),
+                _ => {}
+            }
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_settings_window(tray.app_handle());
+            }
+        })
+        .build(app)?;
+
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    let Some(instance_guard) = platform::single_instance::acquire_or_notify() else {
+        return;
+    };
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let config_store =
+                Arc::new(ConfigStore::load_or_default().expect("failed to load config"));
+            let secrets = Arc::new(SecretStore::new());
+            let router = Arc::new(TranslatorRouter::new());
+            let bridge = Arc::new(create_platform_bridge());
+
+            let state_machine = StateMachine::new(
+                handle.clone(),
+                Arc::clone(&config_store),
+                Arc::clone(&secrets),
+                Arc::clone(&router),
+                Arc::clone(&bridge),
+            );
+
+            let (action_tx, action_rx) = mpsc::channel::<OverlayAction>(32);
+            if let Err(e) = bridge.start_overlay_host(action_tx) {
+                log::warn!("Native overlay host failed to start: {}", e);
+            }
+
+            let (tx, rx) = mpsc::channel::<InputSignal>(256);
+            if let Err(e) = bridge.start_watcher(tx) {
+                log::warn!("Platform input watcher failed to start: {}", e);
+            }
+            state_machine.start(rx, action_rx);
+
+            let cfg_snapshot = config_store.get();
+            if cfg_snapshot.enabled {
+                Arc::clone(&router).warmup_connection_async(&cfg_snapshot, &secrets);
+            }
+            app.manage(AppState {
+                config_store,
+                secrets,
+                router,
+                bridge,
+                state_machine,
+                shortcuts_paused: AtomicBool::new(false),
+            });
+
+            setup_tray(&handle)?;
+            register_shortcuts(&handle, &cfg_snapshot);
+            let is_autostart = std::env::args().any(|a| a == platform::autostart::AUTOSTART_ARG);
+            if !is_autostart {
+                show_settings_window(&handle);
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "settings" {
+                if let WindowEvent::Destroyed = event {
+                    let handle = window.app_handle().clone();
+                    let st = handle.state::<AppState>();
+                    if st.shortcuts_paused.swap(false, Ordering::SeqCst) {
+                        let cfg = st.config_store.get();
+                        register_shortcuts(&handle, &cfg);
+                    }
+                    tauri::async_runtime::spawn(async move {
+                        handle.state::<AppState>().state_machine.dismiss_if_preview().await;
+                    });
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_config,
+            save_config,
+            set_shortcuts_paused,
+            save_secret,
+            delete_secret,
+            get_secret_status,
+            get_autostart,
+            set_autostart,
+            get_permissions,
+            get_runtime_status,
+            test_provider_connection,
+            list_openai_models,
+            accept_translation,
+            dismiss_overlay,
+            cycle_target_lang,
+            toggle_enabled,
+            open_settings,
+            preview_overlay,
+            update_overlay_live_style,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building EchoType");
+
+    let wake_handle = app.handle().clone();
+    instance_guard.spawn_wake_listener(move || {
+        let app_handle = wake_handle.clone();
+        let _ = wake_handle.run_on_main_thread(move || {
+            show_settings_window(&app_handle);
+        });
+    });
+
+    app.run(move |_app_handle, event| {
+        let _keep_alive = &instance_guard;
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+            if code.is_none() {
+                api.prevent_exit();
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_validation_requires_modifier_combo_and_uniqueness() {
+        assert!(validate_combo_shortcut("测试", "Alt+Enter").is_ok());
+        assert!(validate_combo_shortcut("测试", "Ctrl+Shift+Space").is_ok());
+        assert!(validate_combo_shortcut("测试", "").is_ok());
+
+        // Single-key shortcuts must be rejected
+        assert!(validate_combo_shortcut("测试", "F8").is_err());
+        assert!(validate_combo_shortcut("测试", "Enter").is_err());
+        assert!(validate_combo_shortcut("测试", "A").is_err());
+
+        // Duplicate shortcuts across fields must be rejected
+        let mut cfg = AppConfig::default();
+        cfg.accept_shortcut = "Ctrl+Shift+E".to_string();
+        cfg.toggle_shortcut = "Ctrl+Shift+E".to_string();
+        assert!(validate_shortcuts(&cfg).is_err());
+    }
+}

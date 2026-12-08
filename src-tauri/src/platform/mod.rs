@@ -1,0 +1,123 @@
+pub mod autostart;
+pub mod single_instance;
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(target_os = "windows")]
+pub mod windows;
+#[cfg(target_os = "windows")]
+pub mod windows_overlay;
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::Sender;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum OverlayPlacement {
+    Anchor(Option<ScreenRect>),
+    Pinned(i32, i32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadCapability {
+    FullText,
+    Unsupported,
+}
+
+#[derive(Debug, Clone)]
+pub struct FocusedInputContext {
+    pub app_id: String,
+    pub text: String,
+    pub placeholder_hint: Option<String>,
+    pub input_rect: Option<ScreenRect>,
+    pub is_password: bool,
+    pub is_editable: bool,
+    pub capability: ReadCapability,
+}
+
+#[derive(Debug, Clone)]
+pub enum InputSignal {
+    ForegroundChanged,
+    FocusChanged,
+    ValueChanged,
+    TextSelectionChanged,
+    ImeComposing,
+    ImeChanged,
+    ImeEnded,
+    KeyActivity,
+    DeleteActivity,
+    EnterPressed,
+    EscapePressed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionStatus {
+    pub accessibility_granted: bool,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeOverlayStatus {
+    Translating,
+    Ready,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayAction {
+    Accept,
+    Dismiss,
+    CycleTargetLang,
+    PinnedAt(i32, i32),
+}
+
+#[derive(Debug, Clone)]
+pub struct OverlayRenderState {
+    pub status: NativeOverlayStatus,
+    pub target_lang: String,
+    pub text: String,
+    pub theme: crate::config::UiTheme,
+    pub opacity: u8,
+    pub max_lines: u8,
+    pub font_family: String,
+    pub font_size: u8,
+    pub sync_input_width: bool,
+    pub placement: OverlayPlacement,
+}
+
+pub trait PlatformBridge: Send + Sync {
+    fn get_focused_context(&self) -> Result<Option<FocusedInputContext>>;
+    fn start_watcher(&self, tx: Sender<InputSignal>) -> Result<()>;
+    fn start_overlay_host(&self, action_tx: Sender<OverlayAction>) -> Result<()>;
+    fn replace_text(&self, translated: &str) -> Result<()>;
+    fn capture_via_clipboard(&self) -> Result<Option<FocusedInputContext>>;
+    fn render_overlay(&self, state: OverlayRenderState) -> Result<()>;
+    fn hide_native_overlay(&self, fade: bool) -> Result<()>;
+    fn check_permissions(&self) -> PermissionStatus;
+}
+
+pub fn create_platform_bridge() -> Box<dyn PlatformBridge> {
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(windows::WindowsBridge::new())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(macos::MacosBridge::new())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(linux::LinuxBridge::new())
+    }
+}

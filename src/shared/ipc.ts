@@ -1,0 +1,80 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  AppConfig,
+  ProviderId,
+  RuntimeStatus,
+  SecretKind,
+  SecretStatus,
+  TestConnectionResult,
+  UiTheme,
+} from "./types";
+
+export const ipc = {
+  getConfig: () => invoke<AppConfig>("get_config"),
+  saveConfig: (nextConfig: AppConfig) =>
+    invoke<AppConfig>("save_config", { nextConfig }),
+  saveSecret: (kind: SecretKind, value: string) =>
+    invoke<SecretStatus>("save_secret", { kind, value }),
+  deleteSecret: (kind: SecretKind) =>
+    invoke<SecretStatus>("delete_secret", { kind }),
+  getSecretStatus: () => invoke<SecretStatus>("get_secret_status"),
+  getAutostart: () => invoke<boolean>("get_autostart"),
+  setAutostart: (enabled: boolean) =>
+    invoke<boolean>("set_autostart", { enabled }),
+  getRuntimeStatus: () => invoke<RuntimeStatus>("get_runtime_status"),
+  testProviderConnection: (
+    providerId: ProviderId,
+    draftConfig?: AppConfig
+  ) =>
+    invoke<TestConnectionResult>("test_provider_connection", {
+      providerId,
+      draftConfig,
+    }),
+  listOpenaiModels: (baseUrl: string, draftApiKey?: string) =>
+    invoke<string[]>("list_openai_models", { baseUrl, draftApiKey }),
+  acceptTranslation: () => invoke<void>("accept_translation"),
+  dismissOverlay: () => invoke<void>("dismiss_overlay"),
+  cycleTargetLang: () => invoke<string>("cycle_target_lang"),
+  toggleEnabled: () => invoke<boolean>("toggle_enabled"),
+  openSettings: () => invoke<void>("open_settings"),
+  previewOverlay: () => invoke<void>("preview_overlay"),
+  setShortcutsPaused: (paused: boolean) =>
+    invoke<void>("set_shortcuts_paused", { paused }),
+  updateOverlayLiveStyle: (patch: {
+    opacity?: number;
+    fontFamily?: string;
+    fontSize?: number;
+    theme?: UiTheme;
+    maxLines?: number;
+  }) => invoke<void>("update_overlay_live_style", patch),
+};
+
+export const LANG_LABELS: Record<string, string> = {
+  en: "English",
+  zh: "中文",
+  ja: "日本語",
+  ko: "한국어",
+  fr: "Français",
+  de: "Deutsch",
+  es: "Español",
+};
+
+export const LANG_SHORT: Record<string, string> = {
+  en: "EN",
+  zh: "中",
+  ja: "JA",
+  ko: "KO",
+  fr: "FR",
+  de: "DE",
+  es: "ES",
+};
+
+export const LANG_ZH_HINT: Record<string, string> = {
+  zh: "中文",
+  en: "英语",
+  ja: "日语",
+  ko: "韩语",
+  fr: "法语",
+  de: "德语",
+  es: "西语",
+};

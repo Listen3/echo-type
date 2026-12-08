@@ -1,0 +1,100 @@
+export type ProviderId = "deepl" | "tencent" | "openAiCompat";
+
+export type ScopeMode = "blacklist" | "whitelist";
+
+export type GuiTheme = "system" | "light" | "dark";
+
+export type UiTheme =
+  | "nativeLight"
+  | "warmPaper"
+  | "roseDawn"
+  | "matchaLight"
+  | "dracula"
+  | "ghost"
+  | "midnightInk"
+  | "gruvboxDark";
+
+export type SecretKind =
+  | "deeplApiKey"
+  | "tencentSecretId"
+  | "tencentSecretKey"
+  | "openAiApiKey";
+
+export interface DeepLConfig {
+  useFreeApi: boolean;
+  customEndpoint: string;
+}
+
+export interface TencentConfig {
+  region: string;
+  projectId: number;
+}
+
+export interface OpenAiCompatConfig {
+  baseUrl: string;
+  model: string;
+  systemPrompt: string;
+  stream: boolean;
+  temperature: number;
+}
+
+export interface AppConfig {
+  enabled: boolean;
+  guiTheme: GuiTheme;
+  theme: UiTheme;
+  overlayOpacity: number;
+  syncInputWidth: boolean;
+  overlayMaxLines: number;
+  overlayFontFamily: string;
+  overlayFontSize: number;
+  activeProvider: ProviderId;
+  sourceLang: string;
+  targetLang: string;
+  secondaryLang: string;
+  autoBidirectional: boolean;
+  debounceMsOverride: number | null;
+  acceptShortcut: string;
+  toggleShortcut: string;
+  fallbackCaptureShortcut: string;
+  scopeMode: ScopeMode;
+  blacklist: string[];
+  whitelist: string[];
+  maxTextLen: number;
+  deepl: DeepLConfig;
+  tencent: TencentConfig;
+  openaiCompat: OpenAiCompatConfig;
+}
+
+export interface SecretStatus {
+  hasDeeplKey: boolean;
+  hasTencentId: boolean;
+  hasTencentKey: boolean;
+  hasOpenaiKey: boolean;
+}
+
+export type OverlayStatus = "translating" | "ready" | "error";
+
+export interface OverlayPayload {
+  status: OverlayStatus;
+  sourceLang: string;
+  targetLang: string;
+  originalText: string;
+  translatedText: string;
+  providerName: string;
+  errorMessage: string | null;
+}
+
+export interface RuntimeStatus {
+  enabled: boolean;
+  activeProvider: ProviderId;
+  targetLang: string;
+  overlayVisible: boolean;
+  lastAppId: string | null;
+}
+
+export interface TestConnectionResult {
+  ok: boolean;
+  latencyMs: number;
+  sampleOutput: string | null;
+  error: string | null;
+}
