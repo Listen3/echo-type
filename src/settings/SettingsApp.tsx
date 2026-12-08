@@ -24,6 +24,19 @@ import type {
 
 type NavTab = "providers" | "general" | "appearance" | "privacy";
 
+interface SettingsBootstrap {
+  config: AppConfig;
+  secrets: SecretStatus;
+  autostart: boolean;
+  isDark: boolean;
+}
+
+declare global {
+  interface Window {
+    __ECHOTYPE_BOOTSTRAP__?: SettingsBootstrap;
+  }
+}
+
 const DEFAULT_OPENAI_SYSTEM_PROMPT =
   "You are a precise real-time translator. Translate the user's input from {source} to {target}. Output ONLY the translated text with natural tone, preserving punctuation and formatting. Do not add explanations or quotes.";
 
@@ -91,14 +104,24 @@ function NavIcon({ id }: { id: NavTab }) {
 }
 
 export function SettingsApp() {
+  const initialBootstrap =
+    typeof window !== "undefined" ? window.__ECHOTYPE_BOOTSTRAP__ : undefined;
+
   const [tab, setTab] = useState<NavTab>("providers");
-  const [config, setConfig] = useState<AppConfig | null>(null);
-  const [secrets, setSecrets] = useState<SecretStatus | null>(null);
-  const [selectedProvider, setSelectedProvider] = useState<ProviderId>("deepl");
+  const [config, setConfig] = useState<AppConfig | null>(
+    () => initialBootstrap?.config ?? null
+  );
+  const [secrets, setSecrets] = useState<SecretStatus | null>(
+    () => initialBootstrap?.secrets ?? null
+  );
+  const [selectedProvider, setSelectedProvider] = useState<ProviderId>(
+    () => initialBootstrap?.config.activeProvider ?? "deepl"
+  );
   const [applyingProvider, setApplyingProvider] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
-  const configRef = useRef<AppConfig | null>(null);
+  const configRef = useRef<AppConfig | null>(initialBootstrap?.config ?? null);
+  const shownReadyRef = useRef(false);
   const autoSaveTimerRef = useRef<number | null>(null);
   const processListTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -114,8 +137,16 @@ export function SettingsApp() {
     Partial<Record<ProviderId, TestConnectionResult>>
   >({});
 
-  const [processListDraft, setProcessListDraft] = useState("");
-  const [autostart, setAutostart] = useState(false);
+  const [processListDraft, setProcessListDraft] = useState(() => {
+    const cfg = initialBootstrap?.config;
+    if (!cfg) return "";
+    return (cfg.scopeMode === "blacklist" ? cfg.blacklist : cfg.whitelist).join(
+      "\n"
+    );
+  });
+  const [autostart, setAutostart] = useState(
+    () => initialBootstrap?.autostart ?? false
+  );
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [langPickerOpen, setLangPickerOpen] = useState(false);
   const langPickerRef = useRef<HTMLDivElement>(null);
@@ -133,10 +164,15 @@ export function SettingsApp() {
   const [previewApplied, setPreviewApplied] = useState(false);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewBoxWidth, setPreviewBoxWidth] = useState<"narrow" | "wide">("wide");
-  const [systemDark, setSystemDark] = useState<boolean>(() =>
-    typeof window !== "undefined" &&
-    window.matchMedia("(prefers-color-scheme: dark)").matches
-  );
+  const [systemDark, setSystemDark] = useState<boolean>(() => {
+    if (typeof initialBootstrap?.isDark === "boolean") {
+      return initialBootstrap.isDark;
+    }
+    return (
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches
+    );
+  });
 
   useEffect(() => {
     if (!langPickerOpen) return;
@@ -174,8 +210,27 @@ export function SettingsApp() {
   const guiIsDark = isGuiThemeDark(guiThemeVal, systemDark);
 
   useEffect(() => {
-    document.documentElement.style.colorScheme = guiIsDark ? "dark" : "light";
+    const themeStr = guiIsDark ? "dark" : "light";
+    document.documentElement.dataset.theme = themeStr;
+    document.documentElement.style.colorScheme = themeStr;
   }, [guiIsDark]);
+
+  useEffect(() => {
+    if (!config || !secrets || shownReadyRef.current) return;
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        if (!shownReadyRef.current) {
+          shownReadyRef.current = true;
+          void ipc.settingsWindowReady().catch(() => {});
+        }
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
+  }, [config, secrets]);
 
   useEffect(() => {
     return () => {
@@ -192,7 +247,9 @@ export function SettingsApp() {
   }, []);
 
   useEffect(() => {
-    void loadInitial();
+    if (!initialBootstrap) {
+      void loadInitial();
+    }
     const unlisten = listen<AppConfig>("config:updated", (ev) => {
       if (pendingSelfSavesRef.current > 0) {
         pendingSelfSavesRef.current -= 1;
@@ -473,10 +530,30 @@ export function SettingsApp() {
     const loadingPalette = resolveGuiSettingsPalette("system", systemDark);
     return (
       <div
-        className="h-screen w-screen flex items-center justify-center text-xs"
+        className="h-screen w-screen flex flex-col items-center justify-center gap-2.5 text-xs select-none"
         style={{ background: loadingPalette.railBg, color: loadingPalette.muted }}
       >
-        正在加载配置…
+        <div
+          className="w-[34px] h-[34px] rounded-[9px] inline-flex items-center justify-center text-[14px] font-bold tracking-tight"
+          style={{ background: loadingPalette.btnBg, color: loadingPalette.btnText }}
+        >
+          ET
+        </div>
+        <div className="flex items-center gap-1.5">
+          <span>正在打开 EchoType</span>
+          <span className="inline-flex items-center gap-1">
+            {[0, 160, 320].map((delayMs) => (
+              <span
+                key={delayMs}
+                className="w-1 h-1 rounded-full echotype-breathe-dot"
+                style={{
+                  background: loadingPalette.btnBg,
+                  animationDelay: `${delayMs}ms`,
+                }}
+              />
+            ))}
+          </span>
+        </div>
       </div>
     );
   }

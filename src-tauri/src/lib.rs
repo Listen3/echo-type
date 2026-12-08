@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{
-    AppConfig, ConfigStore, ProviderId, SecretKind, SecretStatus, SecretStore, UiTheme,
+    AppConfig, ConfigStore, GuiTheme, ProviderId, SecretKind, SecretStatus, SecretStore, UiTheme,
 };
 use crate::core::{LiveOverlayStyle, RuntimeStatus, StateMachine};
 use crate::platform::{
@@ -31,6 +31,7 @@ pub struct AppState {
     pub bridge: Arc<Box<dyn PlatformBridge>>,
     pub state_machine: Arc<StateMachine>,
     pub shortcuts_paused: AtomicBool,
+    pub settings_ready: AtomicBool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -62,6 +63,11 @@ async fn save_config(
     state.shortcuts_paused.store(false, Ordering::SeqCst);
     register_shortcuts(&app, &saved);
     let _ = app.emit("config:updated", &saved);
+    if let Some(win) = app.get_webview_window("settings") {
+        let is_dark = resolve_settings_is_dark(saved.gui_theme);
+        let _ = win.set_theme(gui_theme_to_tauri_theme(saved.gui_theme));
+        let _ = win.set_background_color(Some(settings_window_bg_color(is_dark)));
+    }
     state.state_machine.on_config_updated(&saved).await;
     state.state_machine.refresh_overlay_appearance().await;
     Ok(saved)
@@ -220,6 +226,16 @@ fn open_settings(app: AppHandle) {
 }
 
 #[tauri::command]
+fn settings_window_ready(app: AppHandle, state: State<'_, AppState>) {
+    state.settings_ready.store(true, Ordering::SeqCst);
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+#[tauri::command]
 async fn preview_overlay(state: State<'_, AppState>) -> Result<(), String> {
     state.state_machine.preview_sample_overlay().await;
     Ok(())
@@ -247,15 +263,124 @@ async fn update_overlay_live_style(
     Ok(())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsBootstrap {
+    config: AppConfig,
+    secrets: SecretStatus,
+    autostart: bool,
+    is_dark: bool,
+}
+
+#[cfg(target_os = "windows")]
+fn system_prefers_dark() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        REG_DWORD, REG_VALUE_TYPE,
+    };
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+        .encode_utf16()
+        .collect();
+    let val_name: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+    let mut hkey = HKEY::default();
+    let open_err = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if open_err != ERROR_SUCCESS {
+        return false;
+    }
+
+    let mut val_type = REG_VALUE_TYPE::default();
+    let mut data = [0u8; 4];
+    let mut data_len: u32 = 4;
+    let query_err = unsafe {
+        let res = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(data.as_mut_ptr()),
+            Some(&mut data_len),
+        );
+        let _ = RegCloseKey(hkey);
+        res
+    };
+
+    if query_err == ERROR_SUCCESS && val_type == REG_DWORD && data_len == 4 {
+        u32::from_le_bytes(data) == 0
+    } else {
+        false
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn system_prefers_dark() -> bool {
+    false
+}
+
+fn resolve_settings_is_dark(gui_theme: GuiTheme) -> bool {
+    match gui_theme {
+        GuiTheme::Dark => true,
+        GuiTheme::Light => false,
+        GuiTheme::System => system_prefers_dark(),
+    }
+}
+
+fn settings_window_bg_color(is_dark: bool) -> tauri::window::Color {
+    if is_dark {
+        tauri::window::Color(0x24, 0x25, 0x29, 255)
+    } else {
+        tauri::window::Color(0xea, 0xed, 0xf2, 255)
+    }
+}
+
+fn gui_theme_to_tauri_theme(gui_theme: GuiTheme) -> Option<tauri::Theme> {
+    match gui_theme {
+        GuiTheme::Dark => Some(tauri::Theme::Dark),
+        GuiTheme::Light => Some(tauri::Theme::Light),
+        GuiTheme::System => None,
+    }
+}
+
+fn build_settings_bootstrap_script(bootstrap: &SettingsBootstrap) -> Option<String> {
+    let json = serde_json::to_string(bootstrap).ok()?;
+    let safe_json = json
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    Some(format!("window.__ECHOTYPE_BOOTSTRAP__ = {};", safe_json))
+}
+
 fn show_settings_window(app: &AppHandle) {
+    let state = app.state::<AppState>();
     if let Some(win) = app.get_webview_window("settings") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
+        if state.settings_ready.load(Ordering::SeqCst) {
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+        }
         return;
     }
 
-    match tauri::WebviewWindowBuilder::new(
+    state.settings_ready.store(false, Ordering::SeqCst);
+    let cfg = state.config_store.get();
+    let is_dark = resolve_settings_is_dark(cfg.gui_theme);
+    let bootstrap = SettingsBootstrap {
+        config: cfg.clone(),
+        secrets: state.secrets.status(),
+        autostart: crate::platform::autostart::is_autostart_enabled().unwrap_or(false),
+        is_dark,
+    };
+
+    let mut builder = tauri::WebviewWindowBuilder::new(
         app,
         "settings",
         tauri::WebviewUrl::App("settings.html".into()),
@@ -265,11 +390,31 @@ fn show_settings_window(app: &AppHandle) {
     .min_inner_size(720.0, 520.0)
     .resizable(true)
     .center()
-    .visible(true)
-    .build()
-    {
-        Ok(win) => {
-            let _ = win.set_focus();
+    .visible(false)
+    .theme(gui_theme_to_tauri_theme(cfg.gui_theme))
+    .background_color(settings_window_bg_color(is_dark));
+
+    if let Some(script) = build_settings_bootstrap_script(&bootstrap) {
+        builder = builder.initialization_script(&script);
+    }
+
+    match builder.build() {
+        Ok(_win) => {
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                if !handle
+                    .state::<AppState>()
+                    .settings_ready
+                    .swap(true, Ordering::SeqCst)
+                {
+                    if let Some(win) = handle.get_webview_window("settings") {
+                        let _ = win.show();
+                        let _ = win.unminimize();
+                        let _ = win.set_focus();
+                    }
+                }
+            });
         }
         Err(e) => {
             log::warn!("Failed to create settings window: {}", e);
@@ -480,6 +625,10 @@ pub fn run() {
             if cfg_snapshot.enabled {
                 Arc::clone(&router).warmup_connection_async(&cfg_snapshot, &secrets);
             }
+            let secrets_warmup = Arc::clone(&secrets);
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = secrets_warmup.status();
+            });
             app.manage(AppState {
                 config_store,
                 secrets,
@@ -487,6 +636,7 @@ pub fn run() {
                 bridge,
                 state_machine,
                 shortcuts_paused: AtomicBool::new(false),
+                settings_ready: AtomicBool::new(false),
             });
 
             setup_tray(&handle)?;
@@ -502,6 +652,7 @@ pub fn run() {
                 if let WindowEvent::Destroyed = event {
                     let handle = window.app_handle().clone();
                     let st = handle.state::<AppState>();
+                    st.settings_ready.store(false, Ordering::SeqCst);
                     if st.shortcuts_paused.swap(false, Ordering::SeqCst) {
                         let cfg = st.config_store.get();
                         register_shortcuts(&handle, &cfg);
@@ -530,6 +681,7 @@ pub fn run() {
             cycle_target_lang,
             toggle_enabled,
             open_settings,
+            settings_window_ready,
             preview_overlay,
             update_overlay_live_style,
         ])
@@ -574,5 +726,39 @@ mod tests {
         cfg.accept_shortcut = "Ctrl+Shift+E".to_string();
         cfg.toggle_shortcut = "Ctrl+Shift+E".to_string();
         assert!(validate_shortcuts(&cfg).is_err());
+    }
+
+    #[test]
+    fn bootstrap_script_and_bg_color_match_theme() {
+        assert_eq!(
+            settings_window_bg_color(true),
+            tauri::window::Color(0x24, 0x25, 0x29, 255)
+        );
+        assert_eq!(
+            settings_window_bg_color(false),
+            tauri::window::Color(0xea, 0xed, 0xf2, 255)
+        );
+
+        let mut cfg = AppConfig::default();
+        cfg.openai_compat.system_prompt = "line1\u{2028}line2\u{2029}end".to_string();
+        let bootstrap = SettingsBootstrap {
+            config: cfg,
+            secrets: SecretStatus {
+                has_deepl_key: true,
+                has_tencent_id: false,
+                has_tencent_key: false,
+                has_openai_key: true,
+            },
+            autostart: false,
+            is_dark: true,
+        };
+        let script = build_settings_bootstrap_script(&bootstrap).expect("bootstrap script");
+        assert!(script.starts_with("window.__ECHOTYPE_BOOTSTRAP__ = "));
+        assert!(script.ends_with(';'));
+        assert!(!script.contains('\u{2028}'));
+        assert!(!script.contains('\u{2029}'));
+        assert!(script.contains("\\u2028"));
+        assert!(script.contains("\\u2029"));
+        assert!(script.contains("\"isDark\":true"));
     }
 }

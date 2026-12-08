@@ -4,9 +4,114 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>EchoType Settings</title>
+    <style>
+      :root {
+        --boot-bg: #eaedf2;
+        --boot-text: #6c707e;
+        --boot-accent: #3574f0;
+        color-scheme: light;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --boot-bg: #242529;
+          --boot-text: #959aa6;
+          color-scheme: dark;
+        }
+      }
+      html[data-theme="dark"] {
+        --boot-bg: #242529;
+        --boot-text: #959aa6;
+        color-scheme: dark;
+      }
+      html[data-theme="light"] {
+        --boot-bg: #eaedf2;
+        --boot-text: #6c707e;
+        color-scheme: light;
+      }
+      html,
+      body,
+      #root {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: var(--boot-bg);
+      }
+      #boot-splash {
+        height: 100%;
+        width: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
+        font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+        color: var(--boot-text);
+        user-select: none;
+      }
+      .boot-badge {
+        width: 34px;
+        height: 34px;
+        border-radius: 9px;
+        background: var(--boot-accent);
+        color: #ffffff;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 14px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+      }
+      .boot-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 12px;
+      }
+      .boot-dots {
+        display: inline-flex;
+        gap: 3px;
+      }
+      .boot-dots i {
+        width: 4px;
+        height: 4px;
+        border-radius: 9999px;
+        background: var(--boot-accent);
+        display: block;
+        animation: bootPulse 1.1s ease-in-out infinite;
+      }
+      .boot-dots i:nth-child(2) {
+        animation-delay: 0.16s;
+      }
+      .boot-dots i:nth-child(3) {
+        animation-delay: 0.32s;
+      }
+      @keyframes bootPulse {
+        0%, 100% { opacity: 0.25; transform: scale(0.85); }
+        50% { opacity: 0.95; transform: scale(1.1); }
+      }
+    </style>
+    <script>
+      try {
+        var b = window.__ECHOTYPE_BOOTSTRAP__;
+        if (b && typeof b.isDark === "boolean") {
+          var t = b.isDark ? "dark" : "light";
+          document.documentElement.dataset.theme = t;
+          document.documentElement.style.colorScheme = t;
+        }
+      } catch (e) {}
+    </script>
   </head>
   <body class="antialiased">
-    <div id="root"></div>
+    <div id="root">
+      <div id="boot-splash">
+        <div class="boot-badge">ET</div>
+        <div class="boot-row">
+          <span>正在打开 EchoType</span>
+          <span class="boot-dots"><i></i><i></i><i></i></span>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/settings/main.tsx"></script>
   </body>
 </html>

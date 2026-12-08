@@ -37,6 +37,7 @@ export const ipc = {
   cycleTargetLang: () => invoke<string>("cycle_target_lang"),
   toggleEnabled: () => invoke<boolean>("toggle_enabled"),
   openSettings: () => invoke<void>("open_settings"),
+  settingsWindowReady: () => invoke<void>("settings_window_ready"),
   previewOverlay: () => invoke<void>("preview_overlay"),
   setShortcutsPaused: (paused: boolean) =>
     invoke<void>("set_shortcuts_paused", { paused }),

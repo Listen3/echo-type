@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use keyring::Entry;
 use serde::{Deserialize, Serialize};
+use std::sync::RwLock;
 
 const SERVICE_NAME: &str = "com.echotype.app";
 
@@ -34,11 +35,28 @@ pub struct SecretStatus {
 }
 
 #[derive(Default)]
-pub struct SecretStore;
+pub struct SecretStore {
+    status_cache: RwLock<Option<SecretStatus>>,
+}
 
 impl SecretStore {
     pub fn new() -> Self {
-        Self
+        Self {
+            status_cache: RwLock::new(None),
+        }
+    }
+
+    fn update_cached_flag(&self, kind: SecretKind, present: bool) {
+        if let Ok(mut guard) = self.status_cache.write() {
+            if let Some(ref mut s) = *guard {
+                match kind {
+                    SecretKind::DeeplApiKey => s.has_deepl_key = present,
+                    SecretKind::TencentSecretId => s.has_tencent_id = present,
+                    SecretKind::TencentSecretKey => s.has_tencent_key = present,
+                    SecretKind::OpenAiApiKey => s.has_openai_key = present,
+                }
+            }
+        }
     }
 
     fn entry(kind: SecretKind) -> Result<Entry> {
@@ -55,6 +73,7 @@ impl SecretStore {
         entry
             .set_password(trimmed)
             .with_context(|| format!("Failed to save secret {}", kind.account_name()))?;
+        self.update_cached_flag(kind, true);
         Ok(())
     }
 
@@ -69,17 +88,29 @@ impl SecretStore {
     pub fn delete(&self, kind: SecretKind) -> Result<()> {
         let entry = Self::entry(kind)?;
         match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Ok(()) | Err(keyring::Error::NoEntry) => {
+                self.update_cached_flag(kind, false);
+                Ok(())
+            }
             Err(e) => Err(anyhow::anyhow!("Failed to delete secret: {}", e)),
         }
     }
 
     pub fn status(&self) -> SecretStatus {
-        SecretStatus {
+        if let Ok(guard) = self.status_cache.read() {
+            if let Some(ref cached) = *guard {
+                return cached.clone();
+            }
+        }
+        let fresh = SecretStatus {
             has_deepl_key: self.get(SecretKind::DeeplApiKey).is_some(),
             has_tencent_id: self.get(SecretKind::TencentSecretId).is_some(),
             has_tencent_key: self.get(SecretKind::TencentSecretKey).is_some(),
             has_openai_key: self.get(SecretKind::OpenAiApiKey).is_some(),
+        };
+        if let Ok(mut guard) = self.status_cache.write() {
+            *guard = Some(fresh.clone());
         }
+        fresh
     }
 }
