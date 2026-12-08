@@ -89,6 +89,8 @@ impl Default for TencentConfig {
     }
 }
 
+pub const DEFAULT_OPENAI_SYSTEM_PROMPT: &str = "You are a precise real-time translator. Translate the user's input from {source} to {target}. Output ONLY the translated text with natural tone, preserving punctuation and formatting. Do not add explanations or quotes.";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenAiCompatConfig {
@@ -104,7 +106,7 @@ impl Default for OpenAiCompatConfig {
         Self {
             base_url: "https://api.openai.com/v1".to_string(),
             model: "gpt-4o-mini".to_string(),
-            system_prompt: "You are a precise real-time translator. Translate the user's input from {source} to {target}. Output ONLY the translated text with natural tone, preserving punctuation and formatting. Do not add explanations or quotes.".to_string(),
+            system_prompt: DEFAULT_OPENAI_SYSTEM_PROMPT.to_string(),
             stream: true,
             temperature: 0.2,
         }
@@ -198,6 +200,9 @@ impl AppConfig {
         if self.overlay_font_family.trim().is_empty() {
             self.overlay_font_family = "system".to_string();
         }
+        if self.openai_compat.system_prompt.trim().is_empty() {
+            self.openai_compat.system_prompt = DEFAULT_OPENAI_SYSTEM_PROMPT.to_string();
+        }
         self
     }
 }
@@ -284,12 +289,14 @@ mod tests {
         custom.overlay_opacity = 10;
         custom.overlay_font_size = 30;
         custom.overlay_font_family = " ".to_string();
+        custom.openai_compat.system_prompt = "   ".to_string();
         let sanitized = custom.sanitized();
         assert_eq!(sanitized.max_text_len, 1000);
         assert_eq!(sanitized.overlay_max_lines, 5);
         assert_eq!(sanitized.overlay_opacity, 25);
         assert_eq!(sanitized.overlay_font_size, 20);
         assert_eq!(sanitized.overlay_font_family, "system");
+        assert_eq!(sanitized.openai_compat.system_prompt, DEFAULT_OPENAI_SYSTEM_PROMPT);
 
         let from_empty: AppConfig = serde_json::from_str("{}").unwrap();
         assert!(from_empty.echo_mode);

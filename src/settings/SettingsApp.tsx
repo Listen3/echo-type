@@ -23,6 +23,9 @@ import type {
 
 type NavTab = "providers" | "general" | "appearance" | "privacy";
 
+const DEFAULT_OPENAI_SYSTEM_PROMPT =
+  "You are a precise real-time translator. Translate the user's input from {source} to {target}. Output ONLY the translated text with natural tone, preserving punctuation and formatting. Do not add explanations or quotes.";
+
 const LLM_PRESETS = [
   { name: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini" },
   { name: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
@@ -1091,8 +1094,35 @@ export function SettingsApp() {
                       className="py-3 space-y-1.5"
                       style={{ borderBottom: `1px solid ${c.border}` }}
                     >
-                      <div className="text-xs font-medium">
-                        System Prompt（支持 {"{source}"} / {"{target}"}）
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-xs font-medium">
+                          System Prompt（支持 {"{source}"} / {"{target}"}）
+                        </div>
+                        <button
+                          type="button"
+                          disabled={
+                            config.openaiCompat.systemPrompt ===
+                            DEFAULT_OPENAI_SYSTEM_PROMPT
+                          }
+                          onClick={() => {
+                            setConfig({
+                              ...config,
+                              openaiCompat: {
+                                ...config.openaiCompat,
+                                systemPrompt: DEFAULT_OPENAI_SYSTEM_PROMPT,
+                              },
+                            });
+                            showToast("已恢复默认提示词");
+                          }}
+                          className="px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer disabled:opacity-40 disabled:cursor-default transition-opacity"
+                          style={{
+                            background: c.subtleBg,
+                            border: `1px solid ${c.border}`,
+                            color: c.text,
+                          }}
+                        >
+                          重置默认
+                        </button>
                       </div>
                       <textarea
                         rows={2}
