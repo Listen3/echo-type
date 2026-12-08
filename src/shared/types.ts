@@ -56,7 +56,6 @@ export interface AppConfig {
   debounceMsOverride: number | null;
   acceptShortcut: string;
   toggleShortcut: string;
-  fallbackCaptureShortcut: string;
   scopeMode: ScopeMode;
   blacklist: string[];
   whitelist: string[];

@@ -14,8 +14,7 @@ Built with Rust and native OS graphics (Direct2D / DirectWrite) rather than a pe
 
 - **Non-Focus-Stealing Native Overlay**: Uses Windows UI Automation (UIA) to anchor a Direct2D / DirectWrite floating translation bar directly above the active input box without interrupting typing.
 - **Responsive Real-Time Editing**: Low-latency debounce (`300ms` fast MT / `420ms` LLM by default), TLS/TCP connection warmup, IME composition awareness, and instant session-cache recall when editing or deleting text.
-- **One-Step Replacement**: Press `Alt+Enter` or click the translation / **Use** button to replace the input text cleanly (with automatic clipboard backup and restoration).
-- **Custom-Drawn Editor Fallback**: For apps that do not expose full UIA text patterns, press `Alt+T` to capture via clipboard, preview, and replace.
+- **One-Step Replacement & Smart Fallback**: Press `Alt+Enter` or click the translation / **Use** button to replace text cleanly (with automatic clipboard backup and restoration). For custom-drawn / non-UIA input boxes, pressing `Alt+Enter` automatically falls back to clipboard capture.
 - **BYOK Multi-Engine Routing**: Supports DeepL (Free/Pro), Tencent Cloud TMT (TC3-HMAC-SHA256), and OpenAI-compatible APIs (OpenAI, DeepSeek, SiliconFlow, Alibaba Bailian, local Ollama with SSE streaming).
 - **Privacy & Scope Control**: API keys are stored in the OS native credential vault (Windows Credential Manager / macOS Keychain); password fields are skipped automatically, and process blacklist/whitelist rules are configurable.
 
@@ -40,8 +39,7 @@ Built with Rust and native OS graphics (Direct2D / DirectWrite) rather than a pe
 
 | Action | Default Control | Notes |
 | --- | --- | --- |
-| Translate / Accept & replace | `Alt+Enter` / Click translation or **Use** | Echo Mode: replaces directly; Manual Mode: first press translates, second press replaces (clipboard preserved) |
-| Fallback clipboard capture | `Alt+T` | For custom-drawn or non-UIA input boxes |
+| Translate / Accept & replace | `Alt+Enter` / Click translation or **Use** | Replaces when a translation is shown; otherwise triggers translation (auto-falls back to clipboard for non-UIA inputs, preserving clipboard) |
 | Global pause / resume | `Ctrl+Shift+E` | Customizable in Settings |
 | Dismiss overlay | `Esc` / Click `×` | Hides the current translation card |
 | Switch target language | Click language badge / Tray menu | Cycles `en` / `zh` / `ja` / `ko` and re-translates |

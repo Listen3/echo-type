@@ -1280,42 +1280,18 @@ export function SettingsApp() {
                 <SectionCard title="全局快捷键（点击按键框即可录入组合键）" c={c}>
                   <FlatRow
                     label="翻译 / 替换快捷键"
-                    hint="回声模式下直接替换译文；关闭回声模式时首次触发翻译、再次按下替换"
+                    hint="有译文时直接替换；无译文时触发翻译（不支持 UIA 的自绘输入框自动剪贴板取词）"
                     c={c}
                   >
                     <ShortcutRecorder
                       value={config.acceptShortcut}
                       conflictValues={[
-                        {
-                          label: "兜底抓词",
-                          value: config.fallbackCaptureShortcut,
-                        },
                         { label: "全局暂停 / 恢复", value: config.toggleShortcut },
                       ]}
                       c={c}
                       onCommit={async (nextValue) => {
                         const ok = await patchAndSaveConfig({
                           acceptShortcut: nextValue,
-                        });
-                        if (ok) showToast(`已更新快捷键：${nextValue}`);
-                      }}
-                    />
-                  </FlatRow>
-                  <FlatRow
-                    label="兜底抓词快捷键"
-                    hint="用于自绘聊天输入框手动触发取词"
-                    c={c}
-                  >
-                    <ShortcutRecorder
-                      value={config.fallbackCaptureShortcut}
-                      conflictValues={[
-                        { label: "采纳并替换", value: config.acceptShortcut },
-                        { label: "全局暂停 / 恢复", value: config.toggleShortcut },
-                      ]}
-                      c={c}
-                      onCommit={async (nextValue) => {
-                        const ok = await patchAndSaveConfig({
-                          fallbackCaptureShortcut: nextValue,
                         });
                         if (ok) showToast(`已更新快捷键：${nextValue}`);
                       }}
@@ -1330,11 +1306,7 @@ export function SettingsApp() {
                     <ShortcutRecorder
                       value={config.toggleShortcut}
                       conflictValues={[
-                        { label: "采纳并替换", value: config.acceptShortcut },
-                        {
-                          label: "兜底抓词",
-                          value: config.fallbackCaptureShortcut,
-                        },
+                        { label: "翻译 / 替换", value: config.acceptShortcut },
                       ]}
                       c={c}
                       onCommit={async (nextValue) => {

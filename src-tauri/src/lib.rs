@@ -295,8 +295,7 @@ fn validate_combo_shortcut(label: &str, raw: &str) -> Result<Option<Shortcut>, S
 
 fn validate_shortcuts(config: &AppConfig) -> Result<(), String> {
     let entries = [
-        ("采纳并替换快捷键", config.accept_shortcut.as_str()),
-        ("兜底抓词快捷键", config.fallback_capture_shortcut.as_str()),
+        ("翻译 / 替换快捷键", config.accept_shortcut.as_str()),
         ("全局暂停 / 恢复快捷键", config.toggle_shortcut.as_str()),
     ];
     let mut seen: Vec<(&str, Shortcut)> = Vec::new();
@@ -347,25 +346,6 @@ fn register_shortcuts(app: &AppHandle, config: &AppConfig) {
             }
         }) {
             log::warn!("Failed to register toggle shortcut {}: {}", toggle_key, e);
-        }
-    }
-
-    let fallback_key = config.fallback_capture_shortcut.clone();
-    if !fallback_key.trim().is_empty() {
-        if let Err(e) = gs.on_shortcut(fallback_key.as_str(), |app_handle, _shortcut, event| {
-            if event.state() == ShortcutState::Pressed {
-                let handle = app_handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    let st = handle.state::<AppState>();
-                    st.state_machine.trigger_fallback_capture().await;
-                });
-            }
-        }) {
-            log::warn!(
-                "Failed to register fallback shortcut {}: {}",
-                fallback_key,
-                e
-            );
         }
     }
 }

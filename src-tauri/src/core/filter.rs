@@ -7,6 +7,29 @@ pub enum FilterDecision {
     Skip(&'static str),
 }
 
+pub fn is_app_allowed_by_scope(app_id: &str, config: &AppConfig) -> bool {
+    let app = app_id.trim().to_ascii_lowercase();
+    if app == "echotype.exe" {
+        return false;
+    }
+    match config.scope_mode {
+        ScopeMode::Blacklist => {
+            app.is_empty()
+                || !config
+                    .blacklist
+                    .iter()
+                    .any(|item| item.trim().eq_ignore_ascii_case(&app))
+        }
+        ScopeMode::Whitelist => {
+            !app.is_empty()
+                && config
+                    .whitelist
+                    .iter()
+                    .any(|item| item.trim().eq_ignore_ascii_case(&app))
+        }
+    }
+}
+
 pub fn evaluate_context(ctx: &FocusedInputContext, config: &AppConfig) -> FilterDecision {
     if !config.enabled {
         return FilterDecision::Skip("paused");
@@ -23,27 +46,11 @@ pub fn evaluate_context(ctx: &FocusedInputContext, config: &AppConfig) -> Filter
         return FilterDecision::Skip("self_process");
     }
 
-    match config.scope_mode {
-        ScopeMode::Blacklist => {
-            if !app.is_empty()
-                && config
-                    .blacklist
-                    .iter()
-                    .any(|item| item.trim().eq_ignore_ascii_case(&app))
-            {
-                return FilterDecision::Skip("blacklisted_app");
-            }
-        }
-        ScopeMode::Whitelist => {
-            if app.is_empty()
-                || !config
-                    .whitelist
-                    .iter()
-                    .any(|item| item.trim().eq_ignore_ascii_case(&app))
-            {
-                return FilterDecision::Skip("not_in_whitelist");
-            }
-        }
+    if !is_app_allowed_by_scope(&app, config) {
+        return match config.scope_mode {
+            ScopeMode::Blacklist => FilterDecision::Skip("blacklisted_app"),
+            ScopeMode::Whitelist => FilterDecision::Skip("not_in_whitelist"),
+        };
     }
 
     if let Some(ref hint) = ctx.placeholder_hint {
@@ -571,5 +578,19 @@ mod tests {
         assert_eq!(head_slice.slice_to_translate, "你好世界啊");
         assert_eq!(head_slice.suffix_untouched, "再见");
         assert_eq!(head_slice.assemble_replacement("ABC"), "ABC再见");
+    }
+
+    #[test]
+    fn scope_helper_blocks_sensitive_apps_and_enforces_whitelist() {
+        let mut cfg = AppConfig::default();
+        assert!(!is_app_allowed_by_scope("EchoType.exe", &cfg));
+        assert!(!is_app_allowed_by_scope("1password.exe", &cfg));
+        assert!(!is_app_allowed_by_scope("WindowsTerminal.exe", &cfg));
+        assert!(is_app_allowed_by_scope("notepad.exe", &cfg));
+
+        cfg.scope_mode = ScopeMode::Whitelist;
+        cfg.whitelist = vec!["slack.exe".to_string()];
+        assert!(!is_app_allowed_by_scope("notepad.exe", &cfg));
+        assert!(is_app_allowed_by_scope("Slack.exe", &cfg));
     }
 }

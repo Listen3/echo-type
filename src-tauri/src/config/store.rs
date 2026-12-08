@@ -132,7 +132,6 @@ pub struct AppConfig {
     pub debounce_ms_override: Option<u64>,
     pub accept_shortcut: String,
     pub toggle_shortcut: String,
-    pub fallback_capture_shortcut: String,
     pub scope_mode: ScopeMode,
     pub blacklist: Vec<String>,
     pub whitelist: Vec<String>,
@@ -162,7 +161,6 @@ impl Default for AppConfig {
             debounce_ms_override: None,
             accept_shortcut: "Alt+Enter".to_string(),
             toggle_shortcut: "Ctrl+Shift+E".to_string(),
-            fallback_capture_shortcut: "Alt+T".to_string(),
             scope_mode: ScopeMode::Blacklist,
             blacklist: vec![
                 "1password.exe".to_string(),
@@ -295,5 +293,10 @@ mod tests {
 
         let from_empty: AppConfig = serde_json::from_str("{}").unwrap();
         assert!(from_empty.echo_mode);
+
+        let from_legacy: AppConfig =
+            serde_json::from_str(r#"{"fallbackCaptureShortcut":"Alt+T","echoMode":false}"#).unwrap();
+        assert!(!from_legacy.echo_mode);
+        assert_eq!(from_legacy.accept_shortcut, "Alt+Enter");
     }
 }
