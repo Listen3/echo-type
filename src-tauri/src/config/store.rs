@@ -147,7 +147,7 @@ impl Default for AppConfig {
             enabled: true,
             gui_theme: GuiTheme::System,
             theme: UiTheme::MidnightInk,
-            overlay_opacity: 65,
+            overlay_opacity: 85,
             sync_input_width: true,
             overlay_max_lines: 4,
             overlay_font_family: "system".to_string(),
@@ -272,7 +272,7 @@ mod tests {
         let def = AppConfig::default();
         assert_eq!(def.gui_theme, GuiTheme::System);
         assert_eq!(def.max_text_len, 1000);
-        assert_eq!(def.overlay_opacity, 65);
+        assert_eq!(def.overlay_opacity, 85);
         assert_eq!(def.overlay_max_lines, 4);
         assert_eq!(def.overlay_font_family, "system");
         assert_eq!(def.overlay_font_size, 13);

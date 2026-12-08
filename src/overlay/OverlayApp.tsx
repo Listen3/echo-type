@@ -41,7 +41,7 @@ interface LiveStylePayload {
 export function OverlayApp() {
   const [payload, setPayload] = useState<OverlayPayload | null>(null);
   const [themeId, setThemeId] = useState<UiTheme>("midnightInk");
-  const [opacity, setOpacity] = useState<number>(65);
+  const [opacity, setOpacity] = useState<number>(85);
   const [maxLines, setMaxLines] = useState<number>(4);
   const [fontFamily, setFontFamily] = useState<string>("system");
   const [fontSize, setFontSize] = useState<number>(13);
@@ -52,7 +52,7 @@ export function OverlayApp() {
   useEffect(() => {
     void ipc.getConfig().then((cfg) => {
       setThemeId(cfg.theme);
-      setOpacity(cfg.overlayOpacity ?? 65);
+      setOpacity(cfg.overlayOpacity ?? 85);
       setMaxLines(cfg.overlayMaxLines ?? 4);
       setFontFamily(cfg.overlayFontFamily ?? "system");
       setFontSize(cfg.overlayFontSize ?? 13);
@@ -60,7 +60,7 @@ export function OverlayApp() {
 
     const unlistenCfg = listen<AppConfig>("config:updated", (ev) => {
       setThemeId(ev.payload.theme);
-      setOpacity(ev.payload.overlayOpacity ?? 65);
+      setOpacity(ev.payload.overlayOpacity ?? 85);
       setMaxLines(ev.payload.overlayMaxLines ?? 4);
       setFontFamily(ev.payload.overlayFontFamily ?? "system");
       setFontSize(ev.payload.overlayFontSize ?? 13);

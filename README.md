@@ -2,7 +2,7 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-> **Type naturally. Express in any language.**
+> **Every keystroke, echoed.**
 
 EchoType is an open-source, privacy-first desktop assistant for real-time **type-while-translating**. It works alongside your existing IME across desktop apps, floating live translations right above your input box with one-step replacement.
 

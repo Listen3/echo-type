@@ -411,7 +411,7 @@ export function SettingsApp() {
 
   const c = resolveGuiSettingsPalette(guiThemeVal, systemDark);
   const overlayTheme = THEMES[config.theme] ?? THEMES.midnightInk;
-  const opacityVal = config.overlayOpacity ?? 65;
+  const opacityVal = config.overlayOpacity ?? 85;
   const maxLinesVal = config.overlayMaxLines ?? 4;
   const fontFamilyVal = config.overlayFontFamily ?? "system";
   const fontSizeVal = config.overlayFontSize ?? 13;
