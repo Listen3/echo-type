@@ -1,0 +1,130 @@
+name: Release EchoType
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "发布标签，例如 v0.2.0（留空则使用 tauri.conf.json 中的版本）"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows Installer
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Resolve release tag and sync version
+        id: meta
+        run: |
+          $rawTag = ""
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $rawTag = "${{ inputs.tag }}".Trim()
+          } else {
+            $rawTag = "${{ github.ref_name }}".Trim()
+          }
+
+          $tauriConfPath = (Resolve-Path "src-tauri/tauri.conf.json").Path
+          $tauriConf = Get-Content -Raw -Encoding UTF8 $tauriConfPath | ConvertFrom-Json
+          if ([string]::IsNullOrWhiteSpace($rawTag)) {
+            $rawTag = "v$($tauriConf.version)"
+          }
+          if ($rawTag -notmatch '^[vV]') {
+            $rawTag = "v$rawTag"
+          }
+          $version = $rawTag.Substring(1)
+          if ($version -notmatch '^\d+\.\d+\.\d+([-.+][0-9A-Za-z.-]+)?$') {
+            throw "Invalid semantic version derived from tag '$rawTag'"
+          }
+
+          $isPrerelease = if ($version -match '-') { "true" } else { "false" }
+          "release_tag=$rawTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "release_version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          $pkgPath = (Resolve-Path "package.json").Path
+          $pkgRaw = Get-Content -Raw -Encoding UTF8 $pkgPath
+          $pkgUpdated = [regex]::Replace($pkgRaw, '("version"\s*:\s*")[^"]*(")', "`${1}$version`${2}", 1)
+          [System.IO.File]::WriteAllText($pkgPath, $pkgUpdated, $utf8NoBom)
+
+          $tauriRaw = Get-Content -Raw -Encoding UTF8 $tauriConfPath
+          $tauriUpdated = [regex]::Replace($tauriRaw, '("version"\s*:\s*")[^"]*(")', "`${1}$version`${2}", 1)
+          [System.IO.File]::WriteAllText($tauriConfPath, $tauriUpdated, $utf8NoBom)
+
+          $cargoPath = (Resolve-Path "src-tauri/Cargo.toml").Path
+          $cargoRaw = Get-Content -Raw -Encoding UTF8 $cargoPath
+          $cargoUpdated = [regex]::Replace($cargoRaw, '(?m)(^\[package\][\s\S]*?^version\s*=\s*")[^"]*(")', "`${1}$version`${2}", 1)
+          [System.IO.File]::WriteAllText($cargoPath, $cargoUpdated, $utf8NoBom)
+
+          Write-Host "Release tag: $rawTag (version=$version, prerelease=$isPrerelease)"
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build frontend & run Rust tests
+        run: |
+          pnpm build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows NSIS installer
+        run: pnpm tauri build
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          $bundleDir = "src-tauri/target/release/bundle/nsis"
+          $installers = Get-ChildItem -Path $bundleDir -Filter "*-setup.exe" | Sort-Object Name
+          if ($installers.Count -eq 0) {
+            throw "No NSIS installer found under $bundleDir"
+          }
+          $lines = foreach ($file in $installers) {
+            $hash = (Get-FileHash -Path $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)"
+          }
+          [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path $bundleDir).Path "SHA256SUMS.txt"), $lines, [System.Text.UTF8Encoding]::new($false))
+          Get-Content (Join-Path $bundleDir "SHA256SUMS.txt")
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.release_tag }}
+          name: EchoType ${{ steps.meta.outputs.release_tag }}
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ steps.meta.outputs.is_prerelease }}
+          files: |
+            src-tauri/target/release/bundle/nsis/*-setup.exe
+            src-tauri/target/release/bundle/nsis/SHA256SUMS.txt

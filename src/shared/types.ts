@@ -98,3 +98,22 @@ export interface TestConnectionResult {
   sampleOutput: string | null;
   error: string | null;
 }
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  releaseNotes: string;
+  publishedAt: string | null;
+  assetName: string | null;
+  downloadUrl: string | null;
+  assetSize: number | null;
+}
+
+export interface UpdateProgressEvent {
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+  stage: string;
+}

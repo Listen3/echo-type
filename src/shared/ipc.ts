@@ -7,6 +7,7 @@ import type {
   SecretStatus,
   TestConnectionResult,
   UiTheme,
+  UpdateInfo,
 } from "./types";
 
 export const ipc = {
@@ -38,6 +39,11 @@ export const ipc = {
   toggleEnabled: () => invoke<boolean>("toggle_enabled"),
   openSettings: () => invoke<void>("open_settings"),
   settingsWindowReady: () => invoke<void>("settings_window_ready"),
+  checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
+  downloadAndInstallUpdate: (downloadUrl: string, assetName: string) =>
+    invoke<void>("download_and_install_update", { downloadUrl, assetName }),
+  openReleasePage: (url?: string) =>
+    invoke<void>("open_release_page", { url }),
   previewOverlay: () => invoke<void>("preview_overlay"),
   setShortcutsPaused: (paused: boolean) =>
     invoke<void>("set_shortcuts_paused", { paused }),

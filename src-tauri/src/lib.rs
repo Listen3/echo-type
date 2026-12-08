@@ -2,6 +2,7 @@ pub mod config;
 pub mod core;
 pub mod platform;
 pub mod translator;
+pub mod updater;
 
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
@@ -32,6 +33,8 @@ pub struct AppState {
     pub state_machine: Arc<StateMachine>,
     pub shortcuts_paused: AtomicBool,
     pub settings_ready: AtomicBool,
+    pub pending_open_update_modal: AtomicBool,
+    pub cached_update: Arc<tokio::sync::RwLock<Option<updater::UpdateInfo>>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -236,6 +239,32 @@ fn settings_window_ready(app: AppHandle, state: State<'_, AppState>) {
 }
 
 #[tauri::command]
+async fn check_for_updates(state: State<'_, AppState>) -> Result<updater::UpdateInfo, String> {
+    let info = updater::check_latest_release()
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut guard = state.cached_update.write().await;
+    *guard = Some(info.clone());
+    Ok(info)
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: AppHandle,
+    download_url: String,
+    asset_name: String,
+) -> Result<(), String> {
+    updater::download_and_install_update(&app, &download_url, &asset_name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_release_page(url: Option<String>) -> Result<(), String> {
+    updater::open_release_page(url.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn preview_overlay(state: State<'_, AppState>) -> Result<(), String> {
     state.state_machine.preview_sample_overlay().await;
     Ok(())
@@ -270,6 +299,9 @@ struct SettingsBootstrap {
     secrets: SecretStatus,
     autostart: bool,
     is_dark: bool,
+    app_version: String,
+    cached_update: Option<updater::UpdateInfo>,
+    open_update_modal: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -373,11 +405,20 @@ fn show_settings_window(app: &AppHandle) {
     state.settings_ready.store(false, Ordering::SeqCst);
     let cfg = state.config_store.get();
     let is_dark = resolve_settings_is_dark(cfg.gui_theme);
+    let open_update_modal = state.pending_open_update_modal.swap(false, Ordering::SeqCst);
+    let cached_update = state
+        .cached_update
+        .try_read()
+        .ok()
+        .and_then(|g| g.clone());
     let bootstrap = SettingsBootstrap {
         config: cfg.clone(),
         secrets: state.secrets.status(),
         autostart: crate::platform::autostart::is_autostart_enabled().unwrap_or(false),
         is_dark,
+        app_version: updater::CURRENT_VERSION.to_string(),
+        cached_update,
+        open_update_modal,
     };
 
     let mut builder = tauri::WebviewWindowBuilder::new(
@@ -507,10 +548,17 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .items(&[&lang_en, &lang_zh, &lang_ja, &lang_ko])
         .build()?;
     let settings_item = MenuItemBuilder::with_id("settings", "打开设置").build(app)?;
+    let check_updates_item = MenuItemBuilder::with_id("check_updates", "检查更新").build(app)?;
     let quit_item = MenuItemBuilder::with_id("quit", "退出 EchoType").build(app)?;
 
     let menu = MenuBuilder::new(app)
-        .items(&[&toggle_item, &echo_mode_item, &lang_menu, &settings_item])
+        .items(&[
+            &toggle_item,
+            &echo_mode_item,
+            &lang_menu,
+            &settings_item,
+            &check_updates_item,
+        ])
         .separator()
         .item(&quit_item)
         .build()?;
@@ -565,6 +613,18 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     });
                 }
                 "settings" => show_settings_window(app_handle),
+                "check_updates" => {
+                    let st = app_handle.state::<AppState>();
+                    if app_handle.get_webview_window("settings").is_some()
+                        && st.settings_ready.load(Ordering::SeqCst)
+                    {
+                        show_settings_window(app_handle);
+                        let _ = app_handle.emit("update:open-check", ());
+                    } else {
+                        st.pending_open_update_modal.store(true, Ordering::SeqCst);
+                        show_settings_window(app_handle);
+                    }
+                }
                 "quit" => app_handle.exit(0),
                 _ => {}
             }
@@ -629,6 +689,7 @@ pub fn run() {
             tauri::async_runtime::spawn_blocking(move || {
                 let _ = secrets_warmup.status();
             });
+            let cached_update = Arc::new(tokio::sync::RwLock::new(None));
             app.manage(AppState {
                 config_store,
                 secrets,
@@ -637,10 +698,26 @@ pub fn run() {
                 state_machine,
                 shortcuts_paused: AtomicBool::new(false),
                 settings_ready: AtomicBool::new(false),
+                pending_open_update_modal: AtomicBool::new(false),
+                cached_update: Arc::clone(&cached_update),
             });
 
             setup_tray(&handle)?;
             register_shortcuts(&handle, &cfg_snapshot);
+            let update_handle = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if let Ok(info) = updater::check_latest_release().await {
+                    {
+                        let st = update_handle.state::<AppState>();
+                        let mut guard = st.cached_update.write().await;
+                        *guard = Some(info.clone());
+                    }
+                    if info.has_update {
+                        let _ = update_handle.emit("update:available", &info);
+                    }
+                }
+            });
             let is_autostart = std::env::args().any(|a| a == platform::autostart::AUTOSTART_ARG);
             if !is_autostart {
                 show_settings_window(&handle);
@@ -682,6 +759,9 @@ pub fn run() {
             toggle_enabled,
             open_settings,
             settings_window_ready,
+            check_for_updates,
+            download_and_install_update,
+            open_release_page,
             preview_overlay,
             update_overlay_live_style,
         ])
@@ -751,6 +831,9 @@ mod tests {
             },
             autostart: false,
             is_dark: true,
+            app_version: "0.1.0".to_string(),
+            cached_update: None,
+            open_update_modal: false,
         };
         let script = build_settings_bootstrap_script(&bootstrap).expect("bootstrap script");
         assert!(script.starts_with("window.__ECHOTYPE_BOOTSTRAP__ = "));

@@ -20,6 +20,8 @@ import type {
   SecretStatus,
   TestConnectionResult,
   UiTheme,
+  UpdateInfo,
+  UpdateProgressEvent,
 } from "../shared/types";
 
 type NavTab = "providers" | "general" | "appearance" | "privacy";
@@ -29,6 +31,9 @@ interface SettingsBootstrap {
   secrets: SecretStatus;
   autostart: boolean;
   isDark: boolean;
+  appVersion?: string;
+  cachedUpdate?: UpdateInfo | null;
+  openUpdateModal?: boolean;
 }
 
 declare global {
@@ -164,6 +169,19 @@ export function SettingsApp() {
   const [previewApplied, setPreviewApplied] = useState(false);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewBoxWidth, setPreviewBoxWidth] = useState<"narrow" | "wide">("wide");
+  const appVersion = initialBootstrap?.appVersion ?? "0.1.0";
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(
+    () => initialBootstrap?.cachedUpdate ?? null
+  );
+  const [updateModalOpen, setUpdateModalOpen] = useState(
+    () => Boolean(initialBootstrap?.openUpdateModal)
+  );
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+  const [downloadProgress, setDownloadProgress] =
+    useState<UpdateProgressEvent | null>(null);
+  const checkingUpdateRef = useRef(false);
   const [systemDark, setSystemDark] = useState<boolean>(() => {
     if (typeof initialBootstrap?.isDark === "boolean") {
       return initialBootstrap.isDark;
@@ -246,11 +264,60 @@ export function SettingsApp() {
     };
   }, []);
 
+  const handleCheckForUpdates = useCallback(async (openModal = true) => {
+    if (openModal) {
+      setUpdateModalOpen(true);
+    }
+    if (checkingUpdateRef.current) return;
+    checkingUpdateRef.current = true;
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const info = await ipc.checkForUpdates();
+      setUpdateInfo(info);
+    } catch (e) {
+      setUpdateError(String(e));
+    } finally {
+      checkingUpdateRef.current = false;
+      setCheckingUpdate(false);
+    }
+  }, []);
+
+  async function handleStartUpdateDownload() {
+    if (
+      !updateInfo?.downloadUrl ||
+      !updateInfo?.assetName ||
+      downloadingUpdate
+    ) {
+      return;
+    }
+    setDownloadingUpdate(true);
+    setUpdateError(null);
+    setDownloadProgress({
+      downloadedBytes: 0,
+      totalBytes: updateInfo.assetSize,
+      percent: 0,
+      stage: "downloading",
+    });
+    try {
+      await ipc.downloadAndInstallUpdate(
+        updateInfo.downloadUrl,
+        updateInfo.assetName
+      );
+    } catch (e) {
+      setUpdateError(String(e));
+      setDownloadingUpdate(false);
+    }
+  }
+
   useEffect(() => {
     if (!initialBootstrap) {
       void loadInitial();
     }
-    const unlisten = listen<AppConfig>("config:updated", (ev) => {
+    if (initialBootstrap?.openUpdateModal) {
+      void handleCheckForUpdates(true);
+    }
+    const unlistenConfig = listen<AppConfig>("config:updated", (ev) => {
       if (pendingSelfSavesRef.current > 0) {
         pendingSelfSavesRef.current -= 1;
         return;
@@ -264,10 +331,28 @@ export function SettingsApp() {
         ).join("\n")
       );
     });
+    const unlistenUpdateAvailable = listen<UpdateInfo>(
+      "update:available",
+      (ev) => {
+        setUpdateInfo(ev.payload);
+      }
+    );
+    const unlistenOpenUpdate = listen("update:open-check", () => {
+      void handleCheckForUpdates(true);
+    });
+    const unlistenProgress = listen<UpdateProgressEvent>(
+      "update:download-progress",
+      (ev) => {
+        setDownloadProgress(ev.payload);
+      }
+    );
     return () => {
-      unlisten.then((fn) => fn());
+      unlistenConfig.then((fn) => fn());
+      unlistenUpdateAvailable.then((fn) => fn());
+      unlistenOpenUpdate.then((fn) => fn());
+      unlistenProgress.then((fn) => fn());
     };
-  }, []);
+  }, [handleCheckForUpdates]);
 
   async function loadInitial() {
     const [cfg, sec, autoEnabled] = await Promise.all([
@@ -638,16 +723,31 @@ export function SettingsApp() {
                 EchoType
               </span>
             </div>
-            <span
-              className="text-[10px] font-mono px-1.5 py-0.5 rounded"
+            <button
+              type="button"
+              onClick={() => void handleCheckForUpdates(true)}
+              title={
+                updateInfo?.hasUpdate
+                  ? `发现新版本 v${updateInfo.latestVersion}，点击查看更新`
+                  : "点击检查 GitHub Releases 更新"
+              }
+              className="relative inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded cursor-pointer transition-colors"
               style={{
-                background: c.subtleBg,
-                border: `1px solid ${c.border}`,
-                color: c.muted,
+                background: updateInfo?.hasUpdate ? c.accentSoft : c.subtleBg,
+                border: `1px solid ${
+                  updateInfo?.hasUpdate ? c.btnBg : c.border
+                }`,
+                color: updateInfo?.hasUpdate ? c.text : c.muted,
               }}
             >
-              v0.1
-            </span>
+              <span>v{appVersion}</span>
+              {updateInfo?.hasUpdate && (
+                <span
+                  className="w-1.5 h-1.5 rounded-full"
+                  style={{ background: c.btnBg }}
+                />
+              )}
+            </button>
           </div>
 
           {/* Arc Pinned Quick-Status Tiles */}
@@ -1531,7 +1631,6 @@ export function SettingsApp() {
                   <FlatRow
                     label="全局暂停 / 恢复"
                     hint="一键开启或暂停实时翻译监听"
-                    last
                     c={c}
                   >
                     <ShortcutRecorder
@@ -1547,6 +1646,50 @@ export function SettingsApp() {
                         if (ok) showToast(`已更新快捷键：${nextValue}`);
                       }}
                     />
+                  </FlatRow>
+                  <FlatRow
+                    label="版本与更新"
+                    hint="通过 GitHub Releases 检查并下载最新版本安装包"
+                    last
+                    c={c}
+                  >
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="text-[11px] font-mono"
+                        style={{ color: c.muted }}
+                      >
+                        v{appVersion}
+                      </span>
+                      {updateInfo?.hasUpdate && (
+                        <span
+                          className="text-[10.5px] px-1.5 py-0.5 rounded-full font-medium"
+                          style={{
+                            background: c.accentSoft,
+                            color: c.btnBg,
+                          }}
+                        >
+                          有新版本 v{updateInfo.latestVersion}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleCheckForUpdates(true)}
+                        className="px-2.5 py-1 rounded-md text-xs cursor-pointer transition-colors"
+                        style={{
+                          background: updateInfo?.hasUpdate ? c.btnBg : c.subtleBg,
+                          border: `1px solid ${
+                            updateInfo?.hasUpdate ? c.btnBg : c.border
+                          }`,
+                          color: updateInfo?.hasUpdate ? c.btnText : c.text,
+                        }}
+                      >
+                        {checkingUpdate
+                          ? "检查中…"
+                          : updateInfo?.hasUpdate
+                            ? "查看更新"
+                            : "检查更新"}
+                      </button>
+                    </div>
                   </FlatRow>
                 </SectionCard>
               </>
@@ -2206,6 +2349,26 @@ export function SettingsApp() {
           </div>
         )}
       </main>
+
+      {updateModalOpen && (
+        <UpdateModal
+          appVersion={appVersion}
+          info={updateInfo}
+          checking={checkingUpdate}
+          error={updateError}
+          downloading={downloadingUpdate}
+          progress={downloadProgress}
+          c={c}
+          onClose={() => {
+            if (!downloadingUpdate) setUpdateModalOpen(false);
+          }}
+          onRecheck={() => void handleCheckForUpdates(true)}
+          onDownloadAndInstall={() => void handleStartUpdateDownload()}
+          onOpenReleasePage={() =>
+            void ipc.openReleasePage(updateInfo?.releaseUrl)
+          }
+        />
+      )}
     </div>
   );
 }
@@ -3109,6 +3272,258 @@ function OverlayScrollArea({
           }}
         />
       )}
+    </div>
+  );
+}
+
+function formatBytesMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function UpdateModal({
+  appVersion,
+  info,
+  checking,
+  error,
+  downloading,
+  progress,
+  c,
+  onClose,
+  onRecheck,
+  onDownloadAndInstall,
+  onOpenReleasePage,
+}: {
+  appVersion: string;
+  info: UpdateInfo | null;
+  checking: boolean;
+  error: string | null;
+  downloading: boolean;
+  progress: UpdateProgressEvent | null;
+  c: GuiPalette;
+  onClose: () => void;
+  onRecheck: () => void;
+  onDownloadAndInstall: () => void;
+  onOpenReleasePage: () => void;
+}) {
+  const canInstallDirectly = Boolean(
+    info?.hasUpdate && info?.downloadUrl && info?.assetName
+  );
+  const pct = progress?.percent ?? null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      style={{ background: "rgba(0, 0, 0, 0.45)" }}
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-[440px] rounded-[12px] p-4 space-y-3 select-text"
+        style={{
+          background: c.winBg,
+          border: `1px solid ${c.border}`,
+          boxShadow: "0 18px 44px rgba(0, 0, 0, 0.42)",
+          color: c.text,
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <div className="text-[14px] font-semibold">检查版本更新</div>
+            <div className="text-[11px]" style={{ color: c.muted }}>
+              当前版本：v{info?.currentVersion ?? appVersion}
+            </div>
+          </div>
+          {!downloading && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="关闭更新弹窗"
+              className="w-6 h-6 rounded-md inline-flex items-center justify-center text-sm cursor-pointer"
+              style={{
+                background: c.subtleBg,
+                border: `1px solid ${c.border}`,
+                color: c.muted,
+              }}
+            >
+              ×
+            </button>
+          )}
+        </div>
+
+        {checking ? (
+          <div
+            className="rounded-[9px] p-4 flex items-center justify-center gap-2 text-xs"
+            style={{
+              background: c.cardBg,
+              border: `1px solid ${c.border}`,
+              color: c.muted,
+            }}
+          >
+            <span
+              className="w-2 h-2 rounded-full echotype-breathe-dot"
+              style={{ background: c.btnBg }}
+            />
+            <span>正在从 GitHub Releases 检查最新版本…</span>
+          </div>
+        ) : error ? (
+          <div
+            className="rounded-[9px] p-3 text-xs space-y-1.5"
+            style={{
+              background: c.cardBg,
+              border: `1px solid ${c.border}`,
+            }}
+          >
+            <div className="font-medium" style={{ color: c.errorText }}>
+              无法完成检查或下载
+            </div>
+            <div
+              className="text-[11.5px] leading-relaxed break-words"
+              style={{ color: c.muted }}
+            >
+              {error}
+            </div>
+          </div>
+        ) : info?.hasUpdate ? (
+          <div
+            className="rounded-[9px] p-3 space-y-2"
+            style={{
+              background: c.cardBg,
+              border: `1px solid ${c.border}`,
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span
+                  className="px-2 py-0.5 rounded-full text-[11px] font-semibold font-mono"
+                  style={{ background: c.accentSoft, color: c.btnBg }}
+                >
+                  v{info.latestVersion}
+                </span>
+                <span className="text-xs font-medium">发现新版本</span>
+              </div>
+              {info.assetSize != null && (
+                <span className="text-[11px]" style={{ color: c.muted }}>
+                  {formatBytesMb(info.assetSize)}
+                </span>
+              )}
+            </div>
+            {info.releaseNotes && (
+              <div
+                className="max-h-40 overflow-y-auto rounded-[7px] px-2.5 py-2 text-[11.5px] leading-relaxed whitespace-pre-wrap"
+                style={{
+                  background: c.subtleBg,
+                  border: `1px solid ${c.border}`,
+                  color: c.text,
+                }}
+              >
+                {info.releaseNotes}
+              </div>
+            )}
+            {!canInstallDirectly && (
+              <div className="text-[11px]" style={{ color: c.muted }}>
+                当前 Release 暂未附上 Windows 安装包，请前往 GitHub 页面手动下载。
+              </div>
+            )}
+          </div>
+        ) : info ? (
+          <div
+            className="rounded-[9px] p-3.5 text-xs space-y-1"
+            style={{
+              background: c.cardBg,
+              border: `1px solid ${c.border}`,
+            }}
+          >
+            <div className="font-medium" style={{ color: c.successText }}>
+              当前已是最新版本（v{info.currentVersion}）
+            </div>
+            <div className="text-[11px]" style={{ color: c.muted }}>
+              最新已发布标签：v{info.latestVersion}
+            </div>
+          </div>
+        ) : null}
+
+        {downloading && progress && (
+          <div className="space-y-1.5">
+            <div
+              className="flex items-center justify-between text-[11px]"
+              style={{ color: c.muted }}
+            >
+              <span>
+                {progress.stage === "launching"
+                  ? "下载完成，正在启动安装程序并退出当前版本…"
+                  : "正在下载新版安装包…"}
+              </span>
+              <span className="font-mono">
+                {progress.totalBytes != null
+                  ? `${formatBytesMb(progress.downloadedBytes)} / ${formatBytesMb(
+                      progress.totalBytes
+                    )}${pct != null ? ` (${pct}%)` : ""}`
+                  : formatBytesMb(progress.downloadedBytes)}
+              </span>
+            </div>
+            <div
+              className="h-1.5 w-full rounded-full overflow-hidden"
+              style={{ background: c.subtleBg }}
+            >
+              <div
+                className="h-full rounded-full transition-all duration-150"
+                style={{
+                  width: `${pct ?? 35}%`,
+                  background: c.btnBg,
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        <div className="flex items-center justify-between gap-2 pt-1">
+          <button
+            type="button"
+            disabled={downloading}
+            onClick={onOpenReleasePage}
+            className="px-3 py-1.5 rounded-md text-xs cursor-pointer disabled:opacity-50"
+            style={{
+              background: c.subtleBg,
+              border: `1px solid ${c.border}`,
+              color: c.text,
+            }}
+          >
+            GitHub 页面
+          </button>
+
+          <div className="flex items-center gap-2">
+            {!downloading && (
+              <button
+                type="button"
+                disabled={checking}
+                onClick={onRecheck}
+                className="px-3 py-1.5 rounded-md text-xs cursor-pointer disabled:opacity-50"
+                style={{
+                  background: c.subtleBg,
+                  border: `1px solid ${c.border}`,
+                  color: c.text,
+                }}
+              >
+                重新检查
+              </button>
+            )}
+            {canInstallDirectly && (
+              <button
+                type="button"
+                disabled={downloading || checking}
+                onClick={onDownloadAndInstall}
+                className="px-3.5 py-1.5 rounded-md text-xs font-medium cursor-pointer disabled:opacity-60"
+                style={{
+                  background: c.btnBg,
+                  color: c.btnText,
+                }}
+              >
+                {downloading ? "正在更新…" : "下载并安装"}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
