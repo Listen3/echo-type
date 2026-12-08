@@ -31,13 +31,16 @@ Built with Rust and native OS graphics (Direct2D / DirectWrite) rather than a pe
 
 ### 2. Daily Workflow
 
-Type in any supported text box (browsers, Electron/Chromium apps, chat clients, editors). The floating translation bar appears above the input field as you pause briefly and updates automatically when you edit or delete characters. Drag the bar to pin its position if needed.
+- **Echo Mode On (Default)**: Type in any supported text box and the floating translation bar updates automatically after a brief pause, including edits and deletions.
+- **Echo Mode Off (Manual)**: Toggle **Echo Mode** off in **Settings → General** (or via the tray menu) to pause automatic translation while typing; press `Alt+Enter` to translate on demand, then press `Alt+Enter` again (or click the bar) to replace.
+- **Safe Long-Text Replacement**: If the live preview was truncated by `maxTextLen`, confirming replacement triggers an asynchronous full-text translation first (automatically cancelled if you edit the input), with a `10,000`-character safety limit.
+- Drag the floating bar to pin its position when needed.
 
 ### Shortcuts & Controls
 
 | Action | Default Control | Notes |
 | --- | --- | --- |
-| Accept & replace input | `Alt+Enter` / Click translation or **Use** | Preserves and restores previous clipboard text |
+| Translate / Accept & replace | `Alt+Enter` / Click translation or **Use** | Echo Mode: replaces directly; Manual Mode: first press translates, second press replaces (clipboard preserved) |
 | Fallback clipboard capture | `Alt+T` | For custom-drawn or non-UIA input boxes |
 | Global pause / resume | `Ctrl+Shift+E` | Customizable in Settings |
 | Dismiss overlay | `Esc` / Click `×` | Hides the current translation card |

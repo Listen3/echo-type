@@ -62,6 +62,7 @@ async fn save_config(
     state.shortcuts_paused.store(false, Ordering::SeqCst);
     register_shortcuts(&app, &saved);
     let _ = app.emit("config:updated", &saved);
+    state.state_machine.on_config_updated(&saved).await;
     state.state_machine.refresh_overlay_appearance().await;
     Ok(saved)
 }
@@ -321,9 +322,7 @@ fn register_shortcuts(app: &AppHandle, config: &AppConfig) {
                 let handle = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
                     let st = handle.state::<AppState>();
-                    if st.state_machine.is_overlay_visible().await {
-                        let _ = st.state_machine.accept_current().await;
-                    }
+                    let _ = st.state_machine.handle_accept_shortcut().await;
                 });
             }
         }) {
@@ -373,6 +372,8 @@ fn register_shortcuts(app: &AppHandle, config: &AppConfig) {
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let toggle_item = MenuItemBuilder::with_id("toggle", "启用 / 暂停边写边译").build(app)?;
+    let echo_mode_item =
+        MenuItemBuilder::with_id("toggle_echo_mode", "切换回声模式（自动 / 手动）").build(app)?;
     let lang_en = MenuItemBuilder::with_id("lang_en", "目标语种: English (en)").build(app)?;
     let lang_zh = MenuItemBuilder::with_id("lang_zh", "目标语种: 中文 (zh)").build(app)?;
     let lang_ja = MenuItemBuilder::with_id("lang_ja", "目标语种: 日本語 (ja)").build(app)?;
@@ -384,7 +385,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let quit_item = MenuItemBuilder::with_id("quit", "退出 EchoType").build(app)?;
 
     let menu = MenuBuilder::new(app)
-        .items(&[&toggle_item, &lang_menu, &settings_item])
+        .items(&[&toggle_item, &echo_mode_item, &lang_menu, &settings_item])
         .separator()
         .item(&quit_item)
         .build()?;
@@ -410,6 +411,17 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                             if !updated.enabled {
                                 st.state_machine.dismiss().await;
                             }
+                            let _ = handle.emit("config:updated", &updated);
+                        }
+                    });
+                }
+                "toggle_echo_mode" => {
+                    let handle = app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let st = handle.state::<AppState>();
+                        if let Ok(updated) = st.config_store.update(|c| c.echo_mode = !c.echo_mode)
+                        {
+                            st.state_machine.on_config_updated(&updated).await;
                             let _ = handle.emit("config:updated", &updated);
                         }
                     });

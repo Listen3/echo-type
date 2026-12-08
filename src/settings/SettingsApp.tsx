@@ -1208,8 +1208,21 @@ export function SettingsApp() {
 
                 <SectionCard title="触发与字数限制" c={c}>
                   <FlatRow
+                    label="回声模式"
+                    hint={`开启后每次输入自动实时翻译；关闭后按 ${config.acceptShortcut || "Alt+Enter"} 触发翻译，出译文后再按一次替换`}
+                    c={c}
+                  >
+                    <FlatSwitch
+                      checked={config.echoMode}
+                      c={c}
+                      onToggle={() =>
+                        void patchAndSaveConfig({ echoMode: !config.echoMode })
+                      }
+                    />
+                  </FlatRow>
+                  <FlatRow
                     label="翻译字数限制"
-                    hint="交给翻译 API 理解的最大字符数（上限 1000，超出时自动截断保留尾部）"
+                    hint="实时预览交给 API 的最大字符数（上限 1000）；超出截断时替换会自动翻译全文（超过 10000 字不支持替换）"
                     c={c}
                   >
                     <input
@@ -1266,8 +1279,8 @@ export function SettingsApp() {
 
                 <SectionCard title="全局快捷键（点击按键框即可录入组合键）" c={c}>
                   <FlatRow
-                    label="采纳并替换快捷键"
-                    hint="将当前翻译结果直接写回输入框"
+                    label="翻译 / 替换快捷键"
+                    hint="回声模式下直接替换译文；关闭回声模式时首次触发翻译、再次按下替换"
                     c={c}
                   >
                     <ShortcutRecorder

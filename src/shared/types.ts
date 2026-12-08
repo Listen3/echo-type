@@ -40,6 +40,7 @@ export interface OpenAiCompatConfig {
 
 export interface AppConfig {
   enabled: boolean;
+  echoMode: boolean;
   guiTheme: GuiTheme;
   theme: UiTheme;
   overlayOpacity: number;

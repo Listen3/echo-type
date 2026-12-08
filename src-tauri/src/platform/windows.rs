@@ -184,12 +184,12 @@ unsafe fn inspect_uia_element(
                 elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
             {
                 if let Ok(range) = text_pat.DocumentRange() {
-                    if let Ok(bstr) = range.GetText(8000) {
+                    if let Ok(bstr) = range.GetText(12000) {
                         let txt = sanitize_uia_text(&bstr.to_string());
                         if ctrl_type == Some(UIA_DocumentControlTypeId) {
-                            // Heuristic: treat Document controls up to 5000 chars (e.g. Notepad / rich input)
+                            // Heuristic: treat Document controls up to 12000 chars (e.g. Notepad / rich input)
                             // as editable when not marked readonly; avoid large web page articles.
-                            if txt.chars().count() <= 5000 {
+                            if txt.chars().count() <= 12000 {
                                 is_editable = true;
                                 text_pat_text = Some(txt);
                             }

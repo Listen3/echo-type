@@ -16,6 +16,7 @@ const ENDPOINT: &str = "https://tmt.tencentcloudapi.com";
 const SERVICE: &str = "tmt";
 const ACTION: &str = "TextTranslate";
 const VERSION: &str = "2018-03-21";
+const TENCENT_SAFE_CHUNK_CHARS: usize = 4500;
 
 pub struct TencentProvider {
     http: reqwest::Client,
@@ -131,31 +132,17 @@ impl TencentProvider {
             "TC3-HMAC-SHA256 Credential={secret_id}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
         ))
     }
-}
-
-#[async_trait]
-impl TranslatorProvider for TencentProvider {
-    fn id(&self) -> ProviderId {
-        ProviderId::Tencent
-    }
-
-    fn display_name(&self) -> &'static str {
-        "腾讯翻译"
-    }
-
-    fn kind(&self) -> ProviderKind {
-        ProviderKind::FastMT
-    }
-
-    fn recommended_debounce_ms(&self) -> u64 {
-        300
-    }
-
-    async fn translate(&self, req: TranslateRequest, cancel: CancellationToken) -> Result<String> {
+    async fn translate_single_chunk(
+        &self,
+        text: &str,
+        source: &str,
+        target: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
         let payload_struct = TencentRequest {
-            source_text: &req.text,
-            source: Self::map_lang(&req.source_lang),
-            target: Self::map_lang(&req.target_lang),
+            source_text: text,
+            source,
+            target,
             project_id: self.config.project_id,
         };
         let payload = serde_json::to_string(&payload_struct)?;
@@ -212,6 +199,98 @@ impl TranslatorProvider for TencentProvider {
     }
 }
 
+pub fn split_text_into_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    let limit = max_chars.max(1);
+    if text.chars().count() <= limit {
+        return vec![text.to_string()];
+    }
+
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut current_chars = 0usize;
+
+    for line in text.split_inclusive('\n') {
+        let line_chars = line.chars().count();
+        if line_chars > limit {
+            if !current.is_empty() {
+                chunks.push(std::mem::take(&mut current));
+                current_chars = 0;
+            }
+            let mut sub = String::new();
+            let mut sub_chars = 0usize;
+            for ch in line.chars() {
+                if sub_chars >= limit {
+                    chunks.push(std::mem::take(&mut sub));
+                    sub_chars = 0;
+                }
+                sub.push(ch);
+                sub_chars += 1;
+            }
+            if !sub.is_empty() {
+                current = sub;
+                current_chars = sub_chars;
+            }
+        } else if current_chars + line_chars > limit {
+            chunks.push(std::mem::take(&mut current));
+            current.push_str(line);
+            current_chars = line_chars;
+        } else {
+            current.push_str(line);
+            current_chars += line_chars;
+        }
+    }
+
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+#[async_trait]
+impl TranslatorProvider for TencentProvider {
+    fn id(&self) -> ProviderId {
+        ProviderId::Tencent
+    }
+
+    fn display_name(&self) -> &'static str {
+        "腾讯翻译"
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::FastMT
+    }
+
+    fn recommended_debounce_ms(&self) -> u64 {
+        300
+    }
+
+    async fn translate(&self, req: TranslateRequest, cancel: CancellationToken) -> Result<String> {
+        let source = Self::map_lang(&req.source_lang);
+        let target = Self::map_lang(&req.target_lang);
+        if req.text.chars().count() <= TENCENT_SAFE_CHUNK_CHARS {
+            return self
+                .translate_single_chunk(&req.text, source, target, &cancel)
+                .await;
+        }
+
+        let chunks = split_text_into_chunks(&req.text, TENCENT_SAFE_CHUNK_CHARS);
+        let mut out = String::with_capacity(req.text.len());
+        for chunk in chunks {
+            if cancel.is_cancelled() {
+                return Err(anyhow!("翻译请求已取消"));
+            }
+            let translated = self
+                .translate_single_chunk(&chunk, source, target, &cancel)
+                .await?;
+            out.push_str(&translated);
+            if chunk.ends_with('\n') && !translated.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +305,19 @@ mod tests {
         assert!(auth1.contains("SignedHeaders=content-type;host;x-tc-action, Signature="));
         let sig = auth1.split("Signature=").nth(1).unwrap();
         assert_eq!(sig.len(), 64);
+    }
+
+    #[test]
+    fn split_text_into_chunks_preserves_content_and_respects_limit() {
+        let short = "hello\nworld";
+        assert_eq!(split_text_into_chunks(short, 100), vec!["hello\nworld"]);
+
+        let multi = "aaaa\nbbbb\ncccc\ndddd\neeeeeeeeeeee";
+        let chunks = split_text_into_chunks(multi, 10);
+        assert!(chunks.len() >= 4);
+        for c in &chunks {
+            assert!(c.chars().count() <= 10, "chunk exceeded limit: {:?}", c);
+        }
+        assert_eq!(chunks.concat(), multi);
     }
 }

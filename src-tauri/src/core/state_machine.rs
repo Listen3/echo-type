@@ -11,14 +11,19 @@ use crate::core::cache::{CacheKey, TranslationCache};
 use crate::core::filter::{
     count_han_chars, evaluate_context, is_unambiguous_pinyin_composition,
     looks_like_placeholder_hint, looks_like_standalone_pinyin, slice_for_translation,
-    FilterDecision,
+    FilterDecision, SlicedText,
 };
 use crate::core::lang_detect::resolve_lang_pair;
 use crate::platform::{
     FocusedInputContext, InputSignal, NativeOverlayStatus, OverlayAction, OverlayPlacement,
-    OverlayRenderState, PlatformBridge, ScreenRect,
+    OverlayRenderState, PlatformBridge, ReadCapability, ScreenRect,
 };
 use crate::translator::{is_provider_configured, TranslateRequest, TranslatorRouter};
+
+pub const MAX_FULL_REPLACE_CHARS: usize = 10_000;
+const UIA_READ_CAP_CHARS: usize = 12_000;
+const PREVIEW_TRANSLATE_TIMEOUT: Duration = Duration::from_secs(20);
+const FULL_REPLACE_TRANSLATE_TIMEOUT: Duration = Duration::from_secs(120);
 
 const REPLACE_LOCK_DURATION: Duration = Duration::from_millis(220);
 const KEY_SETTLE_DELAY: Duration = Duration::from_millis(25);
@@ -102,10 +107,24 @@ impl ScheduleOpts {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReadyReplacement {
+    Direct(String),
+    TruncatedNeedsFull {
+        full_text: String,
+        full_char_count: usize,
+        source_lang: String,
+        target_lang: String,
+        input_rect: Option<ScreenRect>,
+    },
+}
+
 #[derive(Debug, Default)]
 struct MachineData {
     request_seq: u64,
     in_flight_cancel: Option<CancellationToken>,
+    full_replace_cancel: Option<CancellationToken>,
+    full_replace_source_text: Option<String>,
     debounce_task: Option<JoinHandle<()>>,
     debounce_started_at: Option<Instant>,
     key_settle_task: Option<JoinHandle<()>>,
@@ -119,7 +138,7 @@ struct MachineData {
     last_anchor_rect: Option<ScreenRect>,
     user_pinned_pos: Option<(i32, i32)>,
     pending_ctx: Option<FocusedInputContext>,
-    current_replacement: Option<String>,
+    current_replacement: Option<ReadyReplacement>,
     last_displayed_translation: Option<String>,
     last_payload: Option<OverlayPayload>,
     live_style: LiveOverlayStyle,
@@ -174,6 +193,7 @@ impl MachineData {
         self.last_translated_text.as_deref() == Some(text)
             || self.debounce_task.is_some()
             || self.in_flight_cancel.is_some()
+            || self.full_replace_cancel.is_some()
     }
 
     fn handle_ime_change_event(&mut self, now: Instant) {
@@ -182,7 +202,23 @@ impl MachineData {
         }
     }
 
+    fn cancel_full_replace_if_text_changed(&mut self, current_text: &str) -> bool {
+        if let Some(ref src) = self.full_replace_source_text {
+            if src != current_text {
+                if let Some(cancel) = self.full_replace_cancel.take() {
+                    cancel.cancel();
+                }
+                self.full_replace_source_text = None;
+                return true;
+            }
+        }
+        false
+    }
+
     fn should_active_watch_dispatch(&self, text: &str, app_id: &str) -> bool {
+        if self.full_replace_cancel.is_some() {
+            return self.full_replace_source_text.as_deref() != Some(text);
+        }
         if (self.empty_dismiss_task.is_some() || self.ime_suppressed)
             && text == self.last_observed_text
             && app_id == self.last_observed_app
@@ -650,6 +686,7 @@ impl StateMachine {
                         && (d.overlay_visible
                             || d.debounce_task.is_some()
                             || d.in_flight_cancel.is_some()
+                            || d.full_replace_cancel.is_some()
                             || recent_delete);
                     if !keep_watching {
                         d.active_watch_task = None;
@@ -683,6 +720,36 @@ impl StateMachine {
         let text_shrunk = {
             let now = Instant::now();
             let mut data = self.data.lock().await;
+            let cancelled_full_replace = data.cancel_full_replace_if_text_changed(&ctx.text);
+            if cancelled_full_replace {
+                data.last_translated_text = None;
+            }
+
+            if !config.echo_mode && !opts.force_immediate {
+                if cancelled_full_replace {
+                    data.last_observed_app = ctx.app_id.clone();
+                    data.last_observed_text = ctx.text.clone();
+                    data.last_anchor_rect = ctx.input_rect;
+                    drop(data);
+                    self.dismiss().await;
+                    return;
+                }
+                if ctx.text != data.last_observed_text || ctx.app_id != data.last_observed_app {
+                    data.last_observed_app = ctx.app_id.clone();
+                    data.last_observed_text = ctx.text.clone();
+                    data.last_anchor_rect = ctx.input_rect;
+                    data.last_translated_text = None;
+                    let should_dismiss = (data.overlay_visible && !data.is_preview_mode)
+                        || data.in_flight_cancel.is_some()
+                        || data.debounce_task.is_some();
+                    if should_dismiss {
+                        drop(data);
+                        self.dismiss().await;
+                    }
+                }
+                return;
+            }
+
             let shrunk = ctx.text.chars().count() < data.last_observed_text.chars().count();
             if let Some(ref replaced) = data.last_replaced_text {
                 let lock_expired = data
@@ -880,7 +947,14 @@ impl StateMachine {
                     data.is_preview_mode = false;
                     data.last_translated_text = Some(ctx.text.clone());
                 }
-                let assembled = sliced.assemble_replacement(&cached);
+                let replacement = build_ready_replacement(
+                    &sliced,
+                    &ctx.text,
+                    &cached,
+                    &pair.source_lang,
+                    &pair.target_lang,
+                    ctx.input_rect,
+                );
                 self.present_overlay(
                     ctx.input_rect,
                     OverlayPayload {
@@ -892,7 +966,7 @@ impl StateMachine {
                         provider_name: config.active_provider.display_name().to_string(),
                         error_message: None,
                     },
-                    Some((cached, assembled)),
+                    Some((cached, replacement)),
                 )
                 .await;
                 return;
@@ -980,13 +1054,18 @@ impl StateMachine {
                 data.debounce_task = None;
                 data.debounce_started_at = None;
             }
-            sm.run_translation(seq, ctx).await;
+            sm.run_translation(seq, ctx, force_immediate).await;
         });
 
         self.data.lock().await.debounce_task = Some(handle);
     }
 
-    async fn run_translation(self: &Arc<Self>, seq: u64, ctx: FocusedInputContext) {
+    async fn run_translation(
+        self: &Arc<Self>,
+        seq: u64,
+        ctx: FocusedInputContext,
+        force_immediate: bool,
+    ) {
         self.data.lock().await.is_preview_mode = false;
         let config = self.config_store.get();
         if !config.enabled {
@@ -1022,7 +1101,14 @@ impl StateMachine {
                 }
                 data.last_translated_text = Some(ctx.text.clone());
             }
-            let assembled = sliced.assemble_replacement(&cached);
+            let replacement = build_ready_replacement(
+                &sliced,
+                &ctx.text,
+                &cached,
+                &pair.source_lang,
+                &pair.target_lang,
+                ctx.input_rect,
+            );
             self.present_overlay(
                 ctx.input_rect,
                 OverlayPayload {
@@ -1034,7 +1120,7 @@ impl StateMachine {
                     provider_name: config.active_provider.display_name().to_string(),
                     error_message: None,
                 },
-                Some((cached, assembled)),
+                Some((cached, replacement)),
             )
             .await;
             return;
@@ -1080,6 +1166,21 @@ impl StateMachine {
                     target_lang: pair.target_lang.clone(),
                     original_text: sliced.slice_to_translate.clone(),
                     translated_text: previous_displayed,
+                    provider_name: provider.display_name().to_string(),
+                    error_message: None,
+                },
+                None,
+            )
+            .await;
+        } else if force_immediate {
+            self.present_overlay(
+                ctx.input_rect,
+                OverlayPayload {
+                    status: OverlayStatus::Translating,
+                    source_lang: pair.source_lang.clone(),
+                    target_lang: pair.target_lang.clone(),
+                    original_text: sliced.slice_to_translate.clone(),
+                    translated_text: "正在翻译…".to_string(),
                     provider_name: provider.display_name().to_string(),
                     error_message: None,
                 },
@@ -1135,7 +1236,21 @@ impl StateMachine {
             let _ = bridge_for_stream.render_overlay(render_state);
         });
 
-        let result = provider.translate_stream(req, on_chunk, cancel).await;
+        let result = match tokio::time::timeout(
+            PREVIEW_TRANSLATE_TIMEOUT,
+            provider.translate_stream(req, on_chunk, cancel.clone()),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                cancel.cancel();
+                Err(anyhow::anyhow!(
+                    "翻译请求超时（{}s）",
+                    PREVIEW_TRANSLATE_TIMEOUT.as_secs()
+                ))
+            }
+        };
 
         let still_latest = {
             let mut data = self.data.lock().await;
@@ -1155,7 +1270,14 @@ impl StateMachine {
                 self.data.lock().await.last_translated_text = Some(ctx.text.clone());
                 self.session_cache.put(cache_key.clone(), translated.clone());
                 self.cache.put(cache_key, translated.clone());
-                let assembled = sliced.assemble_replacement(&translated);
+                let replacement = build_ready_replacement(
+                    &sliced,
+                    &ctx.text,
+                    &translated,
+                    &pair.source_lang,
+                    &pair.target_lang,
+                    ctx.input_rect,
+                );
                 self.present_overlay(
                     ctx.input_rect,
                     OverlayPayload {
@@ -1167,7 +1289,7 @@ impl StateMachine {
                         provider_name: provider.display_name().to_string(),
                         error_message: None,
                     },
-                    Some((translated, assembled)),
+                    Some((translated, replacement)),
                 )
                 .await;
             }
@@ -1198,7 +1320,7 @@ impl StateMachine {
         self: &Arc<Self>,
         anchor: Option<ScreenRect>,
         payload: OverlayPayload,
-        ready_state: Option<(String, String)>,
+        ready_state: Option<(String, ReadyReplacement)>,
     ) {
         let cfg = self.config_store.get();
         let render_state = {
@@ -1313,54 +1435,387 @@ impl StateMachine {
         Ok(updated.target_lang)
     }
 
-    pub async fn accept_current(&self) -> Result<(), String> {
-        let translated = {
-            let mut data = self.data.lock().await;
-            let Some(tr) = data.current_replacement.take() else {
-                return Err("当前没有可替换的译文".to_string());
-            };
-            data.overlay_visible = false;
-            data.is_preview_mode = false;
-            data.ime_composing = false;
-            data.ime_last_event_at = None;
-            data.ime_suppressed = false;
-            data.last_displayed_translation = None;
-            data.last_payload = None;
-            data.last_translated_text = None;
-            data.user_pinned_pos = None;
-            data.pending_ctx = None;
-            data.replace_lock_until = Some(Instant::now() + REPLACE_LOCK_DURATION);
-            data.last_replaced_text = Some(tr.clone());
-            data.last_observed_text = tr.clone();
-            if let Some(cancel) = data.in_flight_cancel.take() {
-                cancel.cancel();
+    pub async fn handle_accept_shortcut(self: &Arc<Self>) -> Result<(), String> {
+        let cfg = self.config_store.get();
+        if !cfg.enabled {
+            return Ok(());
+        }
+        let (full_replacing, can_accept) = {
+            let data = self.data.lock().await;
+            (
+                data.full_replace_cancel.is_some(),
+                data.overlay_visible && !data.is_preview_mode && data.current_replacement.is_some(),
+            )
+        };
+        if full_replacing {
+            return Ok(());
+        }
+        if can_accept {
+            return self.accept_current().await;
+        }
+        if !cfg.echo_mode {
+            if let Some(ctx) = self.query_context_async().await {
+                if !self.should_ignore_context(&ctx).await {
+                    self.schedule_from_context(ctx, ScheduleOpts::immediate()).await;
+                }
             }
+        }
+        Ok(())
+    }
+
+    pub async fn on_config_updated(&self, cfg: &AppConfig) {
+        if !cfg.echo_mode {
+            let mut data = self.data.lock().await;
             if let Some(handle) = data.debounce_task.take() {
                 handle.abort();
             }
             data.debounce_started_at = None;
-            if let Some(handle) = data.key_settle_task.take() {
-                handle.abort();
-            }
-            if let Some(handle) = data.selection_settle_task.take() {
-                handle.abort();
-            }
-            if let Some(handle) = data.empty_dismiss_task.take() {
-                handle.abort();
-            }
-            if let Some(handle) = data.active_watch_task.take() {
-                handle.abort();
-            }
-            tr
+        }
+    }
+
+    pub async fn accept_current(self: &Arc<Self>) -> Result<(), String> {
+        let replacement = {
+            let mut data = self.data.lock().await;
+            let Some(rep) = data.current_replacement.take() else {
+                return Err("当前没有可替换的译文".to_string());
+            };
+            rep
         };
 
-        let _ = self.bridge.hide_native_overlay(false);
+        match replacement {
+            ReadyReplacement::Direct(tr) => {
+                {
+                    let mut data = self.data.lock().await;
+                    data.overlay_visible = false;
+                    data.is_preview_mode = false;
+                    data.ime_composing = false;
+                    data.ime_last_event_at = None;
+                    data.ime_suppressed = false;
+                    data.last_displayed_translation = None;
+                    data.last_payload = None;
+                    data.last_translated_text = None;
+                    data.user_pinned_pos = None;
+                    data.pending_ctx = None;
+                    data.replace_lock_until = Some(Instant::now() + REPLACE_LOCK_DURATION);
+                    data.last_replaced_text = Some(tr.clone());
+                    data.last_observed_text = tr.clone();
+                    if let Some(cancel) = data.in_flight_cancel.take() {
+                        cancel.cancel();
+                    }
+                    if let Some(cancel) = data.full_replace_cancel.take() {
+                        cancel.cancel();
+                    }
+                    data.full_replace_source_text = None;
+                    if let Some(handle) = data.debounce_task.take() {
+                        handle.abort();
+                    }
+                    data.debounce_started_at = None;
+                    if let Some(handle) = data.key_settle_task.take() {
+                        handle.abort();
+                    }
+                    if let Some(handle) = data.selection_settle_task.take() {
+                        handle.abort();
+                    }
+                    if let Some(handle) = data.empty_dismiss_task.take() {
+                        handle.abort();
+                    }
+                    if let Some(handle) = data.active_watch_task.take() {
+                        handle.abort();
+                    }
+                }
 
-        let bridge = Arc::clone(&self.bridge);
-        tokio::task::spawn_blocking(move || bridge.replace_text(&translated))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())
+                let _ = self.bridge.hide_native_overlay(false);
+
+                let bridge = Arc::clone(&self.bridge);
+                tokio::task::spawn_blocking(move || bridge.replace_text(&tr))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())
+            }
+            ReadyReplacement::TruncatedNeedsFull {
+                mut full_text,
+                mut full_char_count,
+                source_lang: _,
+                target_lang: _,
+                mut input_rect,
+            } => {
+                if let Some(live) = self.query_context_async().await {
+                    if live.capability == ReadCapability::FullText {
+                        if live.text.trim().is_empty() {
+                            self.dismiss().await;
+                            return Err("当前输入框为空".to_string());
+                        }
+                        if live.text != full_text {
+                            full_text = live.text;
+                            full_char_count = full_text.chars().count();
+                        }
+                        if live.input_rect.is_some() {
+                            input_rect = live.input_rect;
+                        }
+                    }
+                }
+
+                let cfg = self.config_store.get();
+                let pair = resolve_lang_pair(
+                    &full_text,
+                    &cfg.source_lang,
+                    &cfg.target_lang,
+                    &cfg.secondary_lang,
+                    cfg.auto_bidirectional,
+                );
+
+                if let Err(msg) = validate_full_replace_length(full_char_count) {
+                    self.present_overlay(
+                        input_rect,
+                        OverlayPayload {
+                            status: OverlayStatus::Error,
+                            source_lang: pair.source_lang,
+                            target_lang: pair.target_lang,
+                            original_text: String::new(),
+                            translated_text: String::new(),
+                            provider_name: cfg.active_provider.display_name().to_string(),
+                            error_message: Some(msg.clone()),
+                        },
+                        None,
+                    )
+                    .await;
+                    return Err(msg);
+                }
+
+                let cancel = CancellationToken::new();
+                let seq = {
+                    let mut data = self.data.lock().await;
+                    if let Some(handle) = data.debounce_task.take() {
+                        handle.abort();
+                    }
+                    data.debounce_started_at = None;
+                    if let Some(c) = data.in_flight_cancel.take() {
+                        c.cancel();
+                    }
+                    if let Some(c) = data.full_replace_cancel.take() {
+                        c.cancel();
+                    }
+                    data.request_seq += 1;
+                    data.is_preview_mode = false;
+                    data.full_replace_cancel = Some(cancel.clone());
+                    data.full_replace_source_text = Some(full_text.clone());
+                    data.last_observed_text = full_text.clone();
+                    if data.active_watch_task.is_none() {
+                        data.active_watch_task = Some(self.spawn_active_watch_task());
+                    }
+                    data.request_seq
+                };
+
+                self.present_overlay(
+                    input_rect,
+                    OverlayPayload {
+                        status: OverlayStatus::Translating,
+                        source_lang: pair.source_lang.clone(),
+                        target_lang: pair.target_lang.clone(),
+                        original_text: String::new(),
+                        translated_text: format!(
+                            "正在翻译全文（{} 字），完成后自动替换…",
+                            full_char_count
+                        ),
+                        provider_name: cfg.active_provider.display_name().to_string(),
+                        error_message: None,
+                    },
+                    None,
+                )
+                .await;
+
+                let sm = Arc::clone(self);
+                tauri::async_runtime::spawn(async move {
+                    sm.run_full_text_replace(
+                        seq,
+                        full_text,
+                        pair.source_lang,
+                        pair.target_lang,
+                        input_rect,
+                        cancel,
+                    )
+                    .await;
+                });
+
+                Ok(())
+            }
+        }
+    }
+
+    async fn run_full_text_replace(
+        self: &Arc<Self>,
+        seq: u64,
+        full_text: String,
+        source_lang: String,
+        target_lang: String,
+        input_rect: Option<ScreenRect>,
+        cancel: CancellationToken,
+    ) {
+        let cfg = self.config_store.get();
+        if !cfg.enabled || cancel.is_cancelled() {
+            return;
+        }
+
+        let cache_key = CacheKey {
+            provider: cfg.active_provider,
+            source_lang: source_lang.clone(),
+            target_lang: target_lang.clone(),
+            text: full_text.clone(),
+        };
+
+        let result = if let Some(cached) = self.cache.get(&cache_key) {
+            Ok(cached)
+        } else {
+            match self.router.build_provider(&cfg, &self.secrets) {
+                Ok(p) => {
+                    let req = TranslateRequest {
+                        text: full_text.clone(),
+                        source_lang: source_lang.clone(),
+                        target_lang: target_lang.clone(),
+                    };
+                    match tokio::time::timeout(
+                        FULL_REPLACE_TRANSLATE_TIMEOUT,
+                        p.translate(req, cancel.clone()),
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => {
+                            cancel.cancel();
+                            Err(anyhow::anyhow!(
+                                "全文翻译超时（{}s）",
+                                FULL_REPLACE_TRANSLATE_TIMEOUT.as_secs()
+                            ))
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        };
+
+        if cancel.is_cancelled() {
+            return;
+        }
+
+        let still_active = {
+            let data = self.data.lock().await;
+            data.request_seq == seq
+                && data.full_replace_source_text.as_deref() == Some(full_text.as_str())
+        };
+        if !still_active {
+            return;
+        }
+
+        match result {
+            Ok(translated) => {
+                // Final UIA safety check right before overwriting input box
+                if let Some(live) = self.query_context_async().await {
+                    if live.capability == ReadCapability::FullText && live.text != full_text {
+                        {
+                            let mut data = self.data.lock().await;
+                            if data.request_seq == seq {
+                                data.full_replace_cancel = None;
+                                data.full_replace_source_text = None;
+                                data.last_translated_text = None;
+                            }
+                        }
+                        if cfg.echo_mode {
+                            self.schedule_from_context(live, ScheduleOpts::normal()).await;
+                        } else {
+                            let mut data = self.data.lock().await;
+                            data.last_observed_app = live.app_id;
+                            data.last_observed_text = live.text;
+                            drop(data);
+                            self.dismiss().await;
+                        }
+                        return;
+                    }
+                }
+
+                let should_replace = {
+                    let mut data = self.data.lock().await;
+                    if cancel.is_cancelled()
+                        || data.request_seq != seq
+                        || data.full_replace_source_text.as_deref() != Some(full_text.as_str())
+                    {
+                        false
+                    } else {
+                        data.full_replace_cancel = None;
+                        data.full_replace_source_text = None;
+                        data.overlay_visible = false;
+                        data.is_preview_mode = false;
+                        data.ime_composing = false;
+                        data.ime_last_event_at = None;
+                        data.ime_suppressed = false;
+                        data.current_replacement = None;
+                        data.last_displayed_translation = None;
+                        data.last_payload = None;
+                        data.last_translated_text = None;
+                        data.user_pinned_pos = None;
+                        data.pending_ctx = None;
+                        data.replace_lock_until = Some(Instant::now() + REPLACE_LOCK_DURATION);
+                        data.last_replaced_text = Some(translated.clone());
+                        data.last_observed_text = translated.clone();
+                        if let Some(c) = data.in_flight_cancel.take() {
+                            c.cancel();
+                        }
+                        if let Some(handle) = data.debounce_task.take() {
+                            handle.abort();
+                        }
+                        data.debounce_started_at = None;
+                        if let Some(handle) = data.key_settle_task.take() {
+                            handle.abort();
+                        }
+                        if let Some(handle) = data.selection_settle_task.take() {
+                            handle.abort();
+                        }
+                        if let Some(handle) = data.empty_dismiss_task.take() {
+                            handle.abort();
+                        }
+                        if let Some(handle) = data.active_watch_task.take() {
+                            handle.abort();
+                        }
+                        true
+                    }
+                };
+
+                if !should_replace {
+                    return;
+                }
+
+                self.cache.put(cache_key, translated.clone());
+                let _ = self.bridge.hide_native_overlay(false);
+                let bridge = Arc::clone(&self.bridge);
+                let _ = tokio::task::spawn_blocking(move || bridge.replace_text(&translated)).await;
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                {
+                    let mut data = self.data.lock().await;
+                    if data.request_seq == seq {
+                        data.full_replace_cancel = None;
+                        data.full_replace_source_text = None;
+                    }
+                }
+                if msg.contains("已取消") || cancel.is_cancelled() {
+                    return;
+                }
+                self.present_overlay(
+                    input_rect,
+                    OverlayPayload {
+                        status: OverlayStatus::Error,
+                        source_lang,
+                        target_lang,
+                        original_text: String::new(),
+                        translated_text: String::new(),
+                        provider_name: cfg.active_provider.display_name().to_string(),
+                        error_message: Some(msg),
+                    },
+                    None,
+                )
+                .await;
+            }
+        }
     }
 
     pub async fn dismiss(&self) {
@@ -1373,6 +1828,10 @@ impl StateMachine {
             if let Some(cancel) = data.in_flight_cancel.take() {
                 cancel.cancel();
             }
+            if let Some(cancel) = data.full_replace_cancel.take() {
+                cancel.cancel();
+            }
+            data.full_replace_source_text = None;
             if let Some(handle) = data.debounce_task.take() {
                 handle.abort();
             }
@@ -1600,6 +2059,43 @@ pub fn is_ime_overlay_process(app_id: &str) -> bool {
         || lower.contains("qqpinyin")
         || lower.contains("weasel")
         || lower.contains("iflyime")
+}
+
+fn build_ready_replacement(
+    sliced: &SlicedText,
+    full_text: &str,
+    translated: &str,
+    source_lang: &str,
+    target_lang: &str,
+    input_rect: Option<ScreenRect>,
+) -> ReadyReplacement {
+    if !sliced.truncated {
+        ReadyReplacement::Direct(translated.to_string())
+    } else {
+        ReadyReplacement::TruncatedNeedsFull {
+            full_text: full_text.to_string(),
+            full_char_count: full_text.chars().count(),
+            source_lang: source_lang.to_string(),
+            target_lang: target_lang.to_string(),
+            input_rect,
+        }
+    }
+}
+
+pub fn validate_full_replace_length(full_char_count: usize) -> Result<(), String> {
+    if full_char_count > MAX_FULL_REPLACE_CHARS {
+        if full_char_count >= UIA_READ_CAP_CHARS {
+            return Err(format!(
+                "内容超过 {} 字符上限，暂不支持替换",
+                MAX_FULL_REPLACE_CHARS
+            ));
+        }
+        return Err(format!(
+            "内容共 {} 字，超过 {} 字符上限，暂不支持替换",
+            full_char_count, MAX_FULL_REPLACE_CHARS
+        ));
+    }
+    Ok(())
 }
 
 pub fn compute_debounce_ms(
@@ -1925,5 +2421,59 @@ mod tests {
         // Once request finishes and clears in_flight_cancel without matching last_translated_text, recovery triggers
         data.in_flight_cancel = None;
         assert!(!data.is_text_unchanged_and_handled("hello", "antigravity.exe"));
+    }
+
+    #[test]
+    fn build_ready_replacement_requires_full_translation_when_truncated() {
+        let not_truncated = slice_for_translation("你好世界", 10, true);
+        assert_eq!(
+            build_ready_replacement(&not_truncated, "你好世界", "Hello world", "zh", "en", None),
+            ReadyReplacement::Direct("Hello world".to_string())
+        );
+
+        let truncated = slice_for_translation("1234567890", 4, true);
+        assert_eq!(
+            build_ready_replacement(&truncated, "1234567890", "7890-tr", "en", "zh", None),
+            ReadyReplacement::TruncatedNeedsFull {
+                full_text: "1234567890".to_string(),
+                full_char_count: 10,
+                source_lang: "en".to_string(),
+                target_lang: "zh".to_string(),
+                input_rect: None,
+            }
+        );
+    }
+
+    #[test]
+    fn validate_full_replace_length_enforces_10000_char_ceiling() {
+        assert!(validate_full_replace_length(10_000).is_ok());
+        let err_exact = validate_full_replace_length(10_001).unwrap_err();
+        assert!(err_exact.contains("10001"));
+        assert!(err_exact.contains("10000"));
+        let err_capped = validate_full_replace_length(12_000).unwrap_err();
+        assert!(!err_capped.contains("12000"));
+        assert!(err_capped.contains("10000"));
+    }
+
+    #[test]
+    fn full_replace_cancellation_detects_input_change_and_wakes_watcher() {
+        let mut data = MachineData::default();
+        let token = CancellationToken::new();
+        data.full_replace_cancel = Some(token.clone());
+        data.full_replace_source_text = Some("original long text".to_string());
+        data.last_observed_app = "antigravity.exe".to_string();
+        data.last_observed_text = "original long text".to_string();
+
+        // Same text: watcher stays quiet and cancellation does not fire
+        assert!(!data.should_active_watch_dispatch("original long text", "antigravity.exe"));
+        assert!(!data.cancel_full_replace_if_text_changed("original long text"));
+        assert!(!token.is_cancelled());
+
+        // Edited text: watcher immediately dispatches and cancellation fires
+        assert!(data.should_active_watch_dispatch("original long text edited", "antigravity.exe"));
+        assert!(data.cancel_full_replace_if_text_changed("original long text edited"));
+        assert!(token.is_cancelled());
+        assert!(data.full_replace_cancel.is_none());
+        assert!(data.full_replace_source_text.is_none());
     }
 }

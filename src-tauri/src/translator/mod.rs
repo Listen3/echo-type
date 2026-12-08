@@ -54,7 +54,6 @@ pub struct TranslatorRouter {
 impl TranslatorRouter {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(8))
             .tcp_nodelay(true)
             .pool_idle_timeout(Duration::from_secs(120))

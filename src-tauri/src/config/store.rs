@@ -116,6 +116,7 @@ impl Default for OpenAiCompatConfig {
 #[serde(default)]
 pub struct AppConfig {
     pub enabled: bool,
+    pub echo_mode: bool,
     pub gui_theme: GuiTheme,
     pub theme: UiTheme,
     pub overlay_opacity: u8,
@@ -145,6 +146,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            echo_mode: true,
             gui_theme: GuiTheme::System,
             theme: UiTheme::MidnightInk,
             overlay_opacity: 85,
@@ -270,6 +272,7 @@ mod tests {
     #[test]
     fn config_defaults_and_sanitization_enforce_limits() {
         let def = AppConfig::default();
+        assert!(def.echo_mode);
         assert_eq!(def.gui_theme, GuiTheme::System);
         assert_eq!(def.max_text_len, 1000);
         assert_eq!(def.overlay_opacity, 85);
@@ -289,5 +292,8 @@ mod tests {
         assert_eq!(sanitized.overlay_opacity, 25);
         assert_eq!(sanitized.overlay_font_size, 20);
         assert_eq!(sanitized.overlay_font_family, "system");
+
+        let from_empty: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(from_empty.echo_mode);
     }
 }
