@@ -1,10 +1,10 @@
 use anyhow::{anyhow, Context, Result};
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -39,18 +39,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW,
-    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HCURSOR, HWND_TOPMOST, IDC_ARROW,
-    IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer,
+    LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage,
+    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HCURSOR, HMENU, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TPM_TOPALIGN, ULW_ALPHA, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::UiTheme;
-use crate::platform::windows::{compute_overlay_geometry, foreground_window_rect};
+use crate::platform::windows::{compute_overlay_geometry, foreground_window_rect, monotonic_ms};
 use crate::platform::{NativeOverlayStatus, OverlayAction, OverlayPlacement, OverlayRenderState, ScreenRect};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -59,7 +63,222 @@ const WM_APP_HIDE: u32 = WM_APP + 2;
 const WM_APP_FADE_HIDE: u32 = WM_APP + 3;
 const TIMER_BREATHE: usize = 1;
 const TIMER_FADEOUT: usize = 2;
+const TIMER_COPIED: usize = 3;
 const SHADOW_PAD: f32 = 4.0;
+
+static OVERLAY_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+static OVERLAY_MENU_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn is_overlay_menu_suppressing_focus() -> bool {
+    OVERLAY_MENU_OPEN.load(Ordering::Acquire)
+        || monotonic_ms() < OVERLAY_MENU_SUPPRESS_UNTIL_MS.load(Ordering::Acquire)
+}
+
+const MENU_CMD_COPY: usize = 1001;
+const MENU_CMD_ACCEPT: usize = 1002;
+const MENU_CMD_RETRANSLATE: usize = 1003;
+const MENU_CMD_TOGGLE_ECHO: usize = 1004;
+const MENU_CMD_PAUSE: usize = 1005;
+const MENU_CMD_EXCLUDE_APP: usize = 1006;
+const MENU_CMD_RESET_PIN: usize = 1007;
+const MENU_CMD_OPEN_SETTINGS: usize = 1008;
+const MENU_CMD_DISMISS: usize = 1009;
+const MENU_CMD_LANG_BASE: usize = 1100;
+
+const MENU_LANGS: &[(&str, &str)] = &[
+    ("zh", "中文 (ZH)"),
+    ("en", "English (EN)"),
+    ("ja", "日本語 (JA)"),
+    ("ko", "한국어 (KO)"),
+    ("fr", "Français (FR)"),
+    ("de", "Deutsch (DE)"),
+    ("es", "Español (ES)"),
+];
+
+fn truncate_app_label(app_id: &str) -> String {
+    let trimmed = app_id.trim();
+    if trimmed.chars().count() <= 28 {
+        trimmed.to_string()
+    } else {
+        let prefix: String = trimmed.chars().take(27).collect();
+        format!("{}…", prefix)
+    }
+}
+
+fn append_menu_str(menu: HMENU, flags: u32, id: usize, text: &str) {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = AppendMenuW(
+            menu,
+            windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS(flags),
+            id,
+            PCWSTR(wide.as_ptr()),
+        );
+    }
+}
+
+unsafe fn show_overlay_context_menu(hwnd: HWND, st: &mut WindowState) {
+    let Some(state) = st.current_state.clone() else {
+        return;
+    };
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    let Ok(lang_submenu) = CreatePopupMenu() else {
+        let _ = DestroyMenu(menu);
+        return;
+    };
+
+    let is_ready = state.status == NativeOverlayStatus::Ready;
+    let is_translating = state.status == NativeOverlayStatus::Translating;
+
+    let copy_flags = if is_ready {
+        MF_STRING.0
+    } else {
+        MF_STRING.0 | MF_GRAYED.0
+    };
+    append_menu_str(menu, copy_flags, MENU_CMD_COPY, "复制译文");
+
+    if !state.read_only {
+        let accept_flags = if is_ready {
+            MF_STRING.0
+        } else {
+            MF_STRING.0 | MF_GRAYED.0
+        };
+        append_menu_str(menu, accept_flags, MENU_CMD_ACCEPT, "替换原文");
+    }
+
+    let retranslate_flags = if is_translating {
+        MF_STRING.0 | MF_GRAYED.0
+    } else {
+        MF_STRING.0
+    };
+    append_menu_str(menu, retranslate_flags, MENU_CMD_RETRANSLATE, "重新翻译");
+
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+    let cur_lang = state.target_lang.trim().to_ascii_lowercase();
+    for (idx, (code, label)) in MENU_LANGS.iter().enumerate() {
+        let checked = if cur_lang == *code
+            || (*code == "zh" && (cur_lang == "zh-cn" || cur_lang == "zh-hans"))
+        {
+            MF_CHECKED.0
+        } else {
+            0
+        };
+        append_menu_str(
+            lang_submenu,
+            MF_STRING.0 | checked,
+            MENU_CMD_LANG_BASE + idx,
+            label,
+        );
+    }
+    append_menu_str(menu, MF_POPUP.0, lang_submenu.0 as usize, "翻译为");
+
+    let echo_label = if state.echo_mode {
+        "关闭回声模式（改用快捷键）"
+    } else {
+        "开启回声模式"
+    };
+    append_menu_str(menu, MF_STRING.0, MENU_CMD_TOGGLE_ECHO, echo_label);
+    append_menu_str(menu, MF_STRING.0, MENU_CMD_PAUSE, "暂停实时监听");
+
+    let has_app = state
+        .current_app_id
+        .as_ref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let is_pinned = matches!(state.placement, OverlayPlacement::Pinned(_, _));
+    if has_app || is_pinned {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        if let Some(ref app_id) = state.current_app_id {
+            if !app_id.trim().is_empty() {
+                append_menu_str(
+                    menu,
+                    MF_STRING.0,
+                    MENU_CMD_EXCLUDE_APP,
+                    &format!("不在「{}」中自动翻译", truncate_app_label(app_id)),
+                );
+            }
+        }
+        if is_pinned {
+            append_menu_str(menu, MF_STRING.0, MENU_CMD_RESET_PIN, "取消置顶（恢复跟随）");
+        }
+    }
+
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    append_menu_str(menu, MF_STRING.0, MENU_CMD_OPEN_SETTINGS, "打开设置…");
+    append_menu_str(menu, MF_STRING.0, MENU_CMD_DISMISS, "关闭悬浮框");
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let prev_fg = GetForegroundWindow();
+    OVERLAY_MENU_OPEN.store(true, Ordering::Release);
+    let _ = SetForegroundWindow(hwnd);
+
+    let cmd = TrackPopupMenuEx(
+        menu,
+        (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON).0,
+        pt.x,
+        pt.y,
+        hwnd,
+        None,
+    )
+    .0 as usize;
+
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+    let _ = DestroyMenu(menu);
+
+    if cmd != MENU_CMD_OPEN_SETTINGS && !prev_fg.0.is_null() && prev_fg != hwnd {
+        let _ = SetForegroundWindow(prev_fg);
+    }
+    OVERLAY_MENU_SUPPRESS_UNTIL_MS.store(monotonic_ms() + 180, Ordering::Release);
+    OVERLAY_MENU_OPEN.store(false, Ordering::Release);
+
+    if cmd == 0 {
+        return;
+    }
+    if cmd >= MENU_CMD_LANG_BASE && cmd < MENU_CMD_LANG_BASE + MENU_LANGS.len() {
+        let code = MENU_LANGS[cmd - MENU_CMD_LANG_BASE].0.to_string();
+        let _ = st.action_tx.try_send(OverlayAction::SetTargetLang(code));
+        return;
+    }
+    match cmd {
+        MENU_CMD_COPY => {
+            if state.read_only {
+                st.copied_until = Some(Instant::now() + Duration::from_millis(1200));
+                SetTimer(hwnd, TIMER_COPIED, 1250, None);
+                render_current_frame(hwnd, st);
+            }
+            let _ = st.action_tx.try_send(OverlayAction::Copy);
+        }
+        MENU_CMD_ACCEPT => {
+            let _ = st.action_tx.try_send(OverlayAction::Accept);
+        }
+        MENU_CMD_RETRANSLATE => {
+            let _ = st.action_tx.try_send(OverlayAction::Retranslate);
+        }
+        MENU_CMD_TOGGLE_ECHO => {
+            let _ = st.action_tx.try_send(OverlayAction::ToggleEchoMode);
+        }
+        MENU_CMD_PAUSE => {
+            let _ = st.action_tx.try_send(OverlayAction::PauseListening);
+        }
+        MENU_CMD_EXCLUDE_APP => {
+            let _ = st.action_tx.try_send(OverlayAction::ExcludeCurrentApp);
+        }
+        MENU_CMD_RESET_PIN => {
+            let _ = st.action_tx.try_send(OverlayAction::ResetPin);
+        }
+        MENU_CMD_OPEN_SETTINGS => {
+            let _ = st.action_tx.try_send(OverlayAction::OpenSettings);
+        }
+        MENU_CMD_DISMISS => {
+            let _ = st.action_tx.try_send(OverlayAction::Dismiss);
+        }
+        _ => {}
+    }
+}
 const ERROR_COLOR: D2D1_COLOR_F = D2D1_COLOR_F {
     r: 0.94,
     g: 0.27,
@@ -233,6 +452,7 @@ pub struct HitTargets {
     pub lang_rect: Option<DipRect>,
     pub text_rect: Option<DipRect>,
     pub use_rect: Option<DipRect>,
+    pub copy_rect: Option<DipRect>,
     pub close_rect: Option<DipRect>,
 }
 
@@ -240,22 +460,33 @@ pub struct HitTargets {
 pub enum HitRegion {
     Lang,
     Use,
+    Copy,
     Close,
     Text,
     Background,
 }
 
-pub fn hit_test_targets(targets: &HitTargets, status: NativeOverlayStatus, x: f32, y: f32) -> HitRegion {
+pub fn hit_test_targets(
+    targets: &HitTargets,
+    status: NativeOverlayStatus,
+    read_only: bool,
+    x: f32,
+    y: f32,
+) -> HitRegion {
     if targets.close_rect.map(|r| r.contains(x, y)).unwrap_or(false) {
         return HitRegion::Close;
     }
-    if targets.use_rect.map(|r| r.contains(x, y)).unwrap_or(false) {
+    if read_only && targets.copy_rect.map(|r| r.contains(x, y)).unwrap_or(false) {
+        return HitRegion::Copy;
+    }
+    if !read_only && targets.use_rect.map(|r| r.contains(x, y)).unwrap_or(false) {
         return HitRegion::Use;
     }
     if targets.lang_rect.map(|r| r.contains(x, y)).unwrap_or(false) {
         return HitRegion::Lang;
     }
-    if status == NativeOverlayStatus::Ready
+    if !read_only
+        && status == NativeOverlayStatus::Ready
         && targets.text_rect.map(|r| r.contains(x, y)).unwrap_or(false)
     {
         return HitRegion::Text;
@@ -367,6 +598,11 @@ struct WindowState {
     timer_active: bool,
     fading_out: bool,
     fade_alpha: f32,
+    scroll_y: f32,
+    max_scroll_y: f32,
+    user_scrolled: bool,
+    last_read_only: bool,
+    copied_until: Option<Instant>,
     cursor_arrow: HCURSOR,
     cursor_hand: HCURSOR,
     cursor_sizeall: HCURSOR,
@@ -458,6 +694,11 @@ unsafe fn run_overlay_thread(
             timer_active: false,
             fading_out: false,
             fade_alpha: 1.0,
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
+            user_scrolled: false,
+            last_read_only: false,
+            copied_until: None,
             cursor_arrow,
             cursor_hand,
             cursor_sizeall,
@@ -510,12 +751,22 @@ unsafe extern "system" fn overlay_wnd_proc(
                     st.fading_out = false;
                 }
                 st.fade_alpha = 1.0;
-                if !st.visible {
+                let prev_status = st.current_state.as_ref().map(|s| s.status);
+                if !st.visible || next_state.read_only != st.last_read_only {
                     st.hovered = false;
                     st.tracking_leave = false;
                     st.pressing = false;
                     st.dragging = false;
+                    st.user_scrolled = false;
+                    st.scroll_y = 0.0;
+                    st.copied_until = None;
+                } else if next_state.status == NativeOverlayStatus::Translating
+                    && prev_status != Some(NativeOverlayStatus::Translating)
+                {
+                    st.user_scrolled = false;
+                    st.copied_until = None;
                 }
+                st.last_read_only = next_state.read_only;
                 let is_loading = next_state.status == NativeOverlayStatus::Translating;
                 if is_loading && !st.timer_active {
                     st.breathe_start = Instant::now();
@@ -539,11 +790,16 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let _ = KillTimer(hwnd, TIMER_FADEOUT);
                 st.fading_out = false;
             }
+            let _ = KillTimer(hwnd, TIMER_COPIED);
             st.fade_alpha = 1.0;
             st.current_state = None;
             st.visible = false;
             st.hovered = false;
             st.tracking_leave = false;
+            st.user_scrolled = false;
+            st.scroll_y = 0.0;
+            st.max_scroll_y = 0.0;
+            st.copied_until = None;
             if st.pressing {
                 let _ = ReleaseCapture();
                 st.pressing = false;
@@ -567,6 +823,12 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_TIMER => {
             if wparam.0 == TIMER_BREATHE && st.visible {
                 render_current_frame(hwnd, st);
+            } else if wparam.0 == TIMER_COPIED {
+                let _ = KillTimer(hwnd, TIMER_COPIED);
+                st.copied_until = None;
+                if st.visible {
+                    render_current_frame(hwnd, st);
+                }
             } else if wparam.0 == TIMER_FADEOUT {
                 if st.fading_out && st.visible {
                     st.fade_alpha = (st.fade_alpha - 0.085).max(0.0);
@@ -582,6 +844,10 @@ unsafe extern "system" fn overlay_wnd_proc(
                         st.visible = false;
                         st.hovered = false;
                         st.tracking_leave = false;
+                        st.user_scrolled = false;
+                        st.scroll_y = 0.0;
+                        st.max_scroll_y = 0.0;
+                        st.copied_until = None;
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     } else {
                         render_current_frame(hwnd, st);
@@ -590,6 +856,15 @@ unsafe extern "system" fn overlay_wnd_proc(
                     let _ = KillTimer(hwnd, TIMER_FADEOUT);
                     st.fading_out = false;
                 }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            if st.visible && st.max_scroll_y > 0.5 {
+                let wheel_delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
+                st.scroll_y = (st.scroll_y - wheel_delta * 36.0).clamp(0.0, st.max_scroll_y);
+                st.user_scrolled = true;
+                render_current_frame(hwnd, st);
             }
             LRESULT(0)
         }
@@ -681,12 +956,25 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let dip_x = client_x / st.scale.max(1.0);
                 let dip_y = client_y / st.scale.max(1.0);
                 if let Some(ref cur_state) = st.current_state {
-                    match hit_test_targets(&st.hits, cur_state.status, dip_x, dip_y) {
+                    match hit_test_targets(
+                        &st.hits,
+                        cur_state.status,
+                        cur_state.read_only,
+                        dip_x,
+                        dip_y,
+                    ) {
                         HitRegion::Close => {
                             let _ = st.action_tx.try_send(OverlayAction::Dismiss);
                         }
                         HitRegion::Lang => {
                             let _ = st.action_tx.try_send(OverlayAction::CycleTargetLang);
+                        }
+                        HitRegion::Copy => {
+                            st.copied_until =
+                                Some(Instant::now() + Duration::from_millis(1200));
+                            SetTimer(hwnd, TIMER_COPIED, 1250, None);
+                            let _ = st.action_tx.try_send(OverlayAction::Copy);
+                            render_current_frame(hwnd, st);
                         }
                         HitRegion::Use | HitRegion::Text => {
                             let _ = st.action_tx.try_send(OverlayAction::Accept);
@@ -694,6 +982,13 @@ unsafe extern "system" fn overlay_wnd_proc(
                         HitRegion::Background => {}
                     }
                 }
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => LRESULT(0),
+        WM_RBUTTONUP => {
+            if st.visible {
+                show_overlay_context_menu(hwnd, st);
             }
             LRESULT(0)
         }
@@ -708,7 +1003,13 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let dip_x = ((cur.x - rc.left) as f32) / st.scale.max(1.0);
                 let dip_y = ((cur.y - rc.top) as f32) / st.scale.max(1.0);
                 if let Some(ref cur_state) = st.current_state {
-                    let region = hit_test_targets(&st.hits, cur_state.status, dip_x, dip_y);
+                    let region = hit_test_targets(
+                        &st.hits,
+                        cur_state.status,
+                        cur_state.read_only,
+                        dip_x,
+                        dip_y,
+                    );
                     let cursor = if region == HitRegion::Background {
                         st.cursor_arrow
                     } else {
@@ -795,7 +1096,16 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
     let palette = overlay_theme_palette(state.theme);
     let font_size = (state.font_size.clamp(11, 20)) as f32;
     let line_height = (font_size * 1.45).max(19.0);
-    let max_lines = state.max_lines.clamp(1, 5);
+    let max_lines = if state.read_only {
+        state.max_lines.max(8)
+    } else {
+        state.max_lines.clamp(1, 5)
+    };
+    let effective_sync_width = if state.read_only {
+        false
+    } else {
+        state.sync_input_width
+    };
     let font_name_w = to_wide(resolve_windows_font_name(&state.font_family));
     let locale_w = to_wide("zh-CN");
 
@@ -859,10 +1169,18 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
         18.0
     };
 
-    let use_btn_w: f32 = if is_ready { 34.0 } else { 0.0 };
+    let action_btn_w: f32 = if is_ready {
+        if state.read_only {
+            20.0
+        } else {
+            34.0
+        }
+    } else {
+        0.0
+    };
     let close_btn_w: f32 = 16.0;
     let right_group_w = if is_ready {
-        use_btn_w + 3.0 + close_btn_w
+        action_btn_w + 3.0 + close_btn_w
     } else {
         close_btn_w
     };
@@ -881,13 +1199,13 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
         desired_phys_w,
         (36.0 * scale).round() as i32,
         work_rect,
-        state.sync_input_width,
+        effective_sync_width,
         scale as f64,
     );
     let card_w = (card_phys_w as f32) / scale;
     let text_avail_w = (card_w - chrome_w).max(60.0);
 
-    let is_multiline = max_lines > 1 && state.status != NativeOverlayStatus::Error;
+    let is_multiline = (state.read_only || max_lines > 1) && state.status != NativeOverlayStatus::Error;
     let _ = text_format.SetWordWrapping(if is_multiline {
         DWRITE_WORD_WRAPPING_WRAP
     } else {
@@ -896,7 +1214,7 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
 
     let Ok(final_layout): Result<IDWriteTextLayout, _> = st
         .dwrite_factory
-        .CreateTextLayout(&display_utf16, &text_format, text_avail_w, 4096.0)
+        .CreateTextLayout(&display_utf16, &text_format, text_avail_w, 8192.0)
     else {
         return;
     };
@@ -911,7 +1229,8 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
         line_height.max(final_metrics.height.min(line_height + 2.0))
     };
 
-    let card_h = (visible_text_h + v_pad * 2.0).clamp(palette.min_height, 260.0);
+    let card_h_cap = if state.read_only { 320.0 } else { 260.0 };
+    let card_h = (visible_text_h + v_pad * 2.0).clamp(palette.min_height, card_h_cap);
     let card_phys_h = (card_h * scale).round() as i32;
 
     let (card_x, card_y, card_phys_w, card_phys_h) = compute_overlay_geometry(
@@ -919,7 +1238,7 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
         card_phys_w,
         card_phys_h,
         work_rect,
-        state.sync_input_width,
+        effective_sync_width,
         scale as f64,
     );
     let card_w = (card_phys_w as f32) / scale;
@@ -946,7 +1265,7 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
     let lang_x = grip_x + grip_w + gap;
     let text_x = lang_x + lang_badge_w + gap;
     let close_x = card_right - right_pad - close_btn_w;
-    let use_x = close_x - 3.0 - use_btn_w;
+    let use_x = close_x - 3.0 - action_btn_w;
     let text_right = if is_ready { use_x - gap } else { close_x - gap };
     let text_top = if single_line_mode {
         card_top + (card_h - final_metrics.height) * 0.5 + 0.8
@@ -978,11 +1297,21 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
             right: text_right,
             bottom: text_clip_top + text_clip_h,
         }),
-        use_rect: if is_ready {
+        use_rect: if is_ready && !state.read_only {
             Some(DipRect {
                 left: use_x,
                 top: top_row_y + 1.0,
-                right: use_x + use_btn_w,
+                right: use_x + action_btn_w,
+                bottom: top_row_y + 18.0,
+            })
+        } else {
+            None
+        },
+        copy_rect: if is_ready && state.read_only {
+            Some(DipRect {
+                left: use_x,
+                top: top_row_y + 1.0,
+                right: use_x + action_btn_w,
                 bottom: top_row_y + 18.0,
             })
         } else {
@@ -996,11 +1325,25 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
         }),
     };
 
-    // Tail-first overflow offset
-    let scroll_y = if is_multiline && final_metrics.height > visible_text_h {
+    // Multiline vertical scroll (wheel-scrollable; default top for read-only, tail for Echo Mode)
+    let max_scroll_y = if is_multiline && final_metrics.height > visible_text_h {
         final_metrics.height - visible_text_h
     } else {
         0.0
+    };
+    st.max_scroll_y = max_scroll_y;
+    let scroll_y = if max_scroll_y <= 0.5 {
+        st.scroll_y = 0.0;
+        0.0
+    } else if st.user_scrolled {
+        st.scroll_y = st.scroll_y.clamp(0.0, max_scroll_y);
+        st.scroll_y
+    } else if state.read_only {
+        st.scroll_y = 0.0;
+        0.0
+    } else {
+        st.scroll_y = max_scroll_y;
+        max_scroll_y
     };
     let scroll_x = if !is_multiline && final_metrics.widthIncludingTrailingWhitespace > text_box_w {
         final_metrics.widthIncludingTrailingWhitespace - text_box_w
@@ -1192,8 +1535,105 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
             st.render_target.PopAxisAlignedClip();
         }
 
-        // 6. Right action buttons ("使用" + "×")
+        if max_scroll_y > 1.0 && text_clip_h > 16.0 {
+            let total_h = final_metrics.height.max(text_clip_h + 1.0);
+            let thumb_h = ((text_clip_h / total_h) * text_clip_h).clamp(16.0, text_clip_h);
+            let thumb_y = text_clip_top + (scroll_y / max_scroll_y) * (text_clip_h - thumb_h);
+            let sb_alpha = if st.hovered { 0.45 } else { 0.25 };
+            if let Ok(sb_brush) = st
+                .render_target
+                .CreateSolidColorBrush(&with_alpha(palette.muted_color, sb_alpha), None)
+            {
+                st.render_target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: text_right + 1.5,
+                            top: thumb_y,
+                            right: text_right + 4.0,
+                            bottom: thumb_y + thumb_h,
+                        },
+                        radiusX: 1.25,
+                        radiusY: 1.25,
+                    },
+                    &sb_brush,
+                );
+            }
+        }
+
+        // 6. Right action buttons ("使用" or Copy icon + "×")
         let ctrl_alpha = if st.hovered { 1.0 } else { 0.65 };
+        if let Some(copy_rect) = st.hits.copy_rect {
+            let is_copied = st.copied_until.is_some_and(|until| Instant::now() < until);
+            if let Ok(btn_bg_brush) = st
+                .render_target
+                .CreateSolidColorBrush(&with_alpha(palette.btn_bg, ctrl_alpha), None)
+            {
+                st.render_target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: copy_rect.to_d2d(),
+                        radiusX: 4.0,
+                        radiusY: 4.0,
+                    },
+                    &btn_bg_brush,
+                );
+            }
+            let icon_color = if is_copied {
+                with_alpha(palette.loading_accent, 1.0)
+            } else {
+                with_alpha(palette.btn_text, ctrl_alpha)
+            };
+            if let Ok(icon_brush) = st.render_target.CreateSolidColorBrush(&icon_color, None) {
+                let cx = (copy_rect.left + copy_rect.right) * 0.5;
+                let cy = (copy_rect.top + copy_rect.bottom) * 0.5;
+                if is_copied {
+                    st.render_target.DrawLine(
+                        D2D_POINT_2F { x: cx - 3.5, y: cy + 0.3 },
+                        D2D_POINT_2F { x: cx - 1.0, y: cy + 2.8 },
+                        &icon_brush,
+                        1.4,
+                        None,
+                    );
+                    st.render_target.DrawLine(
+                        D2D_POINT_2F { x: cx - 1.0, y: cy + 2.8 },
+                        D2D_POINT_2F { x: cx + 3.8, y: cy - 2.6 },
+                        &icon_brush,
+                        1.4,
+                        None,
+                    );
+                } else {
+                    // Back card top/left L-outline + front rounded rect
+                    st.render_target.DrawLine(
+                        D2D_POINT_2F { x: cx - 3.6, y: cy + 1.8 },
+                        D2D_POINT_2F { x: cx - 3.6, y: cy - 3.8 },
+                        &icon_brush,
+                        1.1,
+                        None,
+                    );
+                    st.render_target.DrawLine(
+                        D2D_POINT_2F { x: cx - 3.6, y: cy - 3.8 },
+                        D2D_POINT_2F { x: cx + 1.4, y: cy - 3.8 },
+                        &icon_brush,
+                        1.1,
+                        None,
+                    );
+                    st.render_target.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: cx - 1.4,
+                                top: cy - 1.6,
+                                right: cx + 3.6,
+                                bottom: cy + 4.0,
+                            },
+                            radiusX: 1.0,
+                            radiusY: 1.0,
+                        },
+                        &icon_brush,
+                        1.1,
+                        None,
+                    );
+                }
+            }
+        }
         if let Some(use_rect) = st.hits.use_rect {
             if let Ok(btn_bg_brush) = st
                 .render_target
@@ -1392,6 +1832,12 @@ mod tests {
                 right: 240.0,
                 bottom: 22.0,
             }),
+            copy_rect: Some(DipRect {
+                left: 220.0,
+                top: 4.0,
+                right: 240.0,
+                bottom: 22.0,
+            }),
             close_rect: Some(DipRect {
                 left: 243.0,
                 top: 4.0,
@@ -1400,23 +1846,32 @@ mod tests {
             }),
         };
         assert_eq!(
-            hit_test_targets(&targets, NativeOverlayStatus::Ready, 250.0, 12.0),
+            hit_test_targets(&targets, NativeOverlayStatus::Ready, false, 250.0, 12.0),
             HitRegion::Close
         );
         assert_eq!(
-            hit_test_targets(&targets, NativeOverlayStatus::Ready, 220.0, 12.0),
+            hit_test_targets(&targets, NativeOverlayStatus::Ready, false, 220.0, 12.0),
             HitRegion::Use
         );
         assert_eq!(
-            hit_test_targets(&targets, NativeOverlayStatus::Ready, 18.0, 12.0),
+            hit_test_targets(&targets, NativeOverlayStatus::Ready, false, 18.0, 12.0),
             HitRegion::Lang
         );
         assert_eq!(
-            hit_test_targets(&targets, NativeOverlayStatus::Ready, 100.0, 12.0),
+            hit_test_targets(&targets, NativeOverlayStatus::Ready, false, 100.0, 12.0),
             HitRegion::Text
         );
         assert_eq!(
-            hit_test_targets(&targets, NativeOverlayStatus::Translating, 100.0, 12.0),
+            hit_test_targets(&targets, NativeOverlayStatus::Translating, false, 100.0, 12.0),
+            HitRegion::Background
+        );
+        // Read-only selection overlay prioritizes Copy icon and blocks Text click acceptance
+        assert_eq!(
+            hit_test_targets(&targets, NativeOverlayStatus::Ready, true, 230.0, 12.0),
+            HitRegion::Copy
+        );
+        assert_eq!(
+            hit_test_targets(&targets, NativeOverlayStatus::Ready, true, 100.0, 12.0),
             HitRegion::Background
         );
     }

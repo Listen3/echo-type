@@ -17,7 +17,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{
-    AppConfig, ConfigStore, GuiTheme, ProviderId, SecretKind, SecretStatus, SecretStore, UiTheme,
+    AppConfig, ConfigStore, GuiTheme, ProviderId, SecretKind, SecretStatus, SecretStore,
+    SelectionTriggerMode, UiTheme,
 };
 use crate::core::{LiveOverlayStyle, RuntimeStatus, StateMachine};
 use crate::platform::{
@@ -129,7 +130,12 @@ fn open_macos_permission_settings(permission: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let anchor = match permission {
-            "accessibility" => "Privacy_Accessibility",
+            "accessibility" => {
+                if !platform::macos::request_accessibility() {
+                    // Register EchoType into the Accessibility app list automatically.
+                }
+                "Privacy_Accessibility"
+            }
             "inputMonitoring" => {
                 if !platform::macos::input_monitoring_granted() {
                     platform::macos::request_input_monitoring();
@@ -139,7 +145,7 @@ fn open_macos_permission_settings(permission: &str) -> Result<(), String> {
             _ => return Err("未知的 macOS 权限".to_string()),
         };
         std::process::Command::new("/usr/bin/open")
-            .arg(format!("x-apple.systempreferences:com.apple.settings.PrivacySecuritySettings?{anchor}"))
+            .arg(format!("x-apple.systempreferences:com.apple.preference.security?{anchor}"))
             .spawn()
             .map_err(|error| error.to_string())?;
         Ok(())
@@ -423,7 +429,7 @@ fn build_settings_bootstrap_script(bootstrap: &SettingsBootstrap) -> Option<Stri
     Some(format!("window.__ECHOTYPE_BOOTSTRAP__ = {};", safe_json))
 }
 
-fn show_settings_window(app: &AppHandle) {
+pub(crate) fn show_settings_window(app: &AppHandle) {
     let state = app.state::<AppState>();
     if let Some(win) = app.get_webview_window("settings") {
         if state.settings_ready.load(Ordering::SeqCst) {
@@ -512,10 +518,13 @@ fn validate_combo_shortcut(label: &str, raw: &str) -> Result<Option<Shortcut>, S
 }
 
 fn validate_shortcuts(config: &AppConfig) -> Result<(), String> {
-    let entries = [
+    let mut entries: Vec<(&str, &str)> = vec![
         ("翻译 / 替换快捷键", config.accept_shortcut.as_str()),
         ("全局暂停 / 恢复快捷键", config.toggle_shortcut.as_str()),
     ];
+    if config.selection_trigger_mode == SelectionTriggerMode::Shortcut {
+        entries.push(("划词翻译快捷键", config.selection_shortcut.as_str()));
+    }
     let mut seen: Vec<(&str, Shortcut)> = Vec::new();
     for (label, raw) in entries {
         if let Some(parsed) = validate_combo_shortcut(label, raw)? {
@@ -564,6 +573,23 @@ fn register_shortcuts(app: &AppHandle, config: &AppConfig) {
             }
         }) {
             log::warn!("Failed to register toggle shortcut {}: {}", toggle_key, e);
+        }
+    }
+
+    if config.selection_trigger_mode == SelectionTriggerMode::Shortcut {
+        let sel_key = config.selection_shortcut.clone();
+        if !sel_key.trim().is_empty() {
+            if let Err(e) = gs.on_shortcut(sel_key.as_str(), |app_handle, _shortcut, event| {
+                if event.state() == ShortcutState::Pressed {
+                    let handle = app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let st = handle.state::<AppState>();
+                        st.state_machine.trigger_selection_translate().await;
+                    });
+                }
+            }) {
+                log::warn!("Failed to register selection shortcut {}: {}", sel_key, e);
+            }
         }
     }
 }
@@ -843,6 +869,14 @@ mod tests {
         cfg.accept_shortcut = "Ctrl+Shift+E".to_string();
         cfg.toggle_shortcut = "Ctrl+Shift+E".to_string();
         assert!(validate_shortcuts(&cfg).is_err());
+
+        // Selection shortcut conflict only applies when selectionTriggerMode is Shortcut
+        let mut sel_cfg = AppConfig::default();
+        sel_cfg.selection_trigger_mode = SelectionTriggerMode::SingleCtrl;
+        sel_cfg.selection_shortcut = sel_cfg.accept_shortcut.clone();
+        assert!(validate_shortcuts(&sel_cfg).is_ok());
+        sel_cfg.selection_trigger_mode = SelectionTriggerMode::Shortcut;
+        assert!(validate_shortcuts(&sel_cfg).is_err());
     }
 
     #[test]

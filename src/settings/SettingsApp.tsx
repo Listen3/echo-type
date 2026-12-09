@@ -18,6 +18,7 @@ import type {
   ScopeMode,
   SecretKind,
   SecretStatus,
+  SelectionTriggerMode,
   TestConnectionResult,
   UiTheme,
   UpdateInfo,
@@ -1042,7 +1043,7 @@ export function SettingsApp() {
                   </div>
                   <p className="text-[11px] mt-1" style={{ color: c.muted }}>
                     {permissions.accessibilityGranted
-                      ? "在「隐私与安全性 → 输入监控」中允许 EchoType，启用实时键盘活动检测。"
+                      ? "点击「前往勾选授权」后，在「输入监控」列表中打开 EchoType 开关并确认即可。"
                       : permissions.message}
                   </p>
                 </div>
@@ -1054,7 +1055,7 @@ export function SettingsApp() {
                     permissions.accessibilityGranted ? "inputMonitoring" : "accessibility"
                   ).catch((error) => setToast(String(error)))}
                 >
-                  打开系统设置
+                  前往勾选授权
                 </button>
               </aside>
             )}
@@ -1675,6 +1676,9 @@ export function SettingsApp() {
                       value={config.acceptShortcut}
                       conflictValues={[
                         { label: "全局暂停 / 恢复", value: config.toggleShortcut },
+                        ...(config.selectionTriggerMode === "shortcut"
+                          ? [{ label: "划词翻译", value: config.selectionShortcut }]
+                          : []),
                       ]}
                       c={c}
                       onCommit={async (nextValue) => {
@@ -1694,6 +1698,9 @@ export function SettingsApp() {
                       value={config.toggleShortcut}
                       conflictValues={[
                         { label: "翻译 / 替换", value: config.acceptShortcut },
+                        ...(config.selectionTriggerMode === "shortcut"
+                          ? [{ label: "划词翻译", value: config.selectionShortcut }]
+                          : []),
                       ]}
                       c={c}
                       onCommit={async (nextValue) => {
@@ -1704,6 +1711,71 @@ export function SettingsApp() {
                       }}
                     />
                   </FlatRow>
+                  <FlatRow
+                    label="划词翻译触发方式"
+                    hint="选中任意文字后触发只读翻译浮窗（支持滚轮浏览、一键复制，绝不替换原文）"
+                    c={c}
+                  >
+                    <div
+                      className="inline-flex rounded-md p-0.5 shrink-0"
+                      style={{
+                        background: c.subtleBg,
+                        border: `1px solid ${c.border}`,
+                      }}
+                    >
+                      {(
+                        [
+                          { id: "singleCtrl" as SelectionTriggerMode, label: "单按 Ctrl" },
+                          { id: "doubleCtrl" as SelectionTriggerMode, label: "双击 Ctrl" },
+                          { id: "shortcut" as SelectionTriggerMode, label: "组合键" },
+                          { id: "off" as SelectionTriggerMode, label: "关闭" },
+                        ] as const
+                      ).map((opt) => {
+                        const act = (config.selectionTriggerMode ?? "singleCtrl") === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() =>
+                              void patchAndSaveConfig({
+                                selectionTriggerMode: opt.id,
+                              })
+                            }
+                            className="px-2 py-1 rounded text-[11px] cursor-pointer transition-colors"
+                            style={{
+                              background: act ? c.activeNavBg : "transparent",
+                              color: act ? c.activeNavText : c.muted,
+                              fontWeight: act ? 500 : 400,
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </FlatRow>
+                  {config.selectionTriggerMode === "shortcut" && (
+                    <FlatRow
+                      label="划词翻译快捷键"
+                      hint="选中任意文本后按下该组合键触发划词翻译"
+                      c={c}
+                    >
+                      <ShortcutRecorder
+                        value={config.selectionShortcut || "Alt+Q"}
+                        conflictValues={[
+                          { label: "翻译 / 替换", value: config.acceptShortcut },
+                          { label: "全局暂停 / 恢复", value: config.toggleShortcut },
+                        ]}
+                        c={c}
+                        onCommit={async (nextValue) => {
+                          const ok = await patchAndSaveConfig({
+                            selectionShortcut: nextValue,
+                          });
+                          if (ok) showToast(`已更新划词快捷键：${nextValue}`);
+                        }}
+                      />
+                    </FlatRow>
+                  )}
                   <FlatRow
                     label="版本与更新"
                     hint="通过 GitHub Releases 检查并下载最新版本安装包"

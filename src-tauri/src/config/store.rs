@@ -32,6 +32,16 @@ pub enum ScopeMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub enum SelectionTriggerMode {
+    #[default]
+    SingleCtrl,
+    DoubleCtrl,
+    Shortcut,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub enum GuiTheme {
     #[default]
     System,
@@ -90,6 +100,102 @@ impl Default for TencentConfig {
 }
 
 pub const DEFAULT_OPENAI_SYSTEM_PROMPT: &str = "You are a precise real-time translator. Translate the user's input from {source} to {target}. Output ONLY the translated text with natural tone, preserving punctuation and formatting. Do not add explanations or quotes.";
+pub const CURRENT_BLACKLIST_DEFAULTS_VERSION: u32 = 1;
+
+fn legacy_blacklist_defaults_version() -> u32 {
+    0
+}
+
+pub fn default_blacklist() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    let items: &[&str] = &[
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "com.bitwarden.desktop",
+        "org.keepassxc.keepassxc",
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "dev.warp.Warp-Stable",
+        "com.github.wez.wezterm",
+        "org.alacritty",
+        "net.kovidgoyal.kitty",
+        "com.mitchellh.ghostty",
+        "com.microsoft.VSCode",
+        "com.microsoft.VSCodeInsiders",
+        "com.todesktop.230313mzl4w4u92",
+        "com.exafunction.windsurf",
+        "com.trae.app",
+        "com.vscodium",
+        "com.jetbrains.intellij",
+        "com.jetbrains.intellij.ce",
+        "com.jetbrains.pycharm",
+        "com.jetbrains.pycharm.ce",
+        "com.jetbrains.WebStorm",
+        "com.jetbrains.goland",
+        "com.jetbrains.CLion",
+        "com.jetbrains.rider",
+        "com.jetbrains.PhpStorm",
+        "com.jetbrains.datagrip",
+        "com.jetbrains.rubymine",
+        "com.jetbrains.rustrover",
+        "com.google.android.studio",
+        "com.apple.dt.Xcode",
+        "com.sublimetext.4",
+        "com.sublimetext.3",
+        "dev.zed.Zed",
+        "com.echotype.app",
+    ];
+    #[cfg(not(target_os = "macos"))]
+    let items: &[&str] = &[
+        "1password.exe",
+        "bitwarden.exe",
+        "keepass.exe",
+        "keepassxc.exe",
+        "windowsterminal.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "cmd.exe",
+        "mintty.exe",
+        "wezterm-gui.exe",
+        "alacritty.exe",
+        "code.exe",
+        "code - insiders.exe",
+        "cursor.exe",
+        "windsurf.exe",
+        "trae.exe",
+        "vscodium.exe",
+        "idea64.exe",
+        "idea.exe",
+        "pycharm64.exe",
+        "webstorm64.exe",
+        "goland64.exe",
+        "clion64.exe",
+        "rider64.exe",
+        "phpstorm64.exe",
+        "datagrip64.exe",
+        "rubymine64.exe",
+        "rustrover64.exe",
+        "studio64.exe",
+        "devenv.exe",
+        "sublime_text.exe",
+        "zed.exe",
+        "neovide.exe",
+        "gvim.exe",
+        "echotype.exe",
+    ];
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn self_app_identifier() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "com.echotype.app"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "echotype.exe"
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -134,8 +240,12 @@ pub struct AppConfig {
     pub debounce_ms_override: Option<u64>,
     pub accept_shortcut: String,
     pub toggle_shortcut: String,
+    pub selection_trigger_mode: SelectionTriggerMode,
+    pub selection_shortcut: String,
     pub scope_mode: ScopeMode,
     pub blacklist: Vec<String>,
+    #[serde(default = "legacy_blacklist_defaults_version")]
+    pub blacklist_defaults_version: u32,
     pub whitelist: Vec<String>,
     pub max_text_len: usize,
     pub deepl: DeepLConfig,
@@ -163,18 +273,11 @@ impl Default for AppConfig {
             debounce_ms_override: None,
             accept_shortcut: "Alt+Enter".to_string(),
             toggle_shortcut: "Ctrl+Shift+E".to_string(),
+            selection_trigger_mode: SelectionTriggerMode::SingleCtrl,
+            selection_shortcut: "Alt+Q".to_string(),
             scope_mode: ScopeMode::Blacklist,
-            blacklist: vec![
-                "1password.exe".to_string(),
-                "bitwarden.exe".to_string(),
-                "keepass.exe".to_string(),
-                "keepassxc.exe".to_string(),
-                "windowsterminal.exe".to_string(),
-                "powershell.exe".to_string(),
-                "pwsh.exe".to_string(),
-                "cmd.exe".to_string(),
-                "echotype.exe".to_string(),
-            ],
+            blacklist: default_blacklist(),
+            blacklist_defaults_version: CURRENT_BLACKLIST_DEFAULTS_VERSION,
             whitelist: Vec::new(),
             max_text_len: 1000,
             deepl: DeepLConfig::default(),
@@ -185,13 +288,31 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn apply_default_blacklist_migration(&mut self) -> bool {
+        if self.blacklist_defaults_version >= CURRENT_BLACKLIST_DEFAULTS_VERSION {
+            return false;
+        }
+        for entry in default_blacklist() {
+            if !self
+                .blacklist
+                .iter()
+                .any(|existing| existing.trim().eq_ignore_ascii_case(&entry))
+            {
+                self.blacklist.push(entry);
+            }
+        }
+        self.blacklist_defaults_version = CURRENT_BLACKLIST_DEFAULTS_VERSION;
+        true
+    }
+
     pub fn sanitized(mut self) -> Self {
+        let self_id = self_app_identifier();
         if !self
             .blacklist
             .iter()
-            .any(|p| p.eq_ignore_ascii_case("echotype.exe"))
+            .any(|p| p.trim().eq_ignore_ascii_case(self_id))
         {
-            self.blacklist.push("echotype.exe".to_string());
+            self.blacklist.push(self_id.to_string());
         }
         self.max_text_len = self.max_text_len.clamp(50, 1000);
         self.overlay_opacity = self.overlay_opacity.clamp(25, 100);
@@ -223,12 +344,22 @@ impl ConfigStore {
         let config = if path.exists() {
             let raw = fs::read_to_string(&path)
                 .with_context(|| format!("Failed to read config {:?}", path))?;
-            serde_json::from_str::<AppConfig>(&raw)
-                .map(|c| c.sanitized())
-                .unwrap_or_else(|e| {
+            match serde_json::from_str::<AppConfig>(&raw) {
+                Ok(mut parsed) => {
+                    let migrated = parsed.apply_default_blacklist_migration();
+                    let sanitized = parsed.sanitized();
+                    if migrated {
+                        if let Ok(json) = serde_json::to_string_pretty(&sanitized) {
+                            let _ = fs::write(&path, json);
+                        }
+                    }
+                    sanitized
+                }
+                Err(e) => {
                     log::warn!("Invalid config.json, using default: {}", e);
                     AppConfig::default()
-                })
+                }
+            }
         } else {
             let def = AppConfig::default();
             let json = serde_json::to_string_pretty(&def)?;
@@ -282,6 +413,8 @@ mod tests {
         assert_eq!(def.overlay_max_lines, 4);
         assert_eq!(def.overlay_font_family, "system");
         assert_eq!(def.overlay_font_size, 13);
+        assert_eq!(def.selection_trigger_mode, SelectionTriggerMode::SingleCtrl);
+        assert_eq!(def.selection_shortcut, "Alt+Q");
 
         let mut custom = def.clone();
         custom.max_text_len = 2500;
@@ -300,10 +433,29 @@ mod tests {
 
         let from_empty: AppConfig = serde_json::from_str("{}").unwrap();
         assert!(from_empty.echo_mode);
+        assert_eq!(from_empty.selection_trigger_mode, SelectionTriggerMode::SingleCtrl);
+        assert_eq!(from_empty.selection_shortcut, "Alt+Q");
 
-        let from_legacy: AppConfig =
-            serde_json::from_str(r#"{"fallbackCaptureShortcut":"Alt+T","echoMode":false}"#).unwrap();
+        let mut from_legacy: AppConfig =
+            serde_json::from_str(r#"{"fallbackCaptureShortcut":"Alt+T","echoMode":false,"blacklist":["custom.exe"]}"#).unwrap();
         assert!(!from_legacy.echo_mode);
         assert_eq!(from_legacy.accept_shortcut, "Alt+Enter");
+        assert_eq!(from_legacy.blacklist_defaults_version, 0);
+        assert!(from_legacy.apply_default_blacklist_migration());
+        assert_eq!(from_legacy.blacklist_defaults_version, CURRENT_BLACKLIST_DEFAULTS_VERSION);
+
+        #[cfg(target_os = "macos")]
+        let (expected_ide, expected_vscode) = ("com.jetbrains.intellij", "com.microsoft.VSCode");
+        #[cfg(not(target_os = "macos"))]
+        let (expected_ide, expected_vscode) = ("idea64.exe", "code.exe");
+
+        assert!(from_legacy.blacklist.iter().any(|x| x.eq_ignore_ascii_case("custom.exe")));
+        assert!(from_legacy.blacklist.iter().any(|x| x.eq_ignore_ascii_case(expected_ide)));
+        assert!(from_legacy.blacklist.iter().any(|x| x.eq_ignore_ascii_case(expected_vscode)));
+
+        // After migration version is bumped, manual removals persist across future checks
+        from_legacy.blacklist.retain(|x| !x.eq_ignore_ascii_case(expected_vscode));
+        assert!(!from_legacy.apply_default_blacklist_migration());
+        assert!(!from_legacy.blacklist.iter().any(|x| x.eq_ignore_ascii_case(expected_vscode)));
     }
 }

@@ -18,7 +18,21 @@ static const Palette palettes[] = {
 };
 
 enum { Loading, Ready, Error };
-enum { Accept, Dismiss, CycleLanguage, Pin };
+enum {
+    Accept = 0,
+    Dismiss = 1,
+    CycleLanguage = 2,
+    Pin = 3,
+    Copy = 4,
+    Retranslate = 5,
+    SetTargetLang = 6,
+    ToggleEchoMode = 7,
+    PauseListening = 8,
+    ExcludeApp = 9,
+    ResetPin = 10,
+    OpenSettings = 11,
+    LangTagBase = 100,
+};
 
 static EchoActionCallback action_callback;
 
@@ -66,15 +80,17 @@ static NSRect clamped_frame(NSRect frame, NSRect screen) {
 @interface EchoOverlayView : NSView
 @property(nonatomic) EchoOverlay style;
 @property(nonatomic, copy) NSString *language;
+@property(nonatomic, copy) NSString *targetLang;
+@property(nonatomic, copy) NSString *appId;
 @property(nonatomic, strong) NSAttributedString *text;
 @property(nonatomic, strong) NSTrackingArea *tracker;
-@property(nonatomic) NSRect languageRect, textRect, useRect, closeRect;
+@property(nonatomic) NSRect languageRect, textRect, useRect, copyRect, closeRect;
 @property(nonatomic) NSSize textSize;
-@property(nonatomic) CGFloat opacity;
-@property(nonatomic) bool hover, dragging;
+@property(nonatomic) CGFloat opacity, scrollOffset, maxScroll;
+@property(nonatomic) bool hover, dragging, userScrolled, copiedFeedback;
 @property(nonatomic) NSPoint mouseStart, windowStart;
-@property(nonatomic, strong) NSTimer *timer;
-- (void)apply:(EchoOverlay)style language:(NSString *)language text:(NSString *)text font:(NSString *)font;
+@property(nonatomic, strong) NSTimer *timer, *copiedTimer;
+- (void)apply:(EchoOverlay)style language:(NSString *)language targetLang:(NSString *)targetLang appId:(NSString *)appId text:(NSString *)text font:(NSString *)font;
 @end
 
 @implementation EchoOverlayView
@@ -134,9 +150,122 @@ static NSRect clamped_frame(NSRect frame, NSRect screen) {
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     if (NSPointInRect(point, _closeRect)) action_callback(Dismiss, 0, 0);
     else if (NSPointInRect(point, _languageRect)) action_callback(CycleLanguage, 0, 0);
-    else if (_style.status == Ready && (NSPointInRect(point, _useRect) || NSPointInRect(point, _textRect))) {
+    else if (_style.read_only && _style.status == Ready && NSPointInRect(point, _copyRect)) {
+        [self triggerCopiedFeedback];
+        action_callback(Copy, 0, 0);
+    } else if (!_style.read_only && _style.status == Ready
+        && (NSPointInRect(point, _useRect) || NSPointInRect(point, _textRect))) {
         action_callback(Accept, 0, 0);
     }
+}
+
+- (void)triggerCopiedFeedback {
+    _copiedFeedback = true;
+    [_copiedTimer invalidate];
+    __weak EchoOverlayView *view = self;
+    _copiedTimer = [NSTimer timerWithTimeInterval:1.2 repeats:NO block:^(__unused NSTimer *t) {
+        view.copiedFeedback = false;
+        view.needsDisplay = YES;
+    }];
+    [NSRunLoop.mainRunLoop addTimer:_copiedTimer forMode:NSRunLoopCommonModes];
+    self.needsDisplay = YES;
+}
+
+static NSString *truncate_app_id(NSString *appId) {
+    if (appId.length <= 28) return appId;
+    return [[appId substringToIndex:27] stringByAppendingString:@"…"];
+}
+
+- (NSMenuItem *)makeMenuItem:(NSString *)title tag:(NSInteger)tag enabled:(BOOL)enabled {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:@selector(handleMenuAction:) keyEquivalent:@""];
+    item.target = self;
+    item.tag = tag;
+    item.enabled = enabled;
+    return item;
+}
+
+- (void)handleMenuAction:(NSMenuItem *)sender {
+    NSInteger tag = sender.tag;
+    if (tag >= LangTagBase) {
+        action_callback(SetTargetLang, (int32_t)(tag - LangTagBase), 0);
+        return;
+    }
+    if (tag == Copy && _style.read_only) {
+        [self triggerCopiedFeedback];
+    }
+    action_callback((int32_t)tag, 0, 0);
+}
+
+- (void)rightMouseDown:(NSEvent *)event {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+    menu.autoenablesItems = NO;
+
+    BOOL isReady = _style.status == Ready;
+    BOOL isLoading = _style.status == Loading;
+
+    [menu addItem:[self makeMenuItem:@"复制译文" tag:Copy enabled:isReady]];
+    if (!_style.read_only) {
+        [menu addItem:[self makeMenuItem:@"替换原文" tag:Accept enabled:isReady]];
+    }
+    [menu addItem:[self makeMenuItem:@"重新翻译" tag:Retranslate enabled:!isLoading]];
+    [menu addItem:NSMenuItem.separatorItem];
+
+    NSMenuItem *langParent = [[NSMenuItem alloc] initWithTitle:@"翻译为" action:nil keyEquivalent:@""];
+    NSMenu *langSub = [[NSMenu alloc] initWithTitle:@"翻译为"];
+    langSub.autoenablesItems = NO;
+    NSArray<NSArray<NSString *> *> *langs = @[
+        @[@"zh", @"中文 (ZH)"],
+        @[@"en", @"English (EN)"],
+        @[@"ja", @"日本語 (JA)"],
+        @[@"ko", @"한국어 (KO)"],
+        @[@"fr", @"Français (FR)"],
+        @[@"de", @"Deutsch (DE)"],
+        @[@"es", @"Español (ES)"],
+    ];
+    NSString *curLang = (_targetLang ?: @"").lowercaseString;
+    for (NSUInteger i = 0; i < langs.count; ++i) {
+        NSString *code = langs[i][0];
+        NSString *label = langs[i][1];
+        NSMenuItem *langItem = [self makeMenuItem:label tag:LangTagBase + (NSInteger)i enabled:YES];
+        BOOL checked = [curLang isEqualToString:code]
+            || ([code isEqualToString:@"zh"] && ([curLang isEqualToString:@"zh-cn"] || [curLang isEqualToString:@"zh-hans"]));
+        langItem.state = checked ? NSControlStateValueOn : NSControlStateValueOff;
+        [langSub addItem:langItem];
+    }
+    langParent.submenu = langSub;
+    [menu addItem:langParent];
+
+    NSString *echoTitle = _style.echo_mode ? @"关闭回声模式（改用快捷键）" : @"开启回声模式";
+    [menu addItem:[self makeMenuItem:echoTitle tag:ToggleEchoMode enabled:YES]];
+    [menu addItem:[self makeMenuItem:@"暂停实时监听" tag:PauseListening enabled:YES]];
+
+    NSString *trimmedApp = [_appId stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    BOOL hasApp = trimmedApp.length > 0;
+    if (hasApp || _style.pinned) {
+        [menu addItem:NSMenuItem.separatorItem];
+        if (hasApp) {
+            NSString *excludeTitle = [NSString stringWithFormat:@"不在「%@」中自动翻译", truncate_app_id(trimmedApp)];
+            [menu addItem:[self makeMenuItem:excludeTitle tag:ExcludeApp enabled:YES]];
+        }
+        if (_style.pinned) {
+            [menu addItem:[self makeMenuItem:@"取消置顶（恢复跟随）" tag:ResetPin enabled:YES]];
+        }
+    }
+
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItem:[self makeMenuItem:@"打开设置…" tag:OpenSettings enabled:YES]];
+    [menu addItem:[self makeMenuItem:@"关闭悬浮框" tag:Dismiss enabled:YES]];
+
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    [menu popUpMenuPositioningItem:nil atLocation:point inView:self];
+}
+
+- (void)scrollWheel:(NSEvent *)event {
+    if (_maxScroll <= 0.5) return;
+    CGFloat dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.deltaY * 24.0;
+    _scrollOffset = clamp(_scrollOffset - dy, 0, _maxScroll);
+    _userScrolled = true;
+    self.needsDisplay = YES;
 }
 
 static void draw_label(NSString *string, NSRect rect, NSFont *font, NSColor *foreground) {
@@ -169,29 +298,80 @@ static void draw_label(NSString *string, NSRect rect, NSFont *font, NSColor *for
         [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(NSMaxX(_languageRect), NSMinY(_languageRect) + 1, 5, 5)] fill];
     }
     if (_style.status == Ready) {
-        [color(p.button, 1) setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:_useRect xRadius:4 yRadius:4] fill];
-        draw_label(@"使用", _useRect, [NSFont systemFontOfSize:10 weight:NSFontWeightMedium], color(p.label, 1));
+        if (_style.read_only) {
+            [color(p.button, 1) setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:_copyRect xRadius:4 yRadius:4] fill];
+            CGFloat cx = NSMidX(_copyRect);
+            CGFloat cy = NSMidY(_copyRect);
+            if (_copiedFeedback) {
+                [color(p.accent, 1) setStroke];
+                NSBezierPath *check = [NSBezierPath bezierPath];
+                check.lineWidth = 1.4;
+                check.lineCapStyle = NSLineCapStyleRound;
+                check.lineJoinStyle = NSLineJoinStyleRound;
+                [check moveToPoint:NSMakePoint(cx - 3.5, cy + 0.3)];
+                [check lineToPoint:NSMakePoint(cx - 1.0, cy + 2.8)];
+                [check lineToPoint:NSMakePoint(cx + 3.8, cy - 2.6)];
+                [check stroke];
+            } else {
+                [color(p.label, 1) setStroke];
+                NSBezierPath *back = [NSBezierPath bezierPath];
+                back.lineWidth = 1.1;
+                [back moveToPoint:NSMakePoint(cx - 3.6, cy + 1.8)];
+                [back lineToPoint:NSMakePoint(cx - 3.6, cy - 3.8)];
+                [back lineToPoint:NSMakePoint(cx + 1.4, cy - 3.8)];
+                [back stroke];
+                NSBezierPath *front = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(cx - 1.4, cy - 1.6, 5.0, 5.6)
+                    xRadius:1 yRadius:1];
+                front.lineWidth = 1.1;
+                [front stroke];
+            }
+        } else {
+            [color(p.button, 1) setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:_useRect xRadius:4 yRadius:4] fill];
+            draw_label(@"使用", _useRect, [NSFont systemFontOfSize:10 weight:NSFontWeightMedium], color(p.label, 1));
+        }
     }
     draw_label(@"×", _closeRect, [NSFont systemFontOfSize:15], color(p.muted, 1));
 
     [NSGraphicsContext saveGraphicsState];
     NSRectClip(_textRect);
-    if (_style.lines > 1) {
-        [_text drawWithRect:NSMakeRect(NSMinX(_textRect), NSMinY(_textRect) + (NSHeight(_textRect) - _textSize.height) *
-            (_textSize.height <= NSHeight(_textRect) ? 0.5 : 1),
-            NSWidth(_textRect), _textSize.height + 1)
+    if (_style.lines > 1 || _style.read_only) {
+        CGFloat drawY = _textSize.height <= NSHeight(_textRect)
+            ? NSMinY(_textRect) + (NSHeight(_textRect) - _textSize.height) * 0.5
+            : NSMinY(_textRect) - _scrollOffset;
+        [_text drawWithRect:NSMakeRect(NSMinX(_textRect), drawY, NSWidth(_textRect), _textSize.height + 1)
             options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
     } else {
         [_text drawAtPoint:NSMakePoint(NSMinX(_textRect) - fmax(0, _textSize.width - NSWidth(_textRect)),
             NSMidY(_textRect) - _textSize.height / 2)];
     }
     [NSGraphicsContext restoreGraphicsState];
+
+    if (_maxScroll > 1.0 && NSHeight(_textRect) > 16.0) {
+        CGFloat totalH = fmax(_textSize.height, NSHeight(_textRect) + 1.0);
+        CGFloat thumbH = clamp((NSHeight(_textRect) / totalH) * NSHeight(_textRect), 16.0, NSHeight(_textRect));
+        CGFloat thumbY = NSMinY(_textRect) + (_scrollOffset / _maxScroll) * (NSHeight(_textRect) - thumbH);
+        [color(p.muted, _hover ? 0.45 : 0.25) setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(NSMaxX(_textRect) + 1.5, thumbY, 2.5, thumbH)
+            xRadius:1.25 yRadius:1.25] fill];
+    }
 }
 
-- (void)apply:(EchoOverlay)style language:(NSString *)language text:(NSString *)text font:(NSString *)fontName {
+- (void)apply:(EchoOverlay)style language:(NSString *)language targetLang:(NSString *)targetLang appId:(NSString *)appId text:(NSString *)text font:(NSString *)fontName {
+    bool resetScroll = !self.window.visible || style.read_only != _style.read_only
+        || (style.status == Loading && _style.status != Loading);
+    if (resetScroll) {
+        _userScrolled = false;
+        _copiedFeedback = false;
+    }
     _style = style;
-    _style.lines = style.status == Error ? 1 : clamp(style.lines, 1, 5);
+    _targetLang = targetLang;
+    _appId = appId;
+    _style.lines = style.status == Error ? 1
+        : style.read_only ? (uint32_t)fmax(style.lines, 8)
+        : clamp(style.lines, 1, 5);
+    bool syncWidth = style.read_only ? false : style.sync_width;
     _language = language;
     CGFloat size = clamp(style.size, 11, 20);
     NSFont *font = nil;
@@ -206,7 +386,8 @@ static void draw_label(NSString *string, NSRect rect, NSFont *font, NSColor *for
     paragraph.maximumLineHeight = lineHeight;
     NSDictionary *attributes = @{ NSFontAttributeName:font, NSParagraphStyleAttributeName:paragraph,
         NSForegroundColorAttributeName:color(ink, style.status == Loading ? 0.72 : 1) };
-    if (_style.lines == 1) text = [[text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "];
+    bool multiline = (_style.lines > 1 || style.read_only) && style.status != Error;
+    if (!multiline) text = [[text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "];
     _text = [[NSAttributedString alloc] initWithString:text attributes:attributes];
 
     EchoRect a = style.anchor;
@@ -219,15 +400,16 @@ static void draw_label(NSString *string, NSRect rect, NSFont *font, NSColor *for
         NSFontAttributeName:[NSFont systemFontOfSize:10 weight:NSFontWeightMedium]
     }].width));
     bool ready = style.status == Ready;
-    CGFloat chrome = 7 + 6 + 6 + label + 6 + 6 + (ready ? 37 : 0) + 16 + 7;
+    CGFloat actionW = ready ? (style.read_only ? 20 : 34) : 0;
+    CGFloat chrome = 7 + 6 + 6 + label + 6 + 6 + (ready ? (actionW + 3) : 0) + 16 + 7;
     CGFloat naturalWidth = _text.size.width;
-    CGFloat width = style.sync_width && !style.pinned && a.width > 0 ? fmax(180, a.width)
+    CGFloat width = syncWidth && !style.pinned && a.width > 0 ? fmax(180, a.width)
         : clamp(ceil(naturalWidth) + chrome + 6, 260, 680);
     width = fmin(width, screen.size.width);
     CGFloat textWidth = fmax(1, width - chrome);
-    CGFloat padding = _style.lines == 1 ? 4 : 6;
+    CGFloat padding = multiline ? 6 : 4;
     CGFloat viewport;
-    if (_style.lines > 1) {
+    if (multiline) {
         _textSize = [_text boundingRectWithSize:NSMakeSize(textWidth, CGFLOAT_MAX)
             options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading].size;
         viewport = clamp(ceil(_textSize.height), lineHeight, lineHeight * _style.lines);
@@ -236,12 +418,23 @@ static void draw_label(NSString *string, NSRect rect, NSFont *font, NSColor *for
         _textSize = _text.size;
         viewport = lineHeight;
     }
-    CGFloat height = fmax(32, viewport + padding * 2);
-    bool multi = _style.lines > 1 && _textSize.height > lineHeight;
+    _maxScroll = multiline ? fmax(0, _textSize.height - viewport) : 0;
+    if (_maxScroll <= 0.5) {
+        _scrollOffset = 0;
+    } else if (_userScrolled) {
+        _scrollOffset = clamp(_scrollOffset, 0, _maxScroll);
+    } else {
+        _scrollOffset = style.read_only ? 0 : _maxScroll;
+    }
+
+    CGFloat heightCap = style.read_only ? 320 : 260;
+    CGFloat height = clamp(viewport + padding * 2, 32, heightCap);
+    bool multi = multiline && _textSize.height > lineHeight;
     CGFloat row = multi ? padding : (height - 19) / 2;
     _languageRect = NSMakeRect(19, row, label, 19);
     _closeRect = NSMakeRect(width - 23, row, 16, 19);
-    _useRect = ready ? NSMakeRect(NSMinX(_closeRect) - 37, row + 1, 34, 17) : NSZeroRect;
+    _useRect = (ready && !style.read_only) ? NSMakeRect(NSMinX(_closeRect) - actionW - 3, row + 1, actionW, 17) : NSZeroRect;
+    _copyRect = (ready && style.read_only) ? NSMakeRect(NSMinX(_closeRect) - actionW - 3, row + 1, actionW, 17) : NSZeroRect;
     _textRect = NSMakeRect(NSMaxX(_languageRect) + 6, multi ? padding : (height - viewport) / 2,
         textWidth, viewport);
 
@@ -303,12 +496,14 @@ void echo_overlay_render(const EchoOverlay *overlay) {
     @autoreleasepool {
         NSString *text = [NSString stringWithUTF8String:overlay->text];
         NSString *language = [NSString stringWithUTF8String:overlay->language];
+        NSString *targetLang = overlay->target_lang ? [NSString stringWithUTF8String:overlay->target_lang] : @"";
         NSString *font = [NSString stringWithUTF8String:overlay->font];
+        NSString *appId = overlay->app_id ? [NSString stringWithUTF8String:overlay->app_id] : @"";
         EchoOverlay style = *overlay;
-        style.text = style.language = style.font = NULL;
+        style.text = style.language = style.target_lang = style.font = style.app_id = NULL;
         dispatch_async(dispatch_get_main_queue(), ^{
             ++visibility_generation;
-            [content apply:style language:language text:text font:font];
+            [content apply:style language:language targetLang:targetLang appId:appId text:text font:font];
         });
     }
 }

@@ -474,8 +474,12 @@ mod tests {
             evaluate_context(&sample_ctx("echotype.exe", "你好", false), &cfg),
             FilterDecision::Skip("self_process")
         );
+        #[cfg(target_os = "macos")]
+        let blocked_app = "com.1password.1password";
+        #[cfg(not(target_os = "macos"))]
+        let blocked_app = "1password.exe";
         assert_eq!(
-            evaluate_context(&sample_ctx("1password.exe", "你好", false), &cfg),
+            evaluate_context(&sample_ctx(blocked_app, "你好", false), &cfg),
             FilterDecision::Skip("blacklisted_app")
         );
         assert_eq!(
@@ -584,8 +588,21 @@ mod tests {
     fn scope_helper_blocks_sensitive_apps_and_enforces_whitelist() {
         let mut cfg = AppConfig::default();
         assert!(!is_app_allowed_by_scope("EchoType.exe", &cfg));
-        assert!(!is_app_allowed_by_scope("1password.exe", &cfg));
-        assert!(!is_app_allowed_by_scope("WindowsTerminal.exe", &cfg));
+        assert!(!is_app_allowed_by_scope("com.echotype.app", &cfg));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!is_app_allowed_by_scope("com.1password.1password", &cfg));
+            assert!(!is_app_allowed_by_scope("com.apple.Terminal", &cfg));
+            assert!(!is_app_allowed_by_scope("com.microsoft.VSCode", &cfg));
+            assert!(!is_app_allowed_by_scope("com.jetbrains.intellij", &cfg));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(!is_app_allowed_by_scope("1password.exe", &cfg));
+            assert!(!is_app_allowed_by_scope("WindowsTerminal.exe", &cfg));
+            assert!(!is_app_allowed_by_scope("code.exe", &cfg));
+            assert!(!is_app_allowed_by_scope("idea64.exe", &cfg));
+        }
         assert!(is_app_allowed_by_scope("notepad.exe", &cfg));
 
         cfg.scope_mode = ScopeMode::Whitelist;

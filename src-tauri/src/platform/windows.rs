@@ -1,16 +1,18 @@
 use anyhow::{anyhow, Context, Result};
 use arboard::Clipboard;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
+use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -21,16 +23,17 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LMENU, VK_MENU,
-    VK_RETURN, VK_RMENU, VK_SHIFT,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LCONTROL,
+    VK_LMENU, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowRect,
-    GetWindowThreadProcessId, SetWindowsHookExW, TranslateMessage, EVENT_OBJECT_FOCUS,
-    EVENT_OBJECT_IME_CHANGE, EVENT_OBJECT_IME_HIDE, EVENT_OBJECT_IME_SHOW,
+    CallNextHookEx, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowRect, GetWindowThreadProcessId, SetWindowsHookExW, TranslateMessage,
+    EVENT_OBJECT_FOCUS, EVENT_OBJECT_IME_CHANGE, EVENT_OBJECT_IME_HIDE, EVENT_OBJECT_IME_SHOW,
     EVENT_OBJECT_TEXTSELECTIONCHANGED, EVENT_OBJECT_VALUECHANGE, EVENT_SYSTEM_FOREGROUND, HHOOK,
-    KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_KEYDOWN, WM_SYSKEYDOWN,
+    KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::platform::windows_overlay::NativeOverlayHost;
@@ -46,9 +49,24 @@ const IA2_EVENT_TEXT_REMOVED: u32 = 0x010C;
 const IA2_EVENT_TEXT_UPDATED: u32 = 0x010D;
 
 static SIGNAL_TX: OnceLock<Sender<InputSignal>> = OnceLock::new();
+static CTRL_EPOCH: OnceLock<Instant> = OnceLock::new();
+static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
+static CTRL_DIRTY: AtomicBool = AtomicBool::new(false);
+static CTRL_DOWN_MS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn monotonic_ms() -> u64 {
+    CTRL_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+enum UiaQueryKind {
+    Focused,
+    Selection,
+}
+
+type UiaRequest = (UiaQueryKind, std_mpsc::Sender<Result<Option<FocusedInputContext>>>);
 
 pub struct WindowsBridge {
-    uia_tx: std_mpsc::SyncSender<std_mpsc::Sender<Result<Option<FocusedInputContext>>>>,
+    uia_tx: std_mpsc::SyncSender<UiaRequest>,
     uia_lock: Mutex<()>,
     clipboard_lock: Mutex<()>,
     overlay_host: NativeOverlayHost,
@@ -56,8 +74,7 @@ pub struct WindowsBridge {
 
 impl WindowsBridge {
     pub fn new() -> Self {
-        let (uia_tx, uia_rx) =
-            std_mpsc::sync_channel::<std_mpsc::Sender<Result<Option<FocusedInputContext>>>>(4);
+        let (uia_tx, uia_rx) = std_mpsc::sync_channel::<UiaRequest>(4);
 
         thread::Builder::new()
             .name("echotype-uia-sta".to_string())
@@ -67,10 +84,11 @@ impl WindowsBridge {
                     CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
                         .map_err(|e| anyhow!("Failed to create IUIAutomation: {}", e));
 
-                while let Ok(reply_tx) = uia_rx.recv() {
-                    let res = match &automation {
-                        Ok(uia) => query_focused_uia(uia),
-                        Err(e) => Err(anyhow!("{}", e)),
+                while let Ok((kind, reply_tx)) = uia_rx.recv() {
+                    let res = match (&automation, kind) {
+                        (Ok(uia), UiaQueryKind::Focused) => query_focused_uia(uia),
+                        (Ok(uia), UiaQueryKind::Selection) => query_selection_uia(uia),
+                        (Err(e), _) => Err(anyhow!("{}", e)),
                     };
                     let _ = reply_tx.send(res);
                 }
@@ -275,6 +293,97 @@ unsafe fn query_focused_uia(uia: &IUIAutomation) -> Result<Option<FocusedInputCo
     Ok(Some(ctx))
 }
 
+unsafe fn query_selection_uia(uia: &IUIAutomation) -> Result<Option<FocusedInputContext>> {
+    let elem: IUIAutomationElement = match uia.GetFocusedElement() {
+        Ok(el) => el,
+        Err(_) => return Ok(None),
+    };
+
+    let pid = elem.CurrentProcessId().unwrap_or(0) as u32;
+    let elem_app = if pid != 0 {
+        process_name_from_pid(pid)
+    } else {
+        None
+    };
+    let (fg_pid, fg_name) = foreground_process_info();
+    let app_id = resolve_host_app_id(elem_app, fg_pid, std::process::id(), &fg_name);
+
+    let is_password = elem
+        .CurrentIsPassword()
+        .map(|b| b.as_bool())
+        .unwrap_or(false);
+    if is_password {
+        return Ok(Some(FocusedInputContext {
+            app_id,
+            text: String::new(),
+            placeholder_hint: None,
+            input_rect: None,
+            is_password: true,
+            is_editable: false,
+            capability: ReadCapability::Unsupported,
+        }));
+    }
+
+    let cursor_rect = cursor_anchor_rect();
+    let elem_rect = elem
+        .CurrentBoundingRectangle()
+        .ok()
+        .filter(|r| r.right > r.left && r.bottom > r.top && (r.bottom - r.top) <= 140)
+        .map(|r| ScreenRect {
+            x: r.left,
+            y: r.top,
+            width: r.right - r.left,
+            height: r.bottom - r.top,
+        });
+
+    if let Ok(text_pat) = elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
+        if let Ok(sel_arr) = text_pat.GetSelection() {
+            let count = sel_arr.Length().unwrap_or(0);
+            let mut collected = String::new();
+            for i in 0..count.min(8) {
+                if let Ok(range) = sel_arr.GetElement(i) {
+                    if let Ok(bstr) = range.GetText(12000) {
+                        let part = sanitize_uia_text(&bstr.to_string());
+                        if !part.is_empty() {
+                            if !collected.is_empty() {
+                                collected.push('\n');
+                            }
+                            collected.push_str(&part);
+                        }
+                    }
+                }
+            }
+            if !collected.trim().is_empty() {
+                return Ok(Some(FocusedInputContext {
+                    app_id,
+                    text: collected,
+                    placeholder_hint: None,
+                    input_rect: cursor_rect.or(elem_rect),
+                    is_password: false,
+                    is_editable: false,
+                    capability: ReadCapability::FullText,
+                }));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+unsafe fn cursor_anchor_rect() -> Option<ScreenRect> {
+    let mut pt = POINT::default();
+    if GetCursorPos(&mut pt).is_ok() {
+        Some(ScreenRect {
+            x: pt.x - 160,
+            y: pt.y - 22,
+            width: 320,
+            height: 30,
+        })
+    } else {
+        foreground_window_rect()
+    }
+}
+
 unsafe fn process_name_from_pid(pid: u32) -> Option<String> {
     let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
     let mut buf = [0u16; 512];
@@ -364,6 +473,11 @@ unsafe extern "system" fn win_event_proc(
     _dwms_event_time: u32,
 ) {
     if let Some(tx) = SIGNAL_TX.get() {
+        if matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_FOCUS)
+            && super::windows_overlay::is_overlay_menu_suppressing_focus()
+        {
+            return;
+        }
         let sig = match event {
             EVENT_OBJECT_VALUECHANGE
             | IA2_EVENT_TEXT_INSERTED
@@ -384,27 +498,70 @@ unsafe extern "system" fn win_event_proc(
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let msg = wparam.0 as u32;
-        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-            let kbd = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            if (kbd.flags.0 & LLKHF_INJECTED_FLAG) == 0 {
-                if let Some(tx) = SIGNAL_TX.get() {
-                    if kbd.vkCode == VK_ESCAPE.0 as u32 {
-                        let _ = tx.try_send(InputSignal::EscapePressed);
-                    } else if kbd.vkCode == VK_RETURN.0 as u32 {
-                        let _ = tx.try_send(InputSignal::EnterPressed);
-                    } else {
-                        let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                        let is_delete_edit = kbd.vkCode == VK_BACK.0 as u32
-                            || kbd.vkCode == VK_DELETE.0 as u32
-                            || (ctrl_down && (kbd.vkCode == 0x58 || kbd.vkCode == 0x5A));
-                        if is_delete_edit {
-                            let _ = tx.try_send(InputSignal::DeleteActivity);
+        let kbd = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        if (kbd.flags.0 & LLKHF_INJECTED_FLAG) == 0 {
+            let is_ctrl = kbd.vkCode == VK_CONTROL.0 as u32
+                || kbd.vkCode == VK_LCONTROL.0 as u32
+                || kbd.vkCode == VK_RCONTROL.0 as u32;
+            if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                if is_ctrl {
+                    if !CTRL_DOWN.swap(true, Ordering::SeqCst) {
+                        CTRL_DIRTY.store(false, Ordering::SeqCst);
+                        CTRL_DOWN_MS.store(monotonic_ms(), Ordering::SeqCst);
+                    }
+                } else {
+                    if CTRL_DOWN.load(Ordering::SeqCst) {
+                        CTRL_DIRTY.store(true, Ordering::SeqCst);
+                    }
+                    if let Some(tx) = SIGNAL_TX.get() {
+                        if kbd.vkCode == VK_ESCAPE.0 as u32 {
+                            let _ = tx.try_send(InputSignal::EscapePressed);
+                        } else if kbd.vkCode == VK_RETURN.0 as u32 {
+                            let _ = tx.try_send(InputSignal::EnterPressed);
                         } else {
-                            let _ = tx.try_send(InputSignal::KeyActivity);
+                            let ctrl_down =
+                                (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                            let is_delete_edit = kbd.vkCode == VK_BACK.0 as u32
+                                || kbd.vkCode == VK_DELETE.0 as u32
+                                || (ctrl_down && (kbd.vkCode == 0x58 || kbd.vkCode == 0x5A));
+                            if is_delete_edit {
+                                let _ = tx.try_send(InputSignal::DeleteActivity);
+                            } else {
+                                let _ = tx.try_send(InputSignal::KeyActivity);
+                            }
                         }
                     }
                 }
+            } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
+                && is_ctrl
+                && CTRL_DOWN.swap(false, Ordering::SeqCst)
+            {
+                let dirty = CTRL_DIRTY.swap(false, Ordering::SeqCst);
+                let elapsed = monotonic_ms().saturating_sub(CTRL_DOWN_MS.load(Ordering::SeqCst));
+                let other_mod_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
+                if !dirty && elapsed <= 350 && !other_mod_down {
+                    if let Some(tx) = SIGNAL_TX.get() {
+                        let _ = tx.try_send(InputSignal::CtrlSoloTap);
+                    }
+                }
             }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let msg = wparam.0 as u32;
+        if matches!(
+            msg,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL
+        ) && CTRL_DOWN.load(Ordering::SeqCst)
+        {
+            CTRL_DIRTY.store(true, Ordering::SeqCst);
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
@@ -451,12 +608,27 @@ unsafe fn release_modifiers_and_send_combo(vk_key: VIRTUAL_KEY) {
     SendInput(&inputs, size_of::<INPUT>() as i32);
 }
 
+unsafe fn release_modifiers_and_send_ctrl_only(vk_key: VIRTUAL_KEY) {
+    let inputs = [
+        make_key_input(VK_MENU, true),
+        make_key_input(VK_LMENU, true),
+        make_key_input(VK_RMENU, true),
+        make_key_input(VK_SHIFT, true),
+        make_key_input(VK_CONTROL, true),
+        make_key_input(VK_CONTROL, false),
+        make_key_input(vk_key, false),
+        make_key_input(vk_key, true),
+        make_key_input(VK_CONTROL, true),
+    ];
+    SendInput(&inputs, size_of::<INPUT>() as i32);
+}
+
 impl PlatformBridge for WindowsBridge {
     fn get_focused_context(&self) -> Result<Option<FocusedInputContext>> {
         let _guard = self.uia_lock.lock().map_err(|_| anyhow!("UIA lock poisoned"))?;
         let (reply_tx, reply_rx) = std_mpsc::channel();
         self.uia_tx
-            .send(reply_tx)
+            .send((UiaQueryKind::Focused, reply_tx))
             .map_err(|_| anyhow!("UIA worker channel closed"))?;
         reply_rx
             .recv_timeout(Duration::from_millis(350))
@@ -525,6 +697,9 @@ impl PlatformBridge for WindowsBridge {
                 let kb_hook: HHOOK =
                     SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0)
                         .unwrap_or_default();
+                let mouse_hook: HHOOK =
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0)
+                        .unwrap_or_default();
 
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -552,6 +727,9 @@ impl PlatformBridge for WindowsBridge {
                 }
                 if !kb_hook.is_invalid() {
                     let _ = windows::Win32::UI::WindowsAndMessaging::UnhookWindowsHookEx(kb_hook);
+                }
+                if !mouse_hook.is_invalid() {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::UnhookWindowsHookEx(mouse_hook);
                 }
             })
             .context("Failed to spawn Windows hook thread")?;
@@ -633,6 +811,97 @@ impl PlatformBridge for WindowsBridge {
             is_editable: true,
             capability: ReadCapability::FullText,
         }))
+    }
+
+    fn capture_selected_text(&self) -> Result<Option<FocusedInputContext>> {
+        let (fg_pid, fg_name) = unsafe { foreground_process_info() };
+        if fg_pid != 0 && fg_pid == std::process::id() {
+            return Ok(None);
+        }
+
+        if let Ok(_guard) = self.uia_lock.lock() {
+            let (reply_tx, reply_rx) = std_mpsc::channel();
+            if self.uia_tx.send((UiaQueryKind::Selection, reply_tx)).is_ok() {
+                if let Ok(Ok(Some(sel_ctx))) = reply_rx.recv_timeout(Duration::from_millis(250)) {
+                    if sel_ctx.is_password {
+                        return Ok(None);
+                    }
+                    if sel_ctx.capability == ReadCapability::FullText && !sel_ctx.text.trim().is_empty() {
+                        return Ok(Some(sel_ctx));
+                    }
+                }
+            }
+        }
+
+        if let Ok(Some(focused)) = self.get_focused_context() {
+            if focused.is_password {
+                return Ok(None);
+            }
+        }
+
+        let _guard = self
+            .clipboard_lock
+            .lock()
+            .map_err(|_| anyhow!("Clipboard lock poisoned"))?;
+        let cursor_rect = unsafe { cursor_anchor_rect() };
+        let mut clipboard = Clipboard::new().context("Failed to open clipboard")?;
+        let previous_text = clipboard.get_text().ok();
+        let seq_before = unsafe { GetClipboardSequenceNumber() };
+
+        thread::sleep(Duration::from_millis(25));
+        unsafe {
+            release_modifiers_and_send_ctrl_only(VIRTUAL_KEY(0x43)); // Ctrl+C only
+        }
+
+        let mut seq_changed = false;
+        for _ in 0..18 {
+            thread::sleep(Duration::from_millis(12));
+            if unsafe { GetClipboardSequenceNumber() } != seq_before {
+                seq_changed = true;
+                break;
+            }
+        }
+
+        if !seq_changed {
+            return Ok(None);
+        }
+
+        let captured = clipboard.get_text().ok();
+        let restore_seq = unsafe { GetClipboardSequenceNumber() };
+        if restore_seq != seq_before {
+            if let Some(prev) = previous_text {
+                let _ = clipboard.set_text(prev);
+            }
+        }
+
+        let Some(raw) = captured else {
+            return Ok(None);
+        };
+        let clean = sanitize_uia_text(&raw);
+        if clean.trim().is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(FocusedInputContext {
+            app_id: fg_name,
+            text: clean,
+            placeholder_hint: None,
+            input_rect: cursor_rect,
+            is_password: false,
+            is_editable: false,
+            capability: ReadCapability::FullText,
+        }))
+    }
+
+    fn copy_to_clipboard(&self, text: &str) -> Result<()> {
+        let _guard = self
+            .clipboard_lock
+            .lock()
+            .map_err(|_| anyhow!("Clipboard lock poisoned"))?;
+        let mut clipboard = Clipboard::new().context("Failed to open clipboard")?;
+        clipboard
+            .set_text(text.to_string())
+            .context("Failed to copy translation to clipboard")
     }
 
     fn render_overlay(&self, state: OverlayRenderState) -> Result<()> {

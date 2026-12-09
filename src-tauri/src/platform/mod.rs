@@ -60,6 +60,7 @@ pub enum InputSignal {
     DeleteActivity,
     EnterPressed,
     EscapePressed,
+    CtrlSoloTap,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,12 +79,20 @@ pub enum NativeOverlayStatus {
     Error,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayAction {
     Accept,
     Dismiss,
     CycleTargetLang,
     PinnedAt(i32, i32),
+    Copy,
+    Retranslate,
+    SetTargetLang(String),
+    ToggleEchoMode,
+    PauseListening,
+    ExcludeCurrentApp,
+    ResetPin,
+    OpenSettings,
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +107,9 @@ pub struct OverlayRenderState {
     pub font_size: u8,
     pub sync_input_width: bool,
     pub placement: OverlayPlacement,
+    pub read_only: bool,
+    pub current_app_id: Option<String>,
+    pub echo_mode: bool,
 }
 
 pub trait PlatformBridge: Send + Sync {
@@ -109,6 +121,12 @@ pub trait PlatformBridge: Send + Sync {
         self.replace_text(translated)
     }
     fn capture_via_clipboard(&self) -> Result<Option<FocusedInputContext>>;
+    fn capture_selected_text(&self) -> Result<Option<FocusedInputContext>> {
+        Ok(None)
+    }
+    fn copy_to_clipboard(&self, _text: &str) -> Result<()> {
+        Ok(())
+    }
     fn render_overlay(&self, state: OverlayRenderState) -> Result<()>;
     fn hide_native_overlay(&self, fade: bool) -> Result<()>;
     fn check_permissions(&self) -> PermissionStatus;

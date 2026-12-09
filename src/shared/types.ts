@@ -4,6 +4,12 @@ export type ScopeMode = "blacklist" | "whitelist";
 
 export type GuiTheme = "system" | "light" | "dark";
 
+export type SelectionTriggerMode =
+  | "singleCtrl"
+  | "doubleCtrl"
+  | "shortcut"
+  | "off";
+
 export type UiTheme =
   | "nativeLight"
   | "warmPaper"
@@ -56,8 +62,11 @@ export interface AppConfig {
   debounceMsOverride: number | null;
   acceptShortcut: string;
   toggleShortcut: string;
+  selectionTriggerMode: SelectionTriggerMode;
+  selectionShortcut: string;
   scopeMode: ScopeMode;
   blacklist: string[];
+  blacklistDefaultsVersion?: number;
   whitelist: string[];
   maxTextLen: number;
   deepl: DeepLConfig;

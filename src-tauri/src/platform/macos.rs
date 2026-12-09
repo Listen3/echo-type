@@ -44,11 +44,14 @@ struct NativeInput {
 
 extern "C" {
     fn echo_ax_trusted() -> bool;
+    fn echo_request_accessibility() -> bool;
     fn echo_input_monitoring() -> bool;
     fn echo_request_input_monitoring();
     fn echo_system_dark() -> bool;
     fn echo_watch(callback: extern "C" fn(i32));
     fn echo_read_input(output: *mut NativeInput, copy: bool) -> bool;
+    fn echo_read_selection(output: *mut NativeInput) -> bool;
+    fn echo_copy_clipboard(text: *const u8, length: usize) -> bool;
     fn echo_free_input(input: *mut NativeInput);
     fn echo_replace_input(
         text: *const u8,
@@ -68,6 +71,10 @@ impl Drop for NativeInput {
 
 pub(crate) fn system_prefers_dark() -> bool {
     unsafe { echo_system_dark() }
+}
+
+pub(crate) fn request_accessibility() -> bool {
+    unsafe { echo_request_accessibility() }
 }
 
 pub(crate) fn input_monitoring_granted() -> bool {
@@ -91,6 +98,7 @@ extern "C" fn signal_received(signal: i32) {
         8 => InputSignal::DeleteActivity,
         9 => InputSignal::EnterPressed,
         10 => InputSignal::EscapePressed,
+        11 => InputSignal::CtrlSoloTap,
         _ => return,
     };
     if let Some(tx) = SIGNALS.get() {
@@ -145,6 +153,10 @@ impl MacosBridge {
         if !unsafe { echo_read_input(&mut input, copy) } {
             return None;
         }
+        Self::convert_native_input(&input)
+    }
+
+    fn convert_native_input(input: &NativeInput) -> Option<FocusedInputContext> {
         let read = |ptr: *const c_char| {
             if ptr.is_null() {
                 return None;
@@ -213,6 +225,32 @@ impl PlatformBridge for MacosBridge {
             .filter(|ctx| !ctx.is_password && !ctx.text.trim().is_empty()))
     }
 
+    fn capture_selected_text(&self) -> Result<Option<FocusedInputContext>> {
+        let _guard = self
+            .clipboard
+            .lock()
+            .map_err(|_| anyhow!("macOS 剪贴板暂不可用"))?;
+        let mut input = NativeInput::default();
+        if !unsafe { echo_read_selection(&mut input) } {
+            return Ok(None);
+        }
+        Ok(Self::convert_native_input(&input)
+            .filter(|ctx| !ctx.is_password && !ctx.text.trim().is_empty()))
+    }
+
+    fn copy_to_clipboard(&self, text: &str) -> Result<()> {
+        let _guard = self
+            .clipboard
+            .lock()
+            .map_err(|_| anyhow!("macOS 剪贴板暂不可用"))?;
+        let ok = unsafe { echo_copy_clipboard(text.as_ptr(), text.len()) };
+        if ok {
+            Ok(())
+        } else {
+            Err(anyhow!("无法复制译文到剪贴板"))
+        }
+    }
+
     fn render_overlay(&self, state: OverlayRenderState) -> Result<()> {
         macos_overlay::render(state);
         Ok(())
@@ -229,7 +267,7 @@ impl PlatformBridge for MacosBridge {
             accessibility_granted,
             input_monitoring_granted: Some(input_monitoring_granted()),
             message: (!accessibility_granted)
-                .then(|| "请在系统设置的「隐私与安全性 → 辅助功能」中允许 EchoType。".to_string()),
+                .then(|| "点击「前往勾选授权」后将自动把 EchoType 加入辅助功能列表，在打开的页面中直接开启 EchoType 开关即可。".to_string()),
         }
     }
 }

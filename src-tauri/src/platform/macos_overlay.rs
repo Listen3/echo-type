@@ -10,11 +10,15 @@ use crate::config::UiTheme;
 
 static ACTIONS: OnceLock<Sender<OverlayAction>> = OnceLock::new();
 
+const MENU_LANGS: &[&str] = &["zh", "en", "ja", "ko", "fr", "de", "es"];
+
 #[repr(C)]
 struct NativeOverlay {
     text: *const c_char,
     language: *const c_char,
+    target_lang: *const c_char,
     font: *const c_char,
+    app_id: *const c_char,
     status: u32,
     theme: u32,
     opacity: u32,
@@ -23,6 +27,8 @@ struct NativeOverlay {
     anchor: NativeRect,
     pinned: bool,
     sync_width: bool,
+    read_only: bool,
+    echo_mode: bool,
 }
 
 extern "C" {
@@ -37,6 +43,19 @@ extern "C" fn action_received(action: i32, x: i32, y: i32) {
         1 => OverlayAction::Dismiss,
         2 => OverlayAction::CycleTargetLang,
         3 => OverlayAction::PinnedAt(x, y),
+        4 => OverlayAction::Copy,
+        5 => OverlayAction::Retranslate,
+        6 => {
+            let Some(code) = MENU_LANGS.get(x.max(0) as usize) else {
+                return;
+            };
+            OverlayAction::SetTargetLang((*code).to_string())
+        }
+        7 => OverlayAction::ToggleEchoMode,
+        8 => OverlayAction::PauseListening,
+        9 => OverlayAction::ExcludeCurrentApp,
+        10 => OverlayAction::ResetPin,
+        11 => OverlayAction::OpenSettings,
         _ => return,
     };
     if let Some(tx) = ACTIONS.get() {
@@ -69,10 +88,12 @@ pub fn render(state: OverlayRenderState) {
         other => other.to_ascii_uppercase(),
     };
     let c_string = |value: &str| CString::new(value.replace('\0', "")).unwrap_or_default();
-    let (text, language, font) = (
+    let (text, language, target_lang, font, app_id) = (
         c_string(text),
         c_string(&language),
+        c_string(&state.target_lang),
         c_string(&state.font_family),
+        c_string(state.current_app_id.as_deref().unwrap_or("")),
     );
     let (pinned, anchor) = match state.placement {
         OverlayPlacement::Anchor(rect) => (false, rect.map(Into::into).unwrap_or_default()),
@@ -88,7 +109,9 @@ pub fn render(state: OverlayRenderState) {
     let native = NativeOverlay {
         text: text.as_ptr(),
         language: language.as_ptr(),
+        target_lang: target_lang.as_ptr(),
         font: font.as_ptr(),
+        app_id: app_id.as_ptr(),
         status,
         theme: match state.theme {
             UiTheme::NativeLight => 0,
@@ -106,6 +129,8 @@ pub fn render(state: OverlayRenderState) {
         anchor,
         pinned,
         sync_width: state.sync_input_width,
+        read_only: state.read_only,
+        echo_mode: state.echo_mode,
     };
     // AppKit copies the strings before dispatching the update to the main thread.
     unsafe { echo_overlay_render(&native) };

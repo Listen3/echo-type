@@ -156,15 +156,20 @@ static NSArray<NSPasteboardItem *> *snapshot(NSPasteboard *board) {
     return items;
 }
 
-static NSString *clipboard_edit(pid_t pid, id focus, NSString *translation) {
+static NSString *clipboard_edit(pid_t pid, id focus, NSString *translation, bool select_all) {
     if (!CGPreflightPostEventAccess()) return nil;
     NSPasteboard *board = NSPasteboard.generalPasteboard;
     NSInteger original = board.changeCount;
     NSArray *saved = snapshot(board);
-    if (!saved || original != board.changeCount || !still_focused(pid, focus)
-        || !post_command(pid, kVK_ANSI_A)) return nil;
-    [NSThread sleepForTimeInterval:0.055];
-    if (original != board.changeCount || !still_focused(pid, focus)) return nil;
+    if (!saved || original != board.changeCount) return nil;
+    if (select_all) {
+        if (!still_focused(pid, focus) || !post_command(pid, kVK_ANSI_A)) return nil;
+        [NSThread sleepForTimeInterval:0.055];
+        if (original != board.changeCount || !still_focused(pid, focus)) return nil;
+    } else if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid
+        || IsSecureEventInputEnabled()) {
+        return nil;
+    }
 
     NSInteger restore_if_count = original;
     NSString *result = nil;
@@ -186,13 +191,13 @@ static NSString *clipboard_edit(pid_t pid, id focus, NSString *translation) {
             [NSThread sleepForTimeInterval:0.012];
             NSInteger current = board.changeCount;
             if (current != original) {
-                if (still_focused(pid, focus)) {
+                if (!select_all || still_focused(pid, focus)) {
                     restore_if_count = current;
                     result = [board stringForType:NSPasteboardTypeString];
                 }
                 break;
             }
-            if (!still_focused(pid, focus)) break;
+            if (select_all && !still_focused(pid, focus)) break;
         }
     }
 
@@ -206,6 +211,13 @@ static NSString *clipboard_edit(pid_t pid, id focus, NSString *translation) {
 
 bool echo_ax_trusted(void) {
     return AXIsProcessTrusted();
+}
+
+bool echo_request_accessibility(void) {
+    @autoreleasepool {
+        NSDictionary *options = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
+        return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
+    }
 }
 
 bool echo_input_monitoring(void) {
@@ -248,7 +260,7 @@ bool echo_read_input(EchoInput *out, bool copy) {
         NSString *placeholder = nil;
         if (pid != getpid() && !out->secure && !IsSecureEventInputEnabled()) {
             if (copy) {
-                if (can_use_clipboard(focus, editor)) text = clipboard_edit(pid, focus, nil);
+                if (can_use_clipboard(focus, editor)) text = clipboard_edit(pid, focus, nil, true);
                 if (!text.length) return false;
             } else {
                 text = string_attribute(ax_element(editor), kAXValueAttribute);
@@ -261,6 +273,55 @@ bool echo_read_input(EchoInput *out, bool copy) {
         out->text = text ? strdup(clean_text(text).UTF8String) : NULL;
         out->placeholder = placeholder ? strdup(clean_text(placeholder).UTF8String) : NULL;
         return true;
+    }
+}
+
+bool echo_read_selection(EchoInput *out) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted() || IsSecureEventInputEnabled()) return false;
+        NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+        pid_t pid = app.processIdentifier;
+        if (pid <= 0 || pid == getpid()) return false;
+        id focus = focused_element(pid);
+        NSArray *chain = ancestors(focus);
+        if (secure_chain(chain)) return false;
+
+        NSString *app_id = app.bundleIdentifier ?: app.localizedName ?: @"";
+        NSString *text = nil;
+        for (id node in chain) {
+            NSString *selected = string_attribute(ax_element(node), kAXSelectedTextAttribute);
+            if (selected.length) {
+                text = selected;
+                break;
+            }
+        }
+        if (!text.length) {
+            text = clipboard_edit(pid, focus, nil, false);
+        }
+        NSString *cleaned = clean_text(text);
+        if (!cleaned || ![cleaned stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) {
+            return false;
+        }
+
+        CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame);
+        NSPoint mouse = NSEvent.mouseLocation;
+        out->rect = (EchoRect){lround(mouse.x - 160), lround(top - mouse.y - 22), 320, 30};
+        out->secure = false;
+        out->editable = false;
+        out->app_id = strdup(app_id.UTF8String);
+        out->text = strdup(cleaned.UTF8String);
+        out->placeholder = NULL;
+        return true;
+    }
+}
+
+bool echo_copy_clipboard(const uint8_t *text, size_t length) {
+    @autoreleasepool {
+        NSString *value = [[NSString alloc] initWithBytes:text length:length encoding:NSUTF8StringEncoding];
+        if (!value) return false;
+        NSPasteboard *board = NSPasteboard.generalPasteboard;
+        [board clearContents];
+        return [board setString:value forType:NSPasteboardTypeString];
     }
 }
 
@@ -298,10 +359,10 @@ bool echo_replace_input(const uint8_t *text, size_t length,
         }
         if (!can_use_clipboard(focus, editor)) return false;
         if (original && !value) {
-            NSString *copied = clipboard_edit(pid, focus, nil);
+            NSString *copied = clipboard_edit(pid, focus, nil, true);
             if (![clean_text(copied) isEqualToString:original]) return false;
         }
-        return clipboard_edit(pid, focus, translation) != nil;
+        return clipboard_edit(pid, focus, translation, true) != nil;
     }
 }
 
@@ -317,11 +378,15 @@ bool echo_replace_input(const uint8_t *text, size_t length,
 @property(nonatomic) bool marked_supported;
 @property(nonatomic) bool secure;
 @property(nonatomic) bool trusted;
+@property(nonatomic) bool ctrl_down;
+@property(nonatomic) bool ctrl_dirty;
+@property(nonatomic) NSTimeInterval ctrl_down_at;
 @property(nonatomic) NSUInteger ime_generation;
 - (void)refreshApplication;
 - (void)refreshFocus;
 - (void)textChanged:(enum EchoSignal)signal;
 - (void)keyboard:(CGKeyCode)key flags:(CGEventFlags)flags;
+- (void)flagsChanged:(CGEventFlags)flags;
 - (void)endComposition;
 @end
 
@@ -371,10 +436,19 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
         if (watch.tap) CGEventTapEnable(watch.tap, true);
         return event;
     }
-    if (type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            [watch refreshFocus];
+    if (type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventScrollWheel) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (watch.ctrl_down) watch.ctrl_dirty = true;
         });
+        if (type != kCGEventScrollWheel) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                [watch refreshFocus];
+            });
+        }
+    } else if (type == kCGEventFlagsChanged && !IsSecureEventInputEnabled()
+        && CGEventGetIntegerValueField(event, kCGEventSourceUserData) != SyntheticEvent) {
+        CGEventFlags flags = CGEventGetFlags(event);
+        dispatch_async(dispatch_get_main_queue(), ^{ [watch flagsChanged:flags]; });
     } else if (type == kCGEventKeyDown && !IsSecureEventInputEnabled()
         && CGEventGetIntegerValueField(event, kCGEventSourceUserData) != SyntheticEvent) {
         CGKeyCode key = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
@@ -474,7 +548,35 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
     _signal(signal);
 }
 
+- (void)flagsChanged:(CGEventFlags)flags {
+    if (IsSecureEventInputEnabled()) {
+        _ctrl_down = false;
+        _ctrl_dirty = false;
+        return;
+    }
+    bool ctrl = (flags & kCGEventFlagMaskControl) != 0;
+    bool other = (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift)) != 0;
+    if (ctrl) {
+        if (!_ctrl_down) {
+            _ctrl_down = true;
+            _ctrl_dirty = other;
+            _ctrl_down_at = NSProcessInfo.processInfo.systemUptime;
+        } else if (other) {
+            _ctrl_dirty = true;
+        }
+    } else if (_ctrl_down) {
+        _ctrl_down = false;
+        bool dirty = _ctrl_dirty || other;
+        _ctrl_dirty = false;
+        NSTimeInterval elapsed = NSProcessInfo.processInfo.systemUptime - _ctrl_down_at;
+        if (!dirty && elapsed <= 0.35 && _pid != getpid()) {
+            _signal(EchoCtrlTap);
+        }
+    }
+}
+
 - (void)keyboard:(CGKeyCode)key flags:(CGEventFlags)flags {
+    if (_ctrl_down) _ctrl_dirty = true;
     if (!_trusted || _pid == getpid() || _secure || IsSecureEventInputEnabled()) return;
     bool command = (flags & kCGEventFlagMaskCommand) != 0;
     bool modified = (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskControl)) != 0;
@@ -520,8 +622,9 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
 - (void)refreshTap {
     if (!CGPreflightListenEventAccess()) return;
     if (!_tap) {
-        CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventLeftMouseDown)
-            | CGEventMaskBit(kCGEventRightMouseDown);
+        CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventFlagsChanged)
+            | CGEventMaskBit(kCGEventLeftMouseDown) | CGEventMaskBit(kCGEventRightMouseDown)
+            | CGEventMaskBit(kCGEventScrollWheel);
         _tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionListenOnly,
             mask, key_event, (__bridge void *)self);
         if (!_tap) return;
