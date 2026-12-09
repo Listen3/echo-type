@@ -45,7 +45,6 @@ impl PlatformBridge for LinuxBridge {
 
     fn check_permissions(&self) -> PermissionStatus {
         PermissionStatus {
-            input_monitoring_granted: None,
             accessibility_granted: false,
             message: Some("Linux AT-SPI2 / X11 实验性适配将在 Phase 4 提供".to_string()),
         }

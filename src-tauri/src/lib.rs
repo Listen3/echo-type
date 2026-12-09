@@ -126,33 +126,17 @@ fn get_permissions(state: State<'_, AppState>) -> PermissionStatus {
 }
 
 #[tauri::command]
-fn open_macos_permission_settings(permission: &str) -> Result<(), String> {
+fn open_macos_permission_settings() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let anchor = match permission {
-            "accessibility" => {
-                if !platform::macos::request_accessibility() {
-                    // Register EchoType into the Accessibility app list automatically.
-                }
-                "Privacy_Accessibility"
-            }
-            "inputMonitoring" => {
-                if !platform::macos::input_monitoring_granted() {
-                    platform::macos::request_input_monitoring();
-                }
-                "Privacy_ListenEvent"
-            }
-            _ => return Err("未知的 macOS 权限".to_string()),
-        };
         std::process::Command::new("/usr/bin/open")
-            .arg(format!("x-apple.systempreferences:com.apple.preference.security?{anchor}"))
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
             .spawn()
             .map_err(|error| error.to_string())?;
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = permission;
         Err("此设置仅适用于 macOS".to_string())
     }
 }
@@ -716,6 +700,9 @@ pub fn run() {
             let handle = app.handle().clone();
             let config_store =
                 Arc::new(ConfigStore::load_or_default().expect("failed to load config"));
+            #[cfg(target_os = "macos")]
+            let secrets = Arc::new(SecretStore::new(config_store.secret_file_path()));
+            #[cfg(not(target_os = "macos"))]
             let secrets = Arc::new(SecretStore::new());
             let router = Arc::new(TranslatorRouter::new());
             let bridge = Arc::new(create_platform_bridge());

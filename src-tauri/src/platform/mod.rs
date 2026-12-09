@@ -1,5 +1,7 @@
 pub mod autostart;
 pub mod single_instance;
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+mod ctrl_tap;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
@@ -27,7 +29,22 @@ pub struct ScreenRect {
 #[derive(Debug, Clone, Copy)]
 pub enum OverlayPlacement {
     Anchor(Option<ScreenRect>),
-    Pinned(i32, i32),
+    Pinned(i32, i32, Option<ScreenRect>),
+}
+
+impl OverlayPlacement {
+    pub fn new(pinned: Option<(i32, i32)>, anchor: Option<ScreenRect>) -> Self {
+        match pinned {
+            Some((x, y)) => Self::Pinned(x, y, anchor),
+            None => Self::Anchor(anchor),
+        }
+    }
+
+    pub fn anchor(self) -> Option<ScreenRect> {
+        match self {
+            Self::Anchor(rect) | Self::Pinned(_, _, rect) => rect,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,15 +77,14 @@ pub enum InputSignal {
     DeleteActivity,
     EnterPressed,
     EscapePressed,
-    CtrlSoloTap,
+    CtrlSoloTap(u64),
+    CtrlTapInterrupted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionStatus {
     pub accessibility_granted: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_monitoring_granted: Option<bool>,
     pub message: Option<String>,
 }
 
@@ -105,7 +121,6 @@ pub struct OverlayRenderState {
     pub max_lines: u8,
     pub font_family: String,
     pub font_size: u8,
-    pub sync_input_width: bool,
     pub placement: OverlayPlacement,
     pub read_only: bool,
     pub current_app_id: Option<String>,

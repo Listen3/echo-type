@@ -19,10 +19,11 @@ typedef struct {
 
 enum EchoSignal {
     EchoForeground, EchoFocus, EchoValue, EchoSelection, EchoImeStart,
-    EchoImeChange, EchoImeEnd, EchoKey, EchoDelete, EchoEnter, EchoEscape, EchoCtrlTap
+    EchoImeChange, EchoImeEnd, EchoKey, EchoDelete, EchoEnter, EchoEscape
 };
 
 typedef void (*EchoSignalCallback)(int32_t);
+typedef void (*EchoCtrlCallback)(uint8_t, bool, uint64_t);
 typedef void (*EchoActionCallback)(int32_t, int32_t, int32_t);
 
 typedef struct {
@@ -33,15 +34,13 @@ typedef struct {
     const char *app_id;
     uint32_t status, theme, opacity, lines, size;
     EchoRect anchor;
-    bool pinned, sync_width, read_only, echo_mode;
+    int32_t input_width;
+    bool pinned, read_only, echo_mode;
 } EchoOverlay;
 
 bool echo_ax_trusted(void);
-bool echo_request_accessibility(void);
-bool echo_input_monitoring(void);
-void echo_request_input_monitoring(void);
 bool echo_system_dark(void);
-void echo_watch(EchoSignalCallback callback);
+void echo_watch(EchoSignalCallback callback, EchoCtrlCallback control);
 bool echo_read_input(EchoInput *out, bool copy);
 bool echo_read_selection(EchoInput *out);
 bool echo_copy_clipboard(const uint8_t *text, size_t length);

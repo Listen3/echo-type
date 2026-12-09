@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <os/log.h>
 #include "macos_native.h"
 
 typedef struct {
@@ -68,6 +69,21 @@ static NSRect clamped_frame(NSRect frame, NSRect screen) {
     frame.origin.x = clamp(frame.origin.x, NSMinX(screen), NSMaxX(screen) - frame.size.width);
     frame.origin.y = clamp(frame.origin.y, NSMinY(screen), NSMaxY(screen) - frame.size.height);
     return frame;
+}
+
+static NSRect selection_panel_frame(NSRect anchor, NSSize size, NSRect screen) {
+    const CGFloat gap = 8;
+    CGFloat left = NSMinX(anchor);
+    CGFloat room_right = NSMaxX(screen) - left;
+    if (room_right < fmin(340, NSWidth(screen) / 2)) {
+        left = NSMaxX(anchor) - size.width;
+    }
+    CGFloat room_below = NSMinY(anchor) - NSMinY(screen) - gap;
+    CGFloat room_above = NSMaxY(screen) - NSMaxY(anchor) - gap;
+    // Pick a side from the available space so streaming or a cached reply cannot flip the panel.
+    bool below = room_below >= fmin(220, NSHeight(screen) / 2) || room_below >= room_above;
+    CGFloat bottom = below ? NSMinY(anchor) - gap - size.height : NSMaxY(anchor) + gap;
+    return clamped_frame(NSMakeRect(left, bottom, size.width, size.height), screen);
 }
 
 @interface EchoPanel : NSPanel
@@ -371,7 +387,6 @@ static void draw_label(NSString *string, NSRect rect, NSFont *font, NSColor *for
     _style.lines = style.status == Error ? 1
         : style.read_only ? (uint32_t)fmax(style.lines, 8)
         : clamp(style.lines, 1, 5);
-    bool syncWidth = style.read_only ? false : style.sync_width;
     _language = language;
     CGFloat size = clamp(style.size, 11, 20);
     NSFont *font = nil;
@@ -402,11 +417,15 @@ static void draw_label(NSString *string, NSRect rect, NSFont *font, NSColor *for
     bool ready = style.status == Ready;
     CGFloat actionW = ready ? (style.read_only ? 20 : 34) : 0;
     CGFloat chrome = 7 + 6 + 6 + label + 6 + 6 + (ready ? (actionW + 3) : 0) + 16 + 7;
-    CGFloat naturalWidth = _text.size.width;
-    CGFloat width = syncWidth && !style.pinned && a.width > 0 ? fmax(180, a.width)
-        : clamp(ceil(naturalWidth) + chrome + 6, 260, 680);
-    width = fmin(width, screen.size.width);
-    CGFloat textWidth = fmax(1, width - chrome);
+    CGFloat widthLimit = fmin(680, NSWidth(screen));
+    CGFloat minimumWidth = fmin(140, widthLimit);
+    if (style.input_width > 0) {
+        widthLimit = clamp(style.input_width, minimumWidth, widthLimit);
+    }
+    CGFloat width = clamp(ceil(_text.size.width) + chrome + 6, minimumWidth, widthLimit);
+    // Keep all controls inside even when the anchor is narrower than the controls themselves.
+    CGFloat layoutWidth = fmax(width, chrome + 16);
+    CGFloat textWidth = layoutWidth - chrome;
     CGFloat padding = multiline ? 6 : 4;
     CGFloat viewport;
     if (multiline) {
@@ -432,21 +451,29 @@ static void draw_label(NSString *string, NSRect rect, NSFont *font, NSColor *for
     bool multi = multiline && _textSize.height > lineHeight;
     CGFloat row = multi ? padding : (height - 19) / 2;
     _languageRect = NSMakeRect(19, row, label, 19);
-    _closeRect = NSMakeRect(width - 23, row, 16, 19);
+    _closeRect = NSMakeRect(layoutWidth - 23, row, 16, 19);
     _useRect = (ready && !style.read_only) ? NSMakeRect(NSMinX(_closeRect) - actionW - 3, row + 1, actionW, 17) : NSZeroRect;
     _copyRect = (ready && style.read_only) ? NSMakeRect(NSMinX(_closeRect) - actionW - 3, row + 1, actionW, 17) : NSZeroRect;
     _textRect = NSMakeRect(NSMaxX(_languageRect) + 6, multi ? padding : (height - viewport) / 2,
         textWidth, viewport);
 
-    CGFloat x = a.width > 0 || style.pinned ? a.x : point.x - width / 2;
-    CGFloat y = (a.width > 0 || style.pinned ? top - a.y : point.y) - height;
-    if (!style.pinned) {
-        y += height + 8;
-        if (y + height > NSMaxY(screen)) y = y - height - a.height - 16;
+    NSRect frame;
+    if (style.read_only && !style.pinned) {
+        NSRect selection = a.width > 0 ? NSMakeRect(a.x, top - a.y - a.height, a.width, a.height)
+            : NSMakeRect(point.x, point.y, 1, 1);
+        frame = selection_panel_frame(selection, NSMakeSize(width, height), screen);
+    } else {
+        CGFloat x = a.width > 0 || style.pinned ? a.x : point.x - width / 2;
+        CGFloat y = (a.width > 0 || style.pinned ? top - a.y : point.y) - height;
+        if (!style.pinned) {
+            y += height + 8;
+            if (y + height > NSMaxY(screen)) y = y - height - a.height - 16;
+        }
+        frame = clamped_frame(NSMakeRect(x, y, width, height), screen);
     }
-    NSRect frame = clamped_frame(NSMakeRect(x, y, width, height), screen);
     if (_dragging) frame.origin = self.window.frame.origin;
     [self.window setFrame:frame display:NO];
+    [self setBoundsSize:NSMakeSize(layoutWidth, height)];
     _hover = NSPointInRect(NSEvent.mouseLocation, frame);
     _opacity = clamp(style.opacity / 100.0, 0.25, 1);
     self.window.alphaValue = _hover ? 1 : _opacity;
@@ -503,6 +530,10 @@ void echo_overlay_render(const EchoOverlay *overlay) {
         style.text = style.language = style.target_lang = style.font = style.app_id = NULL;
         dispatch_async(dispatch_get_main_queue(), ^{
             ++visibility_generation;
+            if (style.status == Ready && !style.read_only &&
+                ([appId isEqualToString:@"com.openai.codex"] || [appId isEqualToString:@"com.google.antigravity"])) {
+                os_log_debug(OS_LOG_DEFAULT, "EchoType editor translation ready: %{public}@", appId);
+            }
             [content apply:style language:language targetLang:targetLang appId:appId text:text font:font];
         });
     }

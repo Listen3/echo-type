@@ -149,13 +149,14 @@ impl TranslatorRouter {
 }
 
 pub fn is_provider_configured(config: &AppConfig, secrets: &SecretStore) -> bool {
+    let status = secrets.status();
     is_provider_configured_with(
         config.active_provider,
         config,
-        secrets.get(SecretKind::DeeplApiKey).is_some(),
-        secrets.get(SecretKind::TencentSecretId).is_some(),
-        secrets.get(SecretKind::TencentSecretKey).is_some(),
-        secrets.get(SecretKind::OpenAiApiKey).is_some(),
+        status.has_deepl_key,
+        status.has_tencent_id,
+        status.has_tencent_key,
+        status.has_openai_key,
     )
 }
 

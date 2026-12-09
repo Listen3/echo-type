@@ -50,7 +50,6 @@ export interface AppConfig {
   guiTheme: GuiTheme;
   theme: UiTheme;
   overlayOpacity: number;
-  syncInputWidth: boolean;
   overlayMaxLines: number;
   overlayFontFamily: string;
   overlayFontSize: number;

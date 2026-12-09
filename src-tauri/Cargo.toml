@@ -29,7 +29,6 @@ thiserror = "2"
 async-trait = "0.1"
 lru = "0.12"
 whatlang = "0.16"
-keyring = { version = "3", features = ["windows-native", "apple-native"] }
 hmac = "0.12"
 sha2 = "0.10"
 hex = "0.4"
@@ -38,6 +37,12 @@ futures-util = "0.3"
 directories = "5"
 log = "0.4"
 env_logger = "0.11"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tempfile = "3"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
 
 [target.'cfg(windows)'.dependencies]
 arboard = "3"

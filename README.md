@@ -14,11 +14,11 @@ Built with Rust and native OS graphics (**Direct2D / DirectWrite** on Windows, *
 
 - **Non-Focus-Stealing Native Overlay**: Uses Windows UI Automation (UIA) + Direct2D/DirectWrite on Windows and `AXUIElement` + `CGEventTap` + `NSPanel` on macOS to float a crisp translation bar directly above the active input box without interrupting typing.
 - **Responsive Real-Time Editing**: Low-latency debounce (`300ms` fast MT / `420ms` LLM by default), TLS/TCP connection warmup, IME composition awareness, and instant session-cache recall when editing or deleting text.
-- **One-Step Replacement & Smart Fallback**: Press `Alt+Enter` (Windows) / `Option+Enter` (macOS) or click the translation / **Use** button to replace text safely (verifying source text & active app on macOS, with automatic clipboard backup and restoration). For custom-drawn / non-accessibility input boxes, pressing the shortcut automatically falls back to clipboard capture.
-- **Echo Mode & Manual Trigger**: Enabled by default for real-time translation as you type; disable **Echo Mode** for zero-distraction on-demand translation with `Alt+Enter` / `Option+Enter`.
+- **One-Step Replacement & Smart Fallback**: Press `Alt+Enter` (Windows) / `Cmd+Enter` (macOS) or click the translation / **Use** button to replace text safely (verifying source text & active app on macOS, with automatic clipboard backup and restoration). For custom-drawn / non-accessibility input boxes, pressing the shortcut automatically falls back to clipboard capture.
+- **Echo Mode & Manual Trigger**: Enabled by default for real-time translation as you type; disable **Echo Mode** for zero-distraction on-demand translation with `Alt+Enter` / `Cmd+Enter`.
 - **BYOK Multi-Engine Routing**: Supports DeepL (Free/Pro), Tencent Cloud TMT (TC3-HMAC-SHA256), and OpenAI-compatible APIs (OpenAI, DeepSeek, SiliconFlow, Alibaba Bailian, local Ollama with SSE streaming) with explicit **Apply** switching and one-click system prompt reset.
-- **8 Built-in Themes & Live Preview**: Customize window theme, opacity, font family/size, max lines (1–5), input-width syncing, and preview changes in real time inside Settings.
-- **Privacy & Scope Control**: API keys live in the OS native credential vault (Windows Credential Manager / macOS Keychain); password fields are skipped automatically, and process (`*.exe`) / macOS App Bundle ID blacklist/whitelist rules are configurable.
+- **8 Built-in Themes & Live Preview**: Customize window theme, opacity, font family/size, and max lines (1–5), with a live preview in Settings. The overlay sizes itself to the translation and uses the input width as its upper limit, with a minimum for narrow fields.
+- **Privacy & Scope Control**: API keys are stored in Windows Credential Manager or, on macOS, in a local file readable and writable only by the current user; password fields are skipped automatically, and process (`*.exe`) / macOS App Bundle ID blacklist/whitelist rules are configurable.
 - **Zero-Server Auto-Update**: Checks [GitHub Releases](https://github.com/Listen3/echo-type/releases) directly from the sidebar version badge or tray menu and streams installers with live progress.
 
 ---
@@ -28,7 +28,7 @@ Built with Rust and native OS graphics (**Direct2D / DirectWrite** on Windows, *
 Grab the latest prebuilt installer from [**GitHub Releases**](https://github.com/Listen3/echo-type/releases/latest):
 
 - **Windows (`x64`)**: Download `EchoType_<version>_x64-setup.exe` and run it.
-- **macOS (`Apple Silicon + Intel Universal`)**: Download `EchoType_<version>_universal.dmg`, drag `EchoType.app` into **Applications**, and on first launch grant **Accessibility** (and **Input Monitoring** if prompted) via the Settings banner under **System Settings → Privacy & Security**.
+- **macOS (`Apple Silicon + Intel Universal`)**: Download `EchoType_<version>_universal.dmg`, drag `EchoType.app` into **Applications**, and on first launch grant **Accessibility** via the Settings banner under **System Settings → Privacy & Security**.
 
 ---
 
@@ -43,7 +43,7 @@ Grab the latest prebuilt installer from [**GitHub Releases**](https://github.com
 ### 2. Daily Workflow
 
 - **Echo Mode On (Default)**: Type in any supported text box and the floating translation bar updates automatically after a brief pause, including edits and deletions.
-- **Echo Mode Off (Manual)**: Toggle **Echo Mode** off in **Settings → General** (or via the tray menu) to pause automatic translation while typing; press `Alt+Enter` / `Option+Enter` to translate on demand, then press it again (or click the bar) to replace.
+- **Echo Mode Off (Manual)**: Toggle **Echo Mode** off in **Settings → General** (or via the tray menu) to pause automatic translation while typing; press `Alt+Enter` / `Cmd+Enter` to translate on demand, then press it again (or click the bar) to replace.
 - **Safe Long-Text Replacement**: If the live preview was truncated by `maxTextLen`, confirming replacement triggers an asynchronous full-text translation first (automatically cancelled if you edit the input), with a `10,000`-character safety limit.
 - Drag the floating bar to pin its position when needed.
 
@@ -51,8 +51,8 @@ Grab the latest prebuilt installer from [**GitHub Releases**](https://github.com
 
 | Action | Default Control | Notes |
 | --- | --- | --- |
-| Translate / Accept & replace | `Alt+Enter` (Win) / `Option+Enter` (Mac) / Click bar | Replaces when a translation is shown; otherwise triggers translation (auto-falls back to clipboard capture) |
-| Global pause / resume | `Ctrl+Shift+E` | Customizable in Settings |
+| Translate / Accept & replace | `Alt+Enter` (Win) / `Cmd+Enter` (Mac) / Click bar | Replaces when a translation is shown; otherwise triggers translation (auto-falls back to clipboard capture) |
+| Global pause / resume | `Ctrl+Shift+E` (Win) / `Cmd+Shift+T` (Mac) | Customizable in Settings |
 | Dismiss overlay | `Esc` / Click `×` | Hides the current translation card |
 | Switch target language | Click language badge / Tray menu | Cycles `en` / `zh` / `ja` / `ko` and re-translates |
 

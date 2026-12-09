@@ -188,7 +188,7 @@ unsafe fn show_overlay_context_menu(hwnd: HWND, st: &mut WindowState) {
         .as_ref()
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
-    let is_pinned = matches!(state.placement, OverlayPlacement::Pinned(_, _));
+    let is_pinned = matches!(state.placement, OverlayPlacement::Pinned(_, _, _));
     if has_app || is_pinned {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         if let Some(ref app_id) = state.current_app_id {
@@ -946,7 +946,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     let card_x = rc.left + st.pad_px;
                     let card_y = rc.top + st.pad_px;
                     if let Some(ref mut cur_state) = st.current_state {
-                        cur_state.placement = OverlayPlacement::Pinned(card_x, card_y);
+                        cur_state.placement = OverlayPlacement::Pinned(card_x, card_y, cur_state.placement.anchor());
                     }
                     let _ = st.action_tx.try_send(OverlayAction::PinnedAt(card_x, card_y));
                 }
@@ -1051,7 +1051,7 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
                     height: 40,
                 }),
         )),
-        OverlayPlacement::Pinned(px, py) => OverlayPlacement::Pinned(px, py),
+        pinned @ OverlayPlacement::Pinned(..) => pinned,
     };
 
     let monitor_pt = match resolved_placement {
@@ -1060,7 +1060,7 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
             y: a.y + a.height / 2,
         },
         OverlayPlacement::Anchor(None) => POINT { x: 400, y: 400 },
-        OverlayPlacement::Pinned(px, py) => POINT { x: px, y: py },
+        OverlayPlacement::Pinned(px, py, _) => POINT { x: px, y: py },
     };
 
     let hmon = MonitorFromPoint(monitor_pt, MONITOR_DEFAULTTONEAREST);
@@ -1101,10 +1101,10 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
     } else {
         state.max_lines.clamp(1, 5)
     };
-    let effective_sync_width = if state.read_only {
-        false
+    let input_width = if state.read_only {
+        None
     } else {
-        state.sync_input_width
+        state.placement.anchor().map(|anchor| anchor.width)
     };
     let font_name_w = to_wide(resolve_windows_font_name(&state.font_family));
     let locale_w = to_wide("zh-CN");
@@ -1190,8 +1190,7 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
     let gap: f32 = 6.0;
     let chrome_w = left_pad + grip_w + gap + lang_badge_w + gap + gap + right_group_w + right_pad;
 
-    let desired_logical_w = (chrome_w + single_metrics.widthIncludingTrailingWhitespace.ceil() + 6.0)
-        .clamp(260.0, 680.0);
+    let desired_logical_w = chrome_w + single_metrics.widthIncludingTrailingWhitespace.ceil() + 6.0;
     let desired_phys_w = (desired_logical_w * scale).round() as i32;
 
     let (_, _, card_phys_w, _) = compute_overlay_geometry(
@@ -1199,11 +1198,11 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
         desired_phys_w,
         (36.0 * scale).round() as i32,
         work_rect,
-        effective_sync_width,
+        input_width,
         scale as f64,
     );
     let card_w = (card_phys_w as f32) / scale;
-    let text_avail_w = (card_w - chrome_w).max(60.0);
+    let text_avail_w = (card_w - chrome_w).max(1.0);
 
     let is_multiline = (state.read_only || max_lines > 1) && state.status != NativeOverlayStatus::Error;
     let _ = text_format.SetWordWrapping(if is_multiline {
@@ -1238,7 +1237,7 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
         card_phys_w,
         card_phys_h,
         work_rect,
-        effective_sync_width,
+        input_width,
         scale as f64,
     );
     let card_w = (card_phys_w as f32) / scale;
@@ -1282,7 +1281,7 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
     } else {
         visible_text_h
     };
-    let text_box_w = (text_right - text_x).max(40.0);
+    let text_box_w = (text_right - text_x).max(1.0);
 
     st.hits = HitTargets {
         lang_rect: Some(DipRect {

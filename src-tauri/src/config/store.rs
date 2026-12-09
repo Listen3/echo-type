@@ -219,6 +219,11 @@ impl Default for OpenAiCompatConfig {
     }
 }
 
+#[cfg(target_os = "macos")]
+const DEFAULT_SHORTCUTS: (&str, &str) = ("Cmd+Enter", "Cmd+Shift+T");
+#[cfg(not(target_os = "macos"))]
+const DEFAULT_SHORTCUTS: (&str, &str) = ("Alt+Enter", "Ctrl+Shift+E");
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(default)]
@@ -228,7 +233,6 @@ pub struct AppConfig {
     pub gui_theme: GuiTheme,
     pub theme: UiTheme,
     pub overlay_opacity: u8,
-    pub sync_input_width: bool,
     pub overlay_max_lines: u8,
     pub overlay_font_family: String,
     pub overlay_font_size: u8,
@@ -240,6 +244,9 @@ pub struct AppConfig {
     pub debounce_ms_override: Option<u64>,
     pub accept_shortcut: String,
     pub toggle_shortcut: String,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    mac_command_shortcuts_migrated: bool,
     pub selection_trigger_mode: SelectionTriggerMode,
     pub selection_shortcut: String,
     pub scope_mode: ScopeMode,
@@ -261,7 +268,6 @@ impl Default for AppConfig {
             gui_theme: GuiTheme::System,
             theme: UiTheme::MidnightInk,
             overlay_opacity: 85,
-            sync_input_width: true,
             overlay_max_lines: 4,
             overlay_font_family: "system".to_string(),
             overlay_font_size: 13,
@@ -271,8 +277,10 @@ impl Default for AppConfig {
             secondary_lang: "zh".to_string(),
             auto_bidirectional: true,
             debounce_ms_override: None,
-            accept_shortcut: "Alt+Enter".to_string(),
-            toggle_shortcut: "Ctrl+Shift+E".to_string(),
+            accept_shortcut: DEFAULT_SHORTCUTS.0.to_owned(),
+            toggle_shortcut: DEFAULT_SHORTCUTS.1.to_owned(),
+            #[cfg(target_os = "macos")]
+            mac_command_shortcuts_migrated: true,
             selection_trigger_mode: SelectionTriggerMode::SingleCtrl,
             selection_shortcut: "Alt+Q".to_string(),
             scope_mode: ScopeMode::Blacklist,
@@ -288,6 +296,28 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    #[cfg(target_os = "macos")]
+    fn migrate_command_shortcuts(&mut self) -> bool {
+        if self.mac_command_shortcuts_migrated {
+            return false;
+        }
+        // Migrate each old default only if the new key is free.
+        if self.accept_shortcut == "Alt+Enter" {
+            let previous = std::mem::replace(&mut self.accept_shortcut, DEFAULT_SHORTCUTS.0.into());
+            if crate::validate_shortcuts(self).is_err() {
+                self.accept_shortcut = previous;
+            }
+        }
+        if self.toggle_shortcut == "Ctrl+Shift+E" {
+            let previous = std::mem::replace(&mut self.toggle_shortcut, DEFAULT_SHORTCUTS.1.into());
+            if crate::validate_shortcuts(self).is_err() {
+                self.toggle_shortcut = previous;
+            }
+        }
+        self.mac_command_shortcuts_migrated = true;
+        true
+    }
+
     pub fn apply_default_blacklist_migration(&mut self) -> bool {
         if self.blacklist_defaults_version >= CURRENT_BLACKLIST_DEFAULTS_VERSION {
             return false;
@@ -347,6 +377,8 @@ impl ConfigStore {
             match serde_json::from_str::<AppConfig>(&raw) {
                 Ok(mut parsed) => {
                     let migrated = parsed.apply_default_blacklist_migration();
+                    #[cfg(target_os = "macos")]
+                    let migrated = parsed.migrate_command_shortcuts() || migrated;
                     let sanitized = parsed.sanitized();
                     if migrated {
                         if let Ok(json) = serde_json::to_string_pretty(&sanitized) {
@@ -371,6 +403,11 @@ impl ConfigStore {
             path,
             inner: RwLock::new(config),
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn secret_file_path(&self) -> PathBuf {
+        self.path.with_file_name("secrets.json")
     }
 
     pub fn get(&self) -> AppConfig {
@@ -402,6 +439,29 @@ impl ConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn migrate_mac_shortcuts_once_and_respect_custom_bindings() {
+        let old = r#"{"acceptShortcut":"Alt+Enter","toggleShortcut":"Ctrl+Shift+E"}"#;
+        let mut cfg: AppConfig = serde_json::from_str(old).unwrap();
+        assert!(cfg.migrate_command_shortcuts());
+        assert_eq!((&*cfg.accept_shortcut, &*cfg.toggle_shortcut), ("Cmd+Enter", "Cmd+Shift+T"));
+        cfg.toggle_shortcut = "Ctrl+Shift+E".into();
+        let saved = serde_json::to_string(&cfg).unwrap();
+        let mut reloaded: AppConfig = serde_json::from_str(&saved).unwrap();
+        assert!(!reloaded.migrate_command_shortcuts());
+        assert_eq!(reloaded.toggle_shortcut, "Ctrl+Shift+E");
+
+        let mut custom: AppConfig = serde_json::from_str(old).unwrap();
+        custom.accept_shortcut = "Cmd+K".into();
+        custom.selection_trigger_mode = SelectionTriggerMode::Shortcut;
+        custom.selection_shortcut = "Shift+Super+T".into();
+        assert!(custom.migrate_command_shortcuts());
+        assert_eq!(custom.accept_shortcut, "Cmd+K");
+        assert_eq!(custom.toggle_shortcut, "Ctrl+Shift+E");
+        assert!(crate::validate_shortcuts(&custom).is_ok());
+    }
 
     #[test]
     fn config_defaults_and_sanitization_enforce_limits() {
@@ -439,7 +499,7 @@ mod tests {
         let mut from_legacy: AppConfig =
             serde_json::from_str(r#"{"fallbackCaptureShortcut":"Alt+T","echoMode":false,"blacklist":["custom.exe"]}"#).unwrap();
         assert!(!from_legacy.echo_mode);
-        assert_eq!(from_legacy.accept_shortcut, "Alt+Enter");
+        assert_eq!(from_legacy.accept_shortcut, DEFAULT_SHORTCUTS.0);
         assert_eq!(from_legacy.blacklist_defaults_version, 0);
         assert!(from_legacy.apply_default_blacklist_migration());
         assert_eq!(from_legacy.blacklist_defaults_version, CURRENT_BLACKLIST_DEFAULTS_VERSION);

@@ -1,7 +1,8 @@
 use anyhow::{anyhow, Context, Result};
 use arboard::Clipboard;
+use std::cell::RefCell;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,7 +13,7 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+use windows::Win32::System::DataExchange::{GetClipboardOwner, GetClipboardSequenceNumber};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -27,15 +28,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LMENU, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    CallNextHookEx, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
     GetWindowRect, GetWindowThreadProcessId, SetWindowsHookExW, TranslateMessage,
     EVENT_OBJECT_FOCUS, EVENT_OBJECT_IME_CHANGE, EVENT_OBJECT_IME_HIDE, EVENT_OBJECT_IME_SHOW,
     EVENT_OBJECT_TEXTSELECTIONCHANGED, EVENT_OBJECT_VALUECHANGE, EVENT_SYSTEM_FOREGROUND, HHOOK,
     KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WINEVENT_SKIPOWNPROCESS, GUITHREADINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
 };
 
+use super::ctrl_tap::CtrlTap;
 use crate::platform::windows_overlay::NativeOverlayHost;
 use crate::platform::{
     FocusedInputContext, InputSignal, OverlayAction, OverlayPlacement, OverlayRenderState,
@@ -50,9 +52,19 @@ const IA2_EVENT_TEXT_UPDATED: u32 = 0x010D;
 
 static SIGNAL_TX: OnceLock<Sender<InputSignal>> = OnceLock::new();
 static CTRL_EPOCH: OnceLock<Instant> = OnceLock::new();
-static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
-static CTRL_DIRTY: AtomicBool = AtomicBool::new(false);
-static CTRL_DOWN_MS: AtomicU64 = AtomicU64::new(0);
+static INPUT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static CTRL_TAP: RefCell<CtrlTap> = RefCell::default();
+    static HELD_KEYS: RefCell<[bool; 256]> = const { RefCell::new([false; 256]) };
+}
+
+fn update_ctrl_tap(control: u8, other_input: bool) {
+    let signal = CTRL_TAP.with(|tap| tap.borrow_mut().update(control, other_input, monotonic_ms()));
+    if let (Some(tx), Some(signal)) = (SIGNAL_TX.get(), signal) {
+        let _ = tx.try_send(signal);
+    }
+}
 
 pub(crate) fn monotonic_ms() -> u64 {
     CTRL_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -478,6 +490,9 @@ unsafe extern "system" fn win_event_proc(
         {
             return;
         }
+        if event == EVENT_SYSTEM_FOREGROUND {
+            INPUT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        }
         let sig = match event {
             EVENT_OBJECT_VALUECHANGE
             | IA2_EVENT_TEXT_INSERTED
@@ -495,58 +510,52 @@ unsafe extern "system" fn win_event_proc(
     }
 }
 
+unsafe fn key_is_down(key: VIRTUAL_KEY) -> bool {
+    GetAsyncKeyState(key.0 as i32) < 0
+}
+
+unsafe fn other_modifiers_down() -> bool {
+    [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].into_iter().any(|key| key_is_down(key))
+}
+
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let msg = wparam.0 as u32;
         let kbd = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        if (kbd.flags.0 & LLKHF_INJECTED_FLAG) == 0 {
-            let is_ctrl = kbd.vkCode == VK_CONTROL.0 as u32
-                || kbd.vkCode == VK_LCONTROL.0 as u32
-                || kbd.vkCode == VK_RCONTROL.0 as u32;
-            if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-                if is_ctrl {
-                    if !CTRL_DOWN.swap(true, Ordering::SeqCst) {
-                        CTRL_DIRTY.store(false, Ordering::SeqCst);
-                        CTRL_DOWN_MS.store(monotonic_ms(), Ordering::SeqCst);
+        let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+        if kbd.flags.0 & LLKHF_INJECTED_FLAG == 0 {
+            let ctrl_key = match VIRTUAL_KEY(kbd.vkCode as u16) {
+                VK_CONTROL | VK_LCONTROL => 1,
+                VK_RCONTROL => 2,
+                _ => 0,
+            };
+            let held = CTRL_TAP.with(|tap| tap.borrow().held());
+            if down {
+                INPUT_GENERATION.fetch_add(1, Ordering::Relaxed);
+            }
+            if ctrl_key == 0 {
+                HELD_KEYS.with(|keys| {
+                    if let Some(key) = keys.borrow_mut().get_mut(kbd.vkCode as usize) {
+                        *key = down;
                     }
-                } else {
-                    if CTRL_DOWN.load(Ordering::SeqCst) {
-                        CTRL_DIRTY.store(true, Ordering::SeqCst);
-                    }
+                });
+                update_ctrl_tap(held, true);
+                if down {
                     if let Some(tx) = SIGNAL_TX.get() {
-                        if kbd.vkCode == VK_ESCAPE.0 as u32 {
-                            let _ = tx.try_send(InputSignal::EscapePressed);
-                        } else if kbd.vkCode == VK_RETURN.0 as u32 {
-                            let _ = tx.try_send(InputSignal::EnterPressed);
-                        } else {
-                            let ctrl_down =
-                                (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                            let is_delete_edit = kbd.vkCode == VK_BACK.0 as u32
-                                || kbd.vkCode == VK_DELETE.0 as u32
-                                || (ctrl_down && (kbd.vkCode == 0x58 || kbd.vkCode == 0x5A));
-                            if is_delete_edit {
-                                let _ = tx.try_send(InputSignal::DeleteActivity);
-                            } else {
-                                let _ = tx.try_send(InputSignal::KeyActivity);
-                            }
-                        }
+                        let signal = match VIRTUAL_KEY(kbd.vkCode as u16) {
+                            VK_ESCAPE => InputSignal::EscapePressed,
+                            VK_RETURN => InputSignal::EnterPressed,
+                            VK_BACK | VK_DELETE => InputSignal::DeleteActivity,
+                            VIRTUAL_KEY(0x58) | VIRTUAL_KEY(0x5A) if held != 0 => InputSignal::DeleteActivity,
+                            _ => InputSignal::KeyActivity,
+                        };
+                        let _ = tx.try_send(signal);
                     }
                 }
-            } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
-                && is_ctrl
-                && CTRL_DOWN.swap(false, Ordering::SeqCst)
-            {
-                let dirty = CTRL_DIRTY.swap(false, Ordering::SeqCst);
-                let elapsed = monotonic_ms().saturating_sub(CTRL_DOWN_MS.load(Ordering::SeqCst));
-                let other_mod_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
-                    || (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0
-                    || (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
-                    || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
-                if !dirty && elapsed <= 350 && !other_mod_down {
-                    if let Some(tx) = SIGNAL_TX.get() {
-                        let _ = tx.try_send(InputSignal::CtrlSoloTap);
-                    }
-                }
+            } else {
+                let next = if down { held | ctrl_key } else { held & !ctrl_key };
+                let other_keys = HELD_KEYS.with(|keys| keys.borrow().iter().any(|pressed| *pressed));
+                update_ctrl_tap(next, other_keys || other_modifiers_down());
             }
         }
     }
@@ -554,15 +563,13 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
 }
 
 unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 {
-        let msg = wparam.0 as u32;
-        if matches!(
-            msg,
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL
-        ) && CTRL_DOWN.load(Ordering::SeqCst)
-        {
-            CTRL_DIRTY.store(true, Ordering::SeqCst);
-        }
+    if code >= 0 && matches!(
+        wparam.0 as u32,
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+    ) {
+        INPUT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let held = CTRL_TAP.with(|tap| tap.borrow().held());
+        update_ctrl_tap(held, true);
     }
     CallNextHookEx(None, code, wparam, lparam)
 }
@@ -608,19 +615,28 @@ unsafe fn release_modifiers_and_send_combo(vk_key: VIRTUAL_KEY) {
     SendInput(&inputs, size_of::<INPUT>() as i32);
 }
 
-unsafe fn release_modifiers_and_send_ctrl_only(vk_key: VIRTUAL_KEY) {
+unsafe fn send_selection_copy() -> bool {
+    let key = VIRTUAL_KEY(0x43);
     let inputs = [
-        make_key_input(VK_MENU, true),
-        make_key_input(VK_LMENU, true),
-        make_key_input(VK_RMENU, true),
-        make_key_input(VK_SHIFT, true),
-        make_key_input(VK_CONTROL, true),
         make_key_input(VK_CONTROL, false),
-        make_key_input(vk_key, false),
-        make_key_input(vk_key, true),
+        make_key_input(key, false),
+        make_key_input(key, true),
         make_key_input(VK_CONTROL, true),
     ];
-    SendInput(&inputs, size_of::<INPUT>() as i32);
+    SendInput(&inputs, size_of::<INPUT>() as i32) == inputs.len() as u32
+}
+
+unsafe fn selection_focus() -> (HWND, HWND) {
+    let foreground = GetForegroundWindow();
+    let thread = GetWindowThreadProcessId(foreground, None);
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if thread != 0 {
+        let _ = GetGUIThreadInfo(thread, &mut info);
+    }
+    (foreground, info.hwndFocus)
 }
 
 impl PlatformBridge for WindowsBridge {
@@ -814,8 +830,12 @@ impl PlatformBridge for WindowsBridge {
     }
 
     fn capture_selected_text(&self) -> Result<Option<FocusedInputContext>> {
+        let generation = INPUT_GENERATION.load(Ordering::Relaxed);
+        let focus = unsafe { selection_focus() };
         let (fg_pid, fg_name) = unsafe { foreground_process_info() };
-        if fg_pid != 0 && fg_pid == std::process::id() {
+        let current = || INPUT_GENERATION.load(Ordering::Relaxed) == generation
+            && unsafe { selection_focus() } == focus;
+        if fg_pid == 0 || fg_pid == std::process::id() || !current() {
             return Ok(None);
         }
 
@@ -827,7 +847,7 @@ impl PlatformBridge for WindowsBridge {
                         return Ok(None);
                     }
                     if sel_ctx.capability == ReadCapability::FullText && !sel_ctx.text.trim().is_empty() {
-                        return Ok(Some(sel_ctx));
+                        return Ok(current().then_some(sel_ctx));
                     }
                 }
             }
@@ -848,30 +868,50 @@ impl PlatformBridge for WindowsBridge {
         let previous_text = clipboard.get_text().ok();
         let seq_before = unsafe { GetClipboardSequenceNumber() };
 
-        thread::sleep(Duration::from_millis(25));
-        unsafe {
-            release_modifiers_and_send_ctrl_only(VIRTUAL_KEY(0x43)); // Ctrl+C only
-        }
-
-        let mut seq_changed = false;
-        for _ in 0..18 {
-            thread::sleep(Duration::from_millis(12));
-            if unsafe { GetClipboardSequenceNumber() } != seq_before {
-                seq_changed = true;
+        // Let a configured combination finish without synthesizing releases for the user's keys.
+        for _ in 0..20 {
+            if !current() || unsafe { GetClipboardSequenceNumber() } != seq_before {
+                return Ok(None);
+            }
+            if unsafe { !key_is_down(VK_CONTROL) && !other_modifiers_down() && !key_is_down(VIRTUAL_KEY(0x43)) } {
                 break;
             }
+            thread::sleep(Duration::from_millis(10));
         }
-
-        if !seq_changed {
+        if !current() || unsafe {
+            GetClipboardSequenceNumber() != seq_before
+                || key_is_down(VK_CONTROL) || other_modifiers_down()
+                || key_is_down(VIRTUAL_KEY(0x43)) || !send_selection_copy()
+        } {
             return Ok(None);
         }
 
-        let captured = clipboard.get_text().ok();
-        let restore_seq = unsafe { GetClipboardSequenceNumber() };
-        if restore_seq != seq_before {
+        let mut captured = None;
+        for _ in 0..18 {
+            thread::sleep(Duration::from_millis(12));
+            if !current() {
+                return Ok(None);
+            }
+            let sequence = unsafe { GetClipboardSequenceNumber() };
+            if sequence == seq_before {
+                continue;
+            }
+            let Ok(owner) = (unsafe { GetClipboardOwner() }) else {
+                return Ok(None);
+            };
+            let mut owner_pid = 0;
+            unsafe { GetWindowThreadProcessId(owner, Some(&mut owner_pid)) };
+            if owner_pid != fg_pid {
+                return Ok(None);
+            }
+            captured = clipboard.get_text().ok();
+            if !current() || unsafe { GetClipboardSequenceNumber() } != sequence {
+                return Ok(None);
+            }
             if let Some(prev) = previous_text {
                 let _ = clipboard.set_text(prev);
             }
+            break;
         }
 
         let Some(raw) = captured else {
@@ -914,7 +954,6 @@ impl PlatformBridge for WindowsBridge {
 
     fn check_permissions(&self) -> PermissionStatus {
         PermissionStatus {
-            input_monitoring_granted: None,
             accessibility_granted: true,
             message: None,
         }
@@ -1022,13 +1061,16 @@ pub fn compute_overlay_geometry(
     desired_w: i32,
     desired_h: i32,
     work: ScreenRect,
-    sync_width: bool,
+    input_width: Option<i32>,
     scale: f64,
 ) -> (i32, i32, i32, i32) {
     let s = scale.max(1.0);
-    let min_w_phys = (260.0 * s).round() as i32;
-    let hard_max_w_phys = ((680.0 * s).round() as i32).min((work.width - 24).max(min_w_phys));
-    let min_cap_phys = ((420.0 * s).round() as i32).min(hard_max_w_phys);
+    let hard_max_w_phys = ((680.0 * s).round() as i32).min((work.width - 24).max(1));
+    let min_w_phys = ((140.0 * s).round() as i32).min(hard_max_w_phys);
+    let upper_w = input_width
+        .filter(|&width| width > 0)
+        .map_or(hard_max_w_phys, |width| width.clamp(min_w_phys, hard_max_w_phys));
+    let target_w = desired_w.clamp(min_w_phys, upper_w);
 
     let min_h_phys = (34.0 * s).round() as i32;
     let max_h_phys = ((260.0 * s).round() as i32).max(work.height / 2);
@@ -1039,7 +1081,7 @@ pub fn compute_overlay_geometry(
     let work_bottom = work.y + work.height;
     let work_right = work.x + work.width;
 
-    let (target_w, mut target_x, mut target_y) = match placement {
+    let (mut target_x, mut target_y) = match placement {
         OverlayPlacement::Anchor(anchor_opt) => {
             let anchor = anchor_opt.unwrap_or(ScreenRect {
                 x: work_left + 400,
@@ -1047,23 +1089,14 @@ pub fn compute_overlay_geometry(
                 width: 440,
                 height: 40,
             });
-            let upper_w = if sync_width && anchor.width > 0 {
-                anchor.width.clamp(min_cap_phys, hard_max_w_phys)
-            } else {
-                ((520.0 * s).round() as i32).min(hard_max_w_phys)
-            };
-            let w = desired_w.clamp(min_w_phys, upper_w);
             let x = anchor.x;
             let mut y = anchor.y - target_h - OVERLAY_GAP_PX;
             if y < work_top + 8 {
                 y = anchor.y + anchor.height + OVERLAY_GAP_PX;
             }
-            (w, x, y)
+            (x, y)
         }
-        OverlayPlacement::Pinned(px, py) => {
-            let w = desired_w.clamp(min_w_phys, hard_max_w_phys);
-            (w, px, py)
-        }
+        OverlayPlacement::Pinned(px, py, _) => (px, py),
     };
 
     if target_y + target_h > work_bottom - 8 {
@@ -1087,7 +1120,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn overlay_geometry_syncs_width_and_flips_on_top_overflow() {
+    fn overlay_geometry_caps_width_and_flips_on_top_overflow() {
         let work = ScreenRect {
             x: 0,
             y: 0,
@@ -1106,12 +1139,25 @@ mod tests {
             340,
             38,
             work,
-            true,
+            Some(wide_input.width),
             1.0,
         );
         assert_eq!((x, y, w, h), (200, 354, 340, 38));
 
-        // High-DPI (1.5x) enforces >= 260*1.5 = 390 physical px floor, and tiny inline anchor allows up to 420*1.5 = 630px
+        let ordinary_input = ScreenRect { width: 320, ..wide_input };
+        for (desired, expected) in [(120, 140), (185, 185), (600, 320)] {
+            let (_, _, width, _) = compute_overlay_geometry(
+                OverlayPlacement::Anchor(Some(ordinary_input)),
+                desired,
+                38,
+                work,
+                Some(ordinary_input.width),
+                1.0,
+            );
+            assert_eq!(width, expected);
+        }
+
+        // A narrow high-DPI field uses the minimum of 140 logical pixels.
         let tiny_anchor = ScreenRect {
             x: 100,
             y: 12,
@@ -1123,22 +1169,22 @@ mod tests {
             300,
             48,
             work,
-            true,
+            Some(tiny_anchor.width),
             1.5,
         );
         assert_eq!(x2, 100);
         assert_eq!(y2, 56);
-        assert_eq!(w2, 390);
+        assert_eq!(w2, 210);
 
         let (_x3, _y3, w3, _h3) = compute_overlay_geometry(
             OverlayPlacement::Anchor(Some(tiny_anchor)),
             700,
             48,
             work,
-            true,
+            Some(tiny_anchor.width),
             1.5,
         );
-        assert_eq!(w3, 630);
+        assert_eq!(w3, 210);
 
         // Multi-line height expands upward cleanly
         let (x4, y4, w4, h4) = compute_overlay_geometry(
@@ -1146,15 +1192,21 @@ mod tests {
             600,
             84,
             work,
-            true,
+            Some(wide_input.width),
             1.0,
         );
         assert_eq!((x4, y4, w4, h4), (200, 308, 600, 84));
 
-        // Pinned position keeps overlay fixed at (px, py) even when dimensions update
-        let (px, py, pw, ph) =
-            compute_overlay_geometry(OverlayPlacement::Pinned(750, 180), 480, 96, work, true, 1.0);
-        assert_eq!((px, py, pw, ph), (750, 180, 480, 96));
+        // Dragging preserves the cap from the input while keeping the pinned position.
+        let (px, py, pw, ph) = compute_overlay_geometry(
+            OverlayPlacement::Pinned(750, 180, Some(tiny_anchor)),
+            480,
+            96,
+            work,
+            Some(tiny_anchor.width),
+            1.0,
+        );
+        assert_eq!((px, py, pw, ph), (750, 180, 180, 96));
     }
 
     #[test]

@@ -271,7 +271,7 @@ export function OverlayApp() {
               canClick={canAccept}
               title={
                 canAccept
-                  ? "点击填入输入框 (Alt+Enter) · 按住可拖拽位置"
+                  ? "点击填入输入框 · 按住可拖拽位置"
                   : undefined
               }
               onClick={() => {
@@ -291,7 +291,7 @@ export function OverlayApp() {
               onClick={() => {
                 if (canAccept) void ipc.acceptTranslation();
               }}
-              title="替换输入框内容 (Alt+Enter)"
+              title="替换输入框内容"
               className="px-1.5 py-[1px] rounded text-[10px] leading-[16px] cursor-pointer transition-opacity hover:opacity-90 disabled:opacity-45 disabled:cursor-default"
               style={{ background: o.btnBg, color: o.btnText }}
             >

@@ -682,20 +682,12 @@ export function SettingsApp() {
   const resolvedPreviewFont = resolveFontFamily(fontFamilyVal);
   const previewTranslated = mockPreviewTranslate(previewInput);
   const previewInputWidth = previewBoxWidth === "narrow" ? 320 : 480;
-  const estPreviewPx = Math.max(
-    260,
-    Math.min(
-      config.syncInputWidth ? previewInputWidth : 440,
-      Math.ceil(previewTranslated.length * (fontSizeVal * 0.64) + 104)
-    )
-  );
-  const previewOverlayWidth = `${estPreviewPx}px`;
 
-  const navItems: { id: NavTab; label: string; desc: string }[] = [
-    { id: "providers", label: "翻译引擎", desc: "管理 DeepL / 腾讯翻译 / AI 兼容接口与本地加密凭据" },
-    { id: "general", label: "通用与语种", desc: "配置自启策略、双向互译规则、字数上限与全局快捷键" },
-    { id: "appearance", label: "外观与主题", desc: "独立控制设置窗口主题，以及悬浮条配色、透明度与字体排版" },
-    { id: "privacy", label: "隐私与范围", desc: "通过黑/白名单管理监听进程，系统密码框自动硬件级静默" },
+  const navItems: { id: NavTab; label: string }[] = [
+    { id: "providers", label: "翻译引擎" },
+    { id: "general", label: "通用与语种" },
+    { id: "appearance", label: "外观与主题" },
+    { id: "privacy", label: "隐私与范围" },
   ];
 
   const activeNavMeta = navItems.find((n) => n.id === tab) ?? navItems[0];
@@ -708,13 +700,13 @@ export function SettingsApp() {
     {
       id: "deepl",
       label: "DeepL",
-      desc: "译文自然精准 · 支持 :fx 免费密钥",
+      desc: "Free / Pro",
       configured: secrets.hasDeeplKey,
     },
     {
       id: "tencent",
       label: "腾讯翻译",
-      desc: "国内直连低延迟 · 稳定可靠",
+      desc: "腾讯云 TMT",
       configured: secrets.hasTencentId && secrets.hasTencentKey,
     },
     {
@@ -729,8 +721,6 @@ export function SettingsApp() {
   ];
   const activeProviderLabel =
     providerMeta.find((p) => p.id === config.activeProvider)?.label ?? "DeepL";
-  const selectedProviderMeta =
-    providerMeta.find((p) => p.id === selectedProvider) ?? providerMeta[0];
 
   return (
     <div
@@ -998,9 +988,6 @@ export function SettingsApp() {
             <h1 className="font-semibold text-[15px] leading-tight">
               {activeNavMeta.label}
             </h1>
-            <p className="text-[11px] mt-0.5 truncate" style={{ color: c.muted }}>
-              {activeNavMeta.desc}
-            </p>
           </div>
           <div className="flex items-center gap-3 shrink-0">
             {toast && (
@@ -1031,31 +1018,22 @@ export function SettingsApp() {
                 : "max-w-2xl mx-auto space-y-3.5"
             }
           >
-            {isMac && permissions && (!permissions.accessibilityGranted || permissions.inputMonitoringGranted === false) && (
+            {isMac && permissions && !permissions.accessibilityGranted && (
               <aside
                 aria-label="macOS 权限"
                 className="p-3 rounded-[9px] flex items-center justify-between gap-3"
                 style={{ background: c.subtleBg, color: c.text }}
               >
-                <div>
-                  <div className="text-xs font-medium">
-                    {permissions.accessibilityGranted ? "需要输入监控权限" : "需要辅助功能权限"}
-                  </div>
-                  <p className="text-[11px] mt-1" style={{ color: c.muted }}>
-                    {permissions.accessibilityGranted
-                      ? "点击「前往勾选授权」后，在「输入监控」列表中打开 EchoType 开关并确认即可。"
-                      : permissions.message}
-                  </p>
-                </div>
+                <span className="text-xs font-medium">
+                  需要授权辅助功能
+                </span>
                 <button
                   type="button"
                   className="shrink-0 px-2.5 py-1.5 rounded-md text-xs cursor-pointer"
                   style={{ background: c.btnBg, color: c.btnText }}
-                  onClick={() => void ipc.openMacPermissions(
-                    permissions.accessibilityGranted ? "inputMonitoring" : "accessibility"
-                  ).catch((error) => setToast(String(error)))}
+                  onClick={() => void ipc.openMacPermissions().catch((error) => setToast(String(error)))}
                 >
-                  前往勾选授权
+                  打开系统设置
                 </button>
               </aside>
             )}
@@ -1118,7 +1096,7 @@ export function SettingsApp() {
                                 color: p.configured ? c.successText : c.muted,
                               }}
                             >
-                              {p.configured ? "已就绪" : "待配置"}
+                              {p.configured ? "已配置" : "待配置"}
                             </span>
                           )}
                         </div>
@@ -1137,7 +1115,7 @@ export function SettingsApp() {
                   <SectionCard c={c}>
                     <FlatSecretRow
                       label="Auth Key"
-                      hint={`加密存于${isMac ? " macOS 钥匙串" : " Windows 凭据管理器"}（末尾带 :fx 自动使用免费接口）`}
+                      hint=":fx 密钥自动使用免费接口"
                       hasSaved={secrets.hasDeeplKey}
                       value={deeplKeyInput}
                       placeholder="输入 DeepL Auth Key"
@@ -1206,7 +1184,6 @@ export function SettingsApp() {
                   <SectionCard c={c}>
                     <FlatSecretRow
                       label="SecretId"
-                      hint="腾讯云访问密钥 ID"
                       hasSaved={secrets.hasTencentId}
                       value={tencentIdInput}
                       placeholder="输入腾讯云 SecretId"
@@ -1225,7 +1202,6 @@ export function SettingsApp() {
                     />
                     <FlatSecretRow
                       label="SecretKey"
-                      hint="腾讯云访问密钥 Key"
                       hasSaved={secrets.hasTencentKey}
                       value={tencentKeyInput}
                       placeholder="输入腾讯云 SecretKey"
@@ -1516,7 +1492,6 @@ export function SettingsApp() {
                 <SectionCard title="启动与语种" c={c}>
                   <FlatRow
                     label="开机自启"
-                    hint="登录系统后自动静默启动至系统托盘"
                     c={c}
                   >
                     <FlatSwitch
@@ -1527,7 +1502,6 @@ export function SettingsApp() {
                   </FlatRow>
                   <FlatRow
                     label="默认目标语种"
-                    hint="点击左侧栏或悬浮条语种缩写可快速切换"
                     c={c}
                   >
                     <select
@@ -1594,7 +1568,7 @@ export function SettingsApp() {
                 <SectionCard title="触发与字数限制" c={c}>
                   <FlatRow
                     label="回声模式"
-                    hint={`开启后每次输入自动实时翻译；关闭后按 ${(config.acceptShortcut || "Alt+Enter").split("+").map(shortcutLabel).join("+")} 触发翻译，出译文后再按一次替换`}
+                    hint="输入时自动翻译"
                     c={c}
                   >
                     <FlatSwitch
@@ -1607,7 +1581,7 @@ export function SettingsApp() {
                   </FlatRow>
                   <FlatRow
                     label="翻译字数限制"
-                    hint="实时预览交给 API 的最大字符数（上限 1000）；超出截断时替换会自动翻译全文（超过 10000 字不支持替换）"
+                    hint="预览最多 1000 字，全文替换最多 10000 字"
                     c={c}
                   >
                     <input
@@ -1666,10 +1640,10 @@ export function SettingsApp() {
                   </FlatRow>
                 </SectionCard>
 
-                <SectionCard title="全局快捷键（点击按键框即可录入组合键）" c={c}>
+                <SectionCard title="全局快捷键" c={c}>
                   <FlatRow
                     label="翻译 / 替换快捷键"
-                    hint="有译文时直接替换；无译文时触发翻译（不支持 UIA 的自绘输入框自动剪贴板取词）"
+                    hint="按一次翻译，再按一次替换"
                     c={c}
                   >
                     <ShortcutRecorder
@@ -1691,7 +1665,6 @@ export function SettingsApp() {
                   </FlatRow>
                   <FlatRow
                     label="全局暂停 / 恢复"
-                    hint="一键开启或暂停实时翻译监听"
                     c={c}
                   >
                     <ShortcutRecorder
@@ -1713,7 +1686,11 @@ export function SettingsApp() {
                   </FlatRow>
                   <FlatRow
                     label="划词翻译触发方式"
-                    hint="选中任意文字后触发只读翻译浮窗（支持滚轮浏览、一键复制，绝不替换原文）"
+                    hint={
+                      config.selectionTriggerMode === "shortcut" || config.selectionTriggerMode === "off"
+                        ? undefined
+                        : "单独按下并松开 Ctrl 时触发"
+                    }
                     c={c}
                   >
                     <div
@@ -1757,7 +1734,6 @@ export function SettingsApp() {
                   {config.selectionTriggerMode === "shortcut" && (
                     <FlatRow
                       label="划词翻译快捷键"
-                      hint="选中任意文本后按下该组合键触发划词翻译"
                       c={c}
                     >
                       <ShortcutRecorder
@@ -1778,7 +1754,6 @@ export function SettingsApp() {
                   )}
                   <FlatRow
                     label="版本与更新"
-                    hint="通过 GitHub Releases 检查并下载最新版本安装包"
                     last
                     c={c}
                   >
@@ -2001,61 +1976,41 @@ export function SettingsApp() {
                     </div>
                   </div>
 
-                  <div className="py-2 grid grid-cols-2 gap-x-5 items-center">
-                    <div className="flex items-center justify-between gap-2 min-w-0">
-                      <span
-                        className="text-xs font-medium shrink-0"
-                        title="自动读取焦点输入框宽度并对齐（300px–860px）"
-                      >
-                        宽度跟随输入框
-                      </span>
-                      <FlatSwitch
-                        checked={config.syncInputWidth}
-                        c={c}
-                        onToggle={() =>
-                          void patchAndSaveConfig({
-                            syncInputWidth: !config.syncInputWidth,
-                          })
-                        }
-                      />
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2 min-w-0">
-                      <span
-                        className="text-xs font-medium shrink-0"
-                        title="默认 4 行，超出后自动滚动展示末尾最新译文"
-                      >
-                        最多显示行数
-                      </span>
-                      <div
-                        className="inline-flex rounded-md p-0.5 shrink-0"
-                        style={{
-                          background: c.subtleBg,
-                          border: `1px solid ${c.border}`,
-                        }}
-                      >
-                        {[1, 2, 3, 4, 5].map((n) => {
-                          const act = maxLinesVal === n;
-                          return (
-                            <button
-                              key={n}
-                              type="button"
-                              title={`最多显示 ${n} 行`}
-                              onClick={() =>
-                                void patchAndSaveConfig({ overlayMaxLines: n })
-                              }
-                              className="px-2 py-0.5 rounded text-[11px] cursor-pointer transition-colors"
-                              style={{
-                                background: act ? c.activeNavBg : "transparent",
-                                color: act ? c.activeNavText : c.muted,
-                                fontWeight: act ? 500 : 400,
-                              }}
-                            >
-                              {n}
-                            </button>
-                          );
-                        })}
-                      </div>
+                  <div className="py-2 flex items-center justify-between gap-2 min-w-0">
+                    <span
+                      className="text-xs font-medium shrink-0"
+                      title="默认 4 行，超出后自动滚动展示末尾最新译文"
+                    >
+                      最多显示行数
+                    </span>
+                    <div
+                      className="inline-flex rounded-md p-0.5 shrink-0"
+                      style={{
+                        background: c.subtleBg,
+                        border: `1px solid ${c.border}`,
+                      }}
+                    >
+                      {[1, 2, 3, 4, 5].map((n) => {
+                        const act = maxLinesVal === n;
+                        return (
+                          <button
+                            key={n}
+                            type="button"
+                            title={`最多显示 ${n} 行`}
+                            onClick={() =>
+                              void patchAndSaveConfig({ overlayMaxLines: n })
+                            }
+                            className="px-2 py-0.5 rounded text-[11px] cursor-pointer transition-colors"
+                            style={{
+                              background: act ? c.activeNavBg : "transparent",
+                              color: act ? c.activeNavText : c.muted,
+                              fontWeight: act ? 500 : 400,
+                            }}
+                          >
+                            {n}
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 </SectionCard>
@@ -2064,7 +2019,7 @@ export function SettingsApp() {
                 <div>
                   <div className="mb-1.5 flex items-center justify-between">
                     <span className="text-xs font-medium">
-                      悬浮条主题配色（点击即时生效）
+                      悬浮条配色
                     </span>
                     <span className="text-[11px]" style={{ color: c.muted }}>
                       当前：{overlayTheme.name}
@@ -2133,7 +2088,7 @@ export function SettingsApp() {
                 {/* Interactive Preview Sandbox */}
                 <div className="space-y-1.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-medium">实时效果预览沙盒</span>
+                    <span className="text-xs font-medium">悬浮条预览</span>
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
@@ -2239,11 +2194,15 @@ export function SettingsApp() {
                   >
                     <div
                       className="min-h-[34px] flex items-end transition-all duration-150"
-                      style={{ width: previewOverlayWidth, maxWidth: "100%" }}
+                      style={{
+                        width: "fit-content",
+                        minWidth: "min(100%, 140px)",
+                        maxWidth: `min(100%, ${previewInputWidth}px)`,
+                      }}
                     >
                       {!previewApplied && previewInput.trim().length >= 2 ? (
                         <div
-                          className={`relative w-full flex justify-between gap-1.5 pl-2 pr-1.5 overflow-hidden transition-opacity group hover:!opacity-100 ${
+                          className={`relative flex-1 min-w-0 flex justify-between gap-1.5 pl-2 pr-1.5 overflow-hidden transition-opacity group hover:!opacity-100 ${
                             maxLinesVal > 1
                               ? "items-start py-1.5"
                               : "items-center py-1"
@@ -2365,7 +2324,7 @@ export function SettingsApp() {
 
             {tab === "privacy" && (
               <SectionCard c={c}>
-                <FlatRow label="生效范围模式" c={c}>
+                <FlatRow label="边写边译范围" c={c}>
                   <div
                     className="inline-flex rounded-md p-0.5"
                     style={{
@@ -2450,7 +2409,7 @@ export function SettingsApp() {
                   />
                 </div>
                 <div className="py-3 text-[11px]" style={{ color: c.muted }}>
-                  系统密码框自动硬件级静默 · 仅直连所选翻译服务 · 密钥加密保存于系统凭据管理器
+                  系统密码框自动硬件级静默 · 仅直连所选翻译服务 · {isMac ? "密钥存于本机私有文件" : "密钥存于系统凭据管理器"}
                 </div>
               </SectionCard>
             )}
@@ -2470,7 +2429,6 @@ export function SettingsApp() {
                 testing={testingProvider === selectedProvider}
                 applying={applyingProvider}
                 isCurrentActive={config.activeProvider === selectedProvider}
-                providerLabel={selectedProviderMeta.label}
                 result={testResults[selectedProvider]}
                 c={c}
                 onTest={() => void handleTestConnection(selectedProvider)}
@@ -3663,7 +3621,6 @@ function TestRow({
   testing,
   applying,
   isCurrentActive,
-  providerLabel,
   result,
   c,
   onTest,
@@ -3672,7 +3629,6 @@ function TestRow({
   testing: boolean;
   applying: boolean;
   isCurrentActive: boolean;
-  providerLabel: string;
   result?: TestConnectionResult;
   c: GuiPalette;
   onTest: () => void;
@@ -3680,12 +3636,7 @@ function TestRow({
 }) {
   return (
     <div className="py-2.5 space-y-1.5">
-      <div className="flex items-center justify-between gap-3">
-        <span className="text-xs" style={{ color: c.muted }}>
-          {isCurrentActive
-            ? `当前正在使用「${providerLabel}」`
-            : `点击右侧「应用」将「${providerLabel}」设为当前渠道`}
-        </span>
+      <div className="flex justify-end">
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
@@ -3719,7 +3670,7 @@ function TestRow({
                   }
             }
           >
-            {isCurrentActive ? "当前使用中" : applying ? "应用中…" : "应用"}
+            {isCurrentActive ? "使用中" : applying ? "应用中…" : "应用"}
           </button>
         </div>
       </div>

@@ -25,8 +25,8 @@ struct NativeOverlay {
     lines: u32,
     size: u32,
     anchor: NativeRect,
+    input_width: i32,
     pinned: bool,
-    sync_width: bool,
     read_only: bool,
     echo_mode: bool,
 }
@@ -97,7 +97,7 @@ pub fn render(state: OverlayRenderState) {
     );
     let (pinned, anchor) = match state.placement {
         OverlayPlacement::Anchor(rect) => (false, rect.map(Into::into).unwrap_or_default()),
-        OverlayPlacement::Pinned(x, y) => (
+        OverlayPlacement::Pinned(x, y, _) => (
             true,
             NativeRect {
                 x,
@@ -127,8 +127,12 @@ pub fn render(state: OverlayRenderState) {
         lines: state.max_lines.into(),
         size: state.font_size.into(),
         anchor,
+        input_width: if state.read_only {
+            0
+        } else {
+            state.placement.anchor().map_or(0, |rect| rect.width)
+        },
         pinned,
-        sync_width: state.sync_input_width,
         read_only: state.read_only,
         echo_mode: state.echo_mode,
     };

@@ -1,10 +1,23 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
+#import <os/log.h>
+#import <IOKit/hidsystem/IOLLEvent.h>
 #import <limits.h>
+#include <stdatomic.h>
 #include "macos_native.h"
 
 static const int64_t SyntheticEvent = 0x4543484f;
+static _Atomic uint64_t input_generation;
+static bool held_keys[128];
+
+static bool still_focused(pid_t pid, id focused);
+
+static bool selection_is_current(pid_t pid, id focus, uint64_t generation) {
+    return atomic_load_explicit(&input_generation, memory_order_relaxed) == generation
+        && still_focused(pid, focus)
+        && atomic_load_explicit(&input_generation, memory_order_relaxed) == generation;
+}
 
 static id attribute(AXUIElementRef element, CFStringRef name) {
     if (!element) return nil;
@@ -37,17 +50,60 @@ static bool ax_value(id object, AXValueType type, void *out) {
         && AXValueGetValue((AXValueRef)ref, type, out);
 }
 
-static EchoRect bounds(AXUIElementRef element) {
-    CGPoint point;
-    CGSize size;
-    if (!ax_value(attribute(element, kAXPositionAttribute), kAXValueCGPointType, &point)
-        || !ax_value(attribute(element, kAXSizeAttribute), kAXValueCGSizeType, &size)
-        || !isfinite(point.x) || !isfinite(point.y) || !isfinite(size.width) || !isfinite(size.height)
+static EchoRect screen_rect(CGRect rect) {
+    CGPoint point = rect.origin;
+    CGSize size = rect.size;
+    if (!isfinite(point.x) || !isfinite(point.y) || !isfinite(size.width) || !isfinite(size.height)
         || fabs(point.x) > INT_MAX || fabs(point.y) > INT_MAX
         || size.width < 1 || size.height < 1 || size.width > INT_MAX || size.height > INT_MAX) {
         return (EchoRect){0};
     }
     return (EchoRect){lround(point.x), lround(point.y), lround(size.width), lround(size.height)};
+}
+
+static EchoRect bounds(AXUIElementRef element) {
+    CGPoint point;
+    CGSize size;
+    if (!ax_value(attribute(element, kAXPositionAttribute), kAXValueCGPointType, &point)
+        || !ax_value(attribute(element, kAXSizeAttribute), kAXValueCGSizeType, &size)) {
+        return (EchoRect){0};
+    }
+    return screen_rect((CGRect){point, size});
+}
+
+static EchoRect bounds_for_selection(AXUIElementRef element, id range, CFStringRef name) {
+    if (!range) return (EchoRect){0};
+    CFTypeRef value = NULL;
+    AXError result = AXUIElementCopyParameterizedAttributeValue(element, name,
+        (__bridge CFTypeRef)range, &value);
+    id bounds = CFBridgingRelease(value);
+    CGRect rect;
+    if (result != kAXErrorSuccess || !ax_value(bounds, kAXValueCGRectType, &rect)) {
+        return (EchoRect){0};
+    }
+    EchoRect anchor = screen_rect(rect);
+    if (!anchor.width) return anchor;
+    NSArray<NSScreen *> *screens = NSScreen.screens;
+    CGFloat top = NSMaxY(screens.firstObject.frame);
+    NSRect selection = NSMakeRect(rect.origin.x, top - CGRectGetMaxY(rect), rect.size.width, rect.size.height);
+    for (NSScreen *screen in screens) {
+        if (NSIntersectsRect(screen.frame, selection)) return anchor;
+    }
+    return (EchoRect){0};
+}
+
+static EchoRect selection_bounds(AXUIElementRef element) {
+    id range = attribute(element, kAXSelectedTextRangeAttribute);
+    CFRange numeric_range;
+    if (ax_value(range, kAXValueCFRangeType, &numeric_range)
+        && numeric_range.location >= 0 && numeric_range.length > 0) {
+        EchoRect rect = bounds_for_selection(element, range, kAXBoundsForRangeParameterizedAttribute);
+        if (rect.width > 0) return rect;
+    }
+
+    // Web content can expose a selection as text markers instead of character offsets.
+    return bounds_for_selection(element, attribute(element, CFSTR("AXSelectedTextMarkerRange")),
+        CFSTR("AXBoundsForTextMarkerRange"));
 }
 
 static id focused_element(pid_t pid) {
@@ -94,6 +150,27 @@ static bool text_control(AXUIElementRef element) {
     }
     return [attribute(element, CFSTR("AXEditable")) isEqual:@YES]
         || (settable(element, kAXValueAttribute) && settable(element, kAXSelectedTextRangeAttribute));
+}
+
+// Some Chromium contenteditable fields expose text via the range API only.
+static NSString *editor_text(AXUIElementRef editor) {
+    if (!editor) return nil;
+    id raw = attribute(editor, kAXValueAttribute);
+    NSString *value = [raw isKindOfClass:NSAttributedString.class] ? [raw string]
+        : [raw isKindOfClass:NSString.class] ? raw : nil;
+    if (value.length) return value;
+
+    NSNumber *count = attribute(editor, kAXNumberOfCharactersAttribute);
+    if (![count isKindOfClass:NSNumber.class] || count.integerValue <= 0) return value;
+    CFRange range = CFRangeMake(0, count.integerValue);
+    AXValueRef parameter = AXValueCreate(kAXValueCFRangeType, &range);
+    if (!parameter) return value;
+    CFTypeRef result = NULL;
+    AXError error = AXUIElementCopyParameterizedAttributeValue(editor,
+        kAXStringForRangeParameterizedAttribute, parameter, &result);
+    CFRelease(parameter);
+    id text = CFBridgingRelease(result);
+    return error == kAXErrorSuccess && [text isKindOfClass:NSString.class] ? text : value;
 }
 
 static id editable_node(NSArray *chain) {
@@ -156,7 +233,7 @@ static NSArray<NSPasteboardItem *> *snapshot(NSPasteboard *board) {
     return items;
 }
 
-static NSString *clipboard_edit(pid_t pid, id focus, NSString *translation, bool select_all) {
+static NSString *clipboard_edit(pid_t pid, id focus, NSString *translation, bool select_all, uint64_t generation) {
     if (!CGPreflightPostEventAccess()) return nil;
     NSPasteboard *board = NSPasteboard.generalPasteboard;
     NSInteger original = board.changeCount;
@@ -166,8 +243,7 @@ static NSString *clipboard_edit(pid_t pid, id focus, NSString *translation, bool
         if (!still_focused(pid, focus) || !post_command(pid, kVK_ANSI_A)) return nil;
         [NSThread sleepForTimeInterval:0.055];
         if (original != board.changeCount || !still_focused(pid, focus)) return nil;
-    } else if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid
-        || IsSecureEventInputEnabled()) {
+    } else if (!selection_is_current(pid, focus, generation) || board.changeCount != original) {
         return nil;
     }
 
@@ -189,20 +265,23 @@ static NSString *clipboard_edit(pid_t pid, id focus, NSString *translation, bool
     } else if (post_command(pid, kVK_ANSI_C)) {
         for (unsigned attempt = 0; attempt < 35; ++attempt) {
             [NSThread sleepForTimeInterval:0.012];
+            if (select_all ? !still_focused(pid, focus) : !selection_is_current(pid, focus, generation)) break;
             NSInteger current = board.changeCount;
-            if (current != original) {
-                if (!select_all || still_focused(pid, focus)) {
-                    restore_if_count = current;
-                    result = [board stringForType:NSPasteboardTypeString];
-                }
-                break;
+            if (current == original) continue;
+            NSString *copied = [board stringForType:NSPasteboardTypeString];
+            if (board.changeCount == current
+                && (select_all ? still_focused(pid, focus) : selection_is_current(pid, focus, generation))) {
+                restore_if_count = current;
+                result = copied;
             }
-            if (select_all && !still_focused(pid, focus)) break;
+            break;
         }
     }
 
     // A clipboard write during the transaction belongs to the user.
-    if (restore_if_count != original && board.changeCount == restore_if_count) {
+    if (restore_if_count != original
+        && (select_all || selection_is_current(pid, focus, generation))
+        && board.changeCount == restore_if_count) {
         [board clearContents];
         if (saved.count) [board writeObjects:saved];
     }
@@ -211,21 +290,6 @@ static NSString *clipboard_edit(pid_t pid, id focus, NSString *translation, bool
 
 bool echo_ax_trusted(void) {
     return AXIsProcessTrusted();
-}
-
-bool echo_request_accessibility(void) {
-    @autoreleasepool {
-        NSDictionary *options = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
-        return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
-    }
-}
-
-bool echo_input_monitoring(void) {
-    return CGPreflightListenEventAccess();
-}
-
-void echo_request_input_monitoring(void) {
-    CGRequestListenEventAccess();
 }
 
 bool echo_system_dark(void) {
@@ -260,10 +324,10 @@ bool echo_read_input(EchoInput *out, bool copy) {
         NSString *placeholder = nil;
         if (pid != getpid() && !out->secure && !IsSecureEventInputEnabled()) {
             if (copy) {
-                if (can_use_clipboard(focus, editor)) text = clipboard_edit(pid, focus, nil, true);
+                if (can_use_clipboard(focus, editor)) text = clipboard_edit(pid, focus, nil, true, 0);
                 if (!text.length) return false;
             } else {
-                text = string_attribute(ax_element(editor), kAXValueAttribute);
+                text = editor_text(ax_element(editor));
                 placeholder = string_attribute(ax_element(editor), kAXPlaceholderValueAttribute);
                 if (placeholder.length && [text isEqualToString:placeholder]) text = @"";
             }
@@ -279,6 +343,8 @@ bool echo_read_input(EchoInput *out, bool copy) {
 bool echo_read_selection(EchoInput *out) {
     @autoreleasepool {
         if (!AXIsProcessTrusted() || IsSecureEventInputEnabled()) return false;
+        NSPoint mouse = NSEvent.mouseLocation;
+        uint64_t generation = atomic_load_explicit(&input_generation, memory_order_relaxed);
         NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
         pid_t pid = app.processIdentifier;
         if (pid <= 0 || pid == getpid()) return false;
@@ -288,24 +354,32 @@ bool echo_read_selection(EchoInput *out) {
 
         NSString *app_id = app.bundleIdentifier ?: app.localizedName ?: @"";
         NSString *text = nil;
+        id selection_node = nil;
         for (id node in chain) {
             NSString *selected = string_attribute(ax_element(node), kAXSelectedTextAttribute);
             if (selected.length) {
                 text = selected;
+                selection_node = node;
                 break;
             }
         }
         if (!text.length) {
-            text = clipboard_edit(pid, focus, nil, false);
+            text = clipboard_edit(pid, focus, nil, false, generation);
         }
         NSString *cleaned = clean_text(text);
-        if (!cleaned || ![cleaned stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) {
+        if (![cleaned stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) {
             return false;
         }
 
+        EchoRect anchor = selection_node ? selection_bounds(ax_element(selection_node)) : (EchoRect){0};
+        for (id node in chain) {
+            if (anchor.width > 0) break;
+            if (node != selection_node) anchor = selection_bounds(ax_element(node));
+        }
+        if (!selection_is_current(pid, focus, generation)) return false;
+
         CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame);
-        NSPoint mouse = NSEvent.mouseLocation;
-        out->rect = (EchoRect){lround(mouse.x - 160), lround(top - mouse.y - 22), 320, 30};
+        out->rect = anchor.width > 0 ? anchor : (EchoRect){lround(mouse.x), lround(top - mouse.y), 1, 1};
         out->secure = false;
         out->editable = false;
         out->app_id = strdup(app_id.UTF8String);
@@ -348,7 +422,7 @@ bool echo_replace_input(const uint8_t *text, size_t length,
         NSString *translation = [[NSString alloc] initWithBytes:text length:length
             encoding:NSUTF8StringEncoding];
         if (!translation || !still_focused(pid, focus)) return false;
-        NSString *value = string_attribute(element, kAXValueAttribute);
+        NSString *value = editor_text(element);
         NSString *original = expected ? [[NSString alloc] initWithBytes:expected
             length:expected_length encoding:NSUTF8StringEncoding] : nil;
         if (original && value && ![clean_text(value) isEqualToString:original]) return false;
@@ -359,15 +433,16 @@ bool echo_replace_input(const uint8_t *text, size_t length,
         }
         if (!can_use_clipboard(focus, editor)) return false;
         if (original && !value) {
-            NSString *copied = clipboard_edit(pid, focus, nil, true);
+            NSString *copied = clipboard_edit(pid, focus, nil, true, 0);
             if (![clean_text(copied) isEqualToString:original]) return false;
         }
-        return clipboard_edit(pid, focus, translation, true) != nil;
+        return clipboard_edit(pid, focus, translation, true, 0) != nil;
     }
 }
 
 @interface EchoWatcher : NSObject
 @property(nonatomic) EchoSignalCallback signal;
+@property(nonatomic) EchoCtrlCallback control;
 @property(nonatomic) AXObserverRef observer;
 @property(nonatomic) AXUIElementRef application;
 @property(nonatomic) CFMachPortRef tap;
@@ -378,15 +453,12 @@ bool echo_replace_input(const uint8_t *text, size_t length,
 @property(nonatomic) bool marked_supported;
 @property(nonatomic) bool secure;
 @property(nonatomic) bool trusted;
-@property(nonatomic) bool ctrl_down;
-@property(nonatomic) bool ctrl_dirty;
-@property(nonatomic) NSTimeInterval ctrl_down_at;
+@property(nonatomic, copy) NSString *renderer_app_id;
 @property(nonatomic) NSUInteger ime_generation;
 - (void)refreshApplication;
 - (void)refreshFocus;
 - (void)textChanged:(enum EchoSignal)signal;
 - (void)keyboard:(CGKeyCode)key flags:(CGEventFlags)flags;
-- (void)flagsChanged:(CGEventFlags)flags;
 - (void)endComposition;
 @end
 
@@ -429,30 +501,59 @@ static void ax_notification(AXObserverRef observer, AXUIElementRef element, CFSt
     }
 }
 
+static uint8_t control_mask(CGEventFlags flags) {
+    if (!(flags & kCGEventFlagMaskControl)) return 0;
+    uint8_t sides = ((flags & NX_DEVICELCTLKEYMASK) ? 1 : 0) | ((flags & NX_DEVICERCTLKEYMASK) ? 2 : 0);
+    return sides ?: 1;
+}
+
 static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *data) {
     (void)proxy;
     EchoWatcher *watch = (__bridge EchoWatcher *)data;
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        watch.control(0, true, 0);
+        memset(held_keys, 0, sizeof(held_keys));
+        atomic_fetch_add_explicit(&input_generation, 1, memory_order_relaxed);
         if (watch.tap) CGEventTapEnable(watch.tap, true);
         return event;
     }
-    if (type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventScrollWheel) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (watch.ctrl_down) watch.ctrl_dirty = true;
-        });
-        if (type != kCGEventScrollWheel) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-                [watch refreshFocus];
-            });
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == SyntheticEvent) return event;
+
+    bool key_event = type == kCGEventKeyDown || type == kCGEventKeyUp;
+    bool mouse_press = type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventOtherMouseDown;
+    CGKeyCode key = key_event || type == kCGEventFlagsChanged
+        ? (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) : 0;
+    CGEventFlags flags = CGEventGetFlags(event);
+    uint8_t control = control_mask(flags);
+    bool ctrl_event = type == kCGEventFlagsChanged && (key == kVK_Control || key == kVK_RightControl);
+    bool secure = IsSecureEventInputEnabled();
+    if (key_event && key < sizeof(held_keys) / sizeof(held_keys[0])) {
+        held_keys[key] = type == kCGEventKeyDown;
+    }
+    bool other_input = !ctrl_event || secure || !watch.trusted || watch.pid == getpid()
+        || (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift
+            | kCGEventFlagMaskSecondaryFn));
+    if (ctrl_event && control && !other_input) {
+        for (size_t i = 0; i < sizeof(held_keys) / sizeof(held_keys[0]); ++i) {
+            if (held_keys[i]) {
+                other_input = true;
+                break;
+            }
         }
-    } else if (type == kCGEventFlagsChanged && !IsSecureEventInputEnabled()
-        && CGEventGetIntegerValueField(event, kCGEventSourceUserData) != SyntheticEvent) {
-        CGEventFlags flags = CGEventGetFlags(event);
-        dispatch_async(dispatch_get_main_queue(), ^{ [watch flagsChanged:flags]; });
-    } else if (type == kCGEventKeyDown && !IsSecureEventInputEnabled()
-        && CGEventGetIntegerValueField(event, kCGEventSourceUserData) != SyntheticEvent) {
-        CGKeyCode key = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-        CGEventFlags flags = CGEventGetFlags(event);
+        for (CGMouseButton button = 0; button < 5 && !other_input; ++button) {
+            other_input = CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, button);
+        }
+    }
+    if (type == kCGEventKeyDown || mouse_press || type == kCGEventScrollWheel || (ctrl_event && control)) {
+        atomic_fetch_add_explicit(&input_generation, 1, memory_order_relaxed);
+    }
+    watch.control(control, other_input, CGEventGetTimestamp(event) / NSEC_PER_MSEC);
+
+    if (mouse_press) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            [watch refreshFocus];
+        });
+    } else if (type == kCGEventKeyDown && !secure) {
         dispatch_async(dispatch_get_main_queue(), ^{ [watch keyboard:key flags:flags]; });
     }
     return event;
@@ -478,8 +579,15 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
 
 - (void)refreshApplication {
     bool trusted = AXIsProcessTrusted();
-    pid_t pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
-    if (_pid == pid && _trusted == trusted) return;
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    pid_t pid = front.processIdentifier;
+    if (_pid == pid && _trusted == trusted) {
+        // Renderer accessibility can become available after activation, without a focus event.
+        if (_renderer_app_id && !_editor && trusted) [self refreshFocus];
+        return;
+    }
+    _control(0, true, 0);
+    atomic_fetch_add_explicit(&input_generation, 1, memory_order_relaxed);
     [self endComposition];
     if (_observer) {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(_observer), kCFRunLoopCommonModes);
@@ -495,9 +603,26 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
     _secure = false;
     _trusted = trusted;
     _pid = pid;
+    _renderer_app_id = nil;
     if (trusted && pid > 0 && pid != getpid()) {
         _application = AXUIElementCreateApplication(pid);
         AXUIElementSetMessagingTimeout(_application, 0.15f);
+        if ([front.bundleIdentifier isEqualToString:@"com.openai.codex"] ||
+            [front.bundleIdentifier isEqualToString:@"com.google.antigravity"]) {
+            _renderer_app_id = front.bundleIdentifier;
+            // Chromium can enable its basic accessibility tree when an assistive app reads the role.
+            attribute(_application, kAXRoleAttribute);
+            AXError manual = AXUIElementSetAttributeValue(_application, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+            if (manual == kAXErrorSuccess) {
+                os_log_debug(OS_LOG_DEFAULT, "EchoType renderer accessibility: %{public}@ manual=%d",
+                    _renderer_app_id, (int)manual);
+            } else {
+                AXError enhanced = AXUIElementSetAttributeValue(_application,
+                    CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+                os_log_debug(OS_LOG_DEFAULT, "EchoType renderer accessibility: %{public}@ manual=%d enhanced=%d",
+                    _renderer_app_id, (int)manual, (int)enhanced);
+            }
+        }
         if (AXObserverCreate(pid, ax_notification, &_observer) == kAXErrorSuccess) {
             [self observe:_application notification:kAXFocusedUIElementChangedNotification];
             [self observe:_application notification:kAXFocusedWindowChangedNotification];
@@ -519,6 +644,10 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
     _secure = secure_chain(chain);
     _marked_supported = false;
     _editor = _secure ? nil : editable_node(chain);
+    if (_renderer_app_id) {
+        os_log_debug(OS_LOG_DEFAULT, "EchoType renderer focus: %{public}@ role=%{public}@ editor=%d",
+            _renderer_app_id, string_attribute(ax_element(focus), kAXRoleAttribute) ?: @"none", _editor != nil);
+    }
     [self observeEditor:ax_element(_editor) enable:true];
     _signal(EchoFocus);
 }
@@ -548,35 +677,7 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
     _signal(signal);
 }
 
-- (void)flagsChanged:(CGEventFlags)flags {
-    if (IsSecureEventInputEnabled()) {
-        _ctrl_down = false;
-        _ctrl_dirty = false;
-        return;
-    }
-    bool ctrl = (flags & kCGEventFlagMaskControl) != 0;
-    bool other = (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift)) != 0;
-    if (ctrl) {
-        if (!_ctrl_down) {
-            _ctrl_down = true;
-            _ctrl_dirty = other;
-            _ctrl_down_at = NSProcessInfo.processInfo.systemUptime;
-        } else if (other) {
-            _ctrl_dirty = true;
-        }
-    } else if (_ctrl_down) {
-        _ctrl_down = false;
-        bool dirty = _ctrl_dirty || other;
-        _ctrl_dirty = false;
-        NSTimeInterval elapsed = NSProcessInfo.processInfo.systemUptime - _ctrl_down_at;
-        if (!dirty && elapsed <= 0.35 && _pid != getpid()) {
-            _signal(EchoCtrlTap);
-        }
-    }
-}
-
 - (void)keyboard:(CGKeyCode)key flags:(CGEventFlags)flags {
-    if (_ctrl_down) _ctrl_dirty = true;
     if (!_trusted || _pid == getpid() || _secure || IsSecureEventInputEnabled()) return;
     bool command = (flags & kCGEventFlagMaskCommand) != 0;
     bool modified = (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskControl)) != 0;
@@ -620,10 +721,13 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
 }
 
 - (void)refreshTap {
-    if (!CGPreflightListenEventAccess()) return;
+    if (!_trusted) return;
     if (!_tap) {
-        CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventFlagsChanged)
-            | CGEventMaskBit(kCGEventLeftMouseDown) | CGEventMaskBit(kCGEventRightMouseDown)
+        CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp)
+            | CGEventMaskBit(kCGEventFlagsChanged)
+            | CGEventMaskBit(kCGEventLeftMouseDown) | CGEventMaskBit(kCGEventLeftMouseUp)
+            | CGEventMaskBit(kCGEventRightMouseDown) | CGEventMaskBit(kCGEventRightMouseUp)
+            | CGEventMaskBit(kCGEventOtherMouseDown) | CGEventMaskBit(kCGEventOtherMouseUp)
             | CGEventMaskBit(kCGEventScrollWheel);
         _tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionListenOnly,
             mask, key_event, (__bridge void *)self);
@@ -637,11 +741,12 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
 
 @end
 
-void echo_watch(EchoSignalCallback callback) {
+void echo_watch(EchoSignalCallback callback, EchoCtrlCallback control) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (watcher) return;
         watcher = [EchoWatcher new];
         watcher.signal = callback;
+        watcher.control = control;
         [NSWorkspace.sharedWorkspace.notificationCenter
             addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil
             queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {

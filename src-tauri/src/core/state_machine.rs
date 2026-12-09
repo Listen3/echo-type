@@ -35,12 +35,13 @@ const DELETE_SETTLE_FOURTH_DELAY: Duration = Duration::from_millis(180);
 const ENTER_SETTLE_DELAYS_MS: &[u64] = &[50, 100, 160];
 const SELECTION_SETTLE_DELAY: Duration = Duration::from_millis(35);
 const IME_COMPOSING_MAX_AGE: Duration = Duration::from_millis(1800);
-const EMPTY_FADE_DELAY: Duration = Duration::from_millis(600);
+const EMPTY_FADE_DELAY: Duration = Duration::from_secs(2);
+const SHORT_TEXT_FADE_DELAY: Duration = Duration::from_millis(600);
 const ACTIVE_WATCH_INTERVAL: Duration = Duration::from_millis(120);
 const DEFAULT_FAST_MT_DEBOUNCE_MS: u64 = 300;
 const DEFAULT_LLM_DEBOUNCE_MS: u64 = 420;
 const IME_STANDALONE_PINYIN_GRACE_MS: u64 = 450;
-const DOUBLE_CTRL_TAP_WINDOW: Duration = Duration::from_millis(420);
+const DOUBLE_CTRL_TAP_WINDOW_MS: u64 = 420;
 const TARGET_LANG_CYCLE: &[&str] = &["en", "zh", "ja", "ko"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,7 +150,7 @@ struct MachineData {
     is_preview_mode: bool,
     is_selection_mode: bool,
     selection_capturing: bool,
-    last_ctrl_tap_at: Option<Instant>,
+    last_ctrl_tap_at: Option<u64>,
     ime_composing: bool,
     ime_last_event_at: Option<Instant>,
     ime_suppressed: bool,
@@ -192,10 +193,10 @@ impl MachineData {
                 .unwrap_or(false)
     }
 
-    fn register_ctrl_tap(&mut self, now: Instant) -> bool {
+    fn register_ctrl_tap(&mut self, now: u64) -> bool {
         let is_double = self
             .last_ctrl_tap_at
-            .map(|prev| now.saturating_duration_since(prev) <= DOUBLE_CTRL_TAP_WINDOW)
+            .map(|prev| now.saturating_sub(prev) <= DOUBLE_CTRL_TAP_WINDOW_MS)
             .unwrap_or(false);
         if is_double {
             self.last_ctrl_tap_at = None;
@@ -211,9 +212,23 @@ impl MachineData {
             return false;
         }
         self.last_translated_text.as_deref() == Some(text)
+            || self.empty_dismiss_task.is_some()
             || self.debounce_task.is_some()
             || self.in_flight_cancel.is_some()
             || self.full_replace_cancel.is_some()
+    }
+
+    fn cancel_empty_dismiss(&mut self) -> bool {
+        let Some(task) = self.empty_dismiss_task.take() else {
+            return false;
+        };
+        task.abort();
+        true
+    }
+
+    fn cancel_empty_dismiss_for_new_input(&mut self, text: &str, app_id: &str) -> bool {
+        (text != self.last_observed_text || app_id != self.last_observed_app)
+            && self.cancel_empty_dismiss()
     }
 
     fn handle_ime_change_event(&mut self, now: Instant) {
@@ -239,7 +254,7 @@ impl MachineData {
         if self.full_replace_cancel.is_some() {
             return self.full_replace_source_text.as_deref() != Some(text);
         }
-        if (self.empty_dismiss_task.is_some() || self.ime_suppressed)
+        if self.ime_suppressed
             && text == self.last_observed_text
             && app_id == self.last_observed_app
         {
@@ -442,7 +457,10 @@ impl StateMachine {
 
     async fn handle_signal(self: &Arc<Self>, signal: InputSignal) {
         match signal {
-            InputSignal::CtrlSoloTap => {
+            InputSignal::CtrlTapInterrupted => {
+                self.data.lock().await.last_ctrl_tap_at = None;
+            }
+            InputSignal::CtrlSoloTap(timestamp_ms) => {
                 let cfg = self.config_store.get();
                 if !cfg.enabled {
                     return;
@@ -450,7 +468,7 @@ impl StateMachine {
                 let should_trigger = match cfg.selection_trigger_mode {
                     SelectionTriggerMode::SingleCtrl => true,
                     SelectionTriggerMode::DoubleCtrl => {
-                        self.data.lock().await.register_ctrl_tap(Instant::now())
+                        self.data.lock().await.register_ctrl_tap(timestamp_ms)
                     }
                     SelectionTriggerMode::Shortcut | SelectionTriggerMode::Off => false,
                 };
@@ -465,6 +483,7 @@ impl StateMachine {
                 }
             }
             InputSignal::ForegroundChanged => {
+                self.data.lock().await.last_ctrl_tap_at = None;
                 let ctx_opt = self.query_context_async().await;
                 if let Some(ref ctx) = ctx_opt {
                     if is_ime_overlay_process(&ctx.app_id) {
@@ -715,7 +734,7 @@ impl StateMachine {
                     prev.abort();
                 }
                 if data.overlay_visible && !data.is_preview_mode {
-                    data.key_settle_task = Some(self.spawn_enter_settle_task());
+                    data.key_settle_task = Some(self.spawn_enter_settle_task(now));
                 } else {
                     data.key_settle_task = Some(self.spawn_settle_task(true, false, now));
                 }
@@ -804,46 +823,72 @@ impl StateMachine {
         })
     }
 
-    fn spawn_enter_settle_task(self: &Arc<Self>) -> JoinHandle<()> {
+    fn spawn_enter_settle_task(self: &Arc<Self>, pressed_at: Instant) -> JoinHandle<()> {
         let sm = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
-            let prev_text = sm.data.lock().await.last_observed_text.clone();
+            let (prev_text, prev_app) = {
+                let data = sm.data.lock().await;
+                (data.last_observed_text.clone(), data.last_observed_app.clone())
+            };
             for &delay_ms in ENTER_SETTLE_DELAYS_MS {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 if let Some(ctx) = sm.query_context_async().await {
-                    if sm.should_ignore_context(&ctx).await {
+                    if sm.should_ignore_context(&ctx).await || ctx.is_password || ctx.app_id != prev_app {
                         return;
                     }
-                    if ctx.text != prev_text {
+                    // Apps that insert a newline should continue through the normal translation path.
+                    if ctx.is_editable && ctx.capability == ReadCapability::FullText && ctx.text != prev_text {
                         sm.schedule_from_context(ctx, ScheduleOpts {
                             from_key_activity: cfg!(target_os = "macos"),
+                            triggered_at: pressed_at,
                             ..ScheduleOpts::normal()
                         }).await;
                         return;
                     }
                 }
             }
+            // Some apps submit without exposing a new AX value.
+            let mut data = sm.data.lock().await;
+            if data.last_key_activity == Some(pressed_at)
+                && data.last_observed_app == prev_app
+                && data.last_observed_text == prev_text
+            {
+                sm.schedule_empty_fade_dismiss(&mut data, EMPTY_FADE_DELAY.saturating_sub(pressed_at.elapsed()));
+            }
         })
     }
 
-    async fn schedule_empty_fade_dismiss(self: &Arc<Self>) {
-        let mut data = self.data.lock().await;
-        if !data.overlay_visible || data.is_preview_mode {
+    fn schedule_empty_fade_dismiss(self: &Arc<Self>, data: &mut MachineData, delay: Duration) {
+        if !data.overlay_visible || data.is_preview_mode || data.is_selection_mode
+            || data.empty_dismiss_task.is_some()
+        {
             return;
         }
-        if data.empty_dismiss_task.is_some() {
-            return;
+
+        // Leave the old translation visible, but retire its request and replacement.
+        data.request_seq += 1;
+        if let Some(handle) = data.debounce_task.take() {
+            handle.abort();
         }
+        data.debounce_started_at = None;
+        if let Some(cancel) = data.in_flight_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(cancel) = data.full_replace_cancel.take() {
+            cancel.cancel();
+        }
+        data.full_replace_source_text = None;
+        data.current_replacement = None;
+        data.pending_ctx = None;
+
         let sm = Arc::clone(self);
-        let handle = tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(EMPTY_FADE_DELAY).await;
-            {
-                let mut guard = sm.data.lock().await;
-                guard.empty_dismiss_task = None;
+        data.empty_dismiss_task = Some(tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let mut data = sm.data.lock().await;
+            if data.empty_dismiss_task.take().is_some() {
+                sm.dismiss_overlay(&mut data, true);
             }
-            sm.dismiss_with_fade(true).await;
-        });
-        data.empty_dismiss_task = Some(handle);
+        }));
     }
 
     async fn query_context_async(&self) -> Option<FocusedInputContext> {
@@ -900,7 +945,7 @@ impl StateMachine {
         let config = self.config_store.get();
 
         // Check cooldown, baseline hint, unchanged text, filters, and IME composition state
-        let text_shrunk = {
+        let (text_shrunk, resumed_input) = {
             let now = Instant::now();
             let mut data = self.data.lock().await;
             if data.is_selection_mode && !opts.force_immediate {
@@ -926,6 +971,26 @@ impl StateMachine {
                 }
                 return;
             }
+            if !opts.force_immediate && data.overlay_visible && !data.is_preview_mode
+                && !data.is_selection_mode && ctx.is_editable && !ctx.is_password
+                && ctx.capability == ReadCapability::FullText && ctx.app_id == data.last_observed_app
+                && config.enabled && is_app_allowed_by_scope(&ctx.app_id, &config)
+            {
+                let text = ctx.text.trim();
+                let cleared = text.is_empty() || looks_like_placeholder_hint(text)
+                    || ctx.placeholder_hint.as_deref().is_some_and(|hint| hint.trim().eq_ignore_ascii_case(text));
+                if cleared {
+                    // If the user went from one remaining character to empty, start the full hold.
+                    data.cancel_empty_dismiss_for_new_input(&ctx.text, &ctx.app_id);
+                    data.last_observed_text = ctx.text.clone();
+                    data.last_anchor_rect = ctx.input_rect;
+                    data.last_translated_text = None;
+                    self.schedule_empty_fade_dismiss(&mut data, EMPTY_FADE_DELAY);
+                    return;
+                }
+            }
+            let resumed_input = data.cancel_empty_dismiss_for_new_input(&ctx.text, &ctx.app_id);
+
             let cancelled_full_replace = data.cancel_full_replace_if_text_changed(&ctx.text);
             if cancelled_full_replace {
                 data.last_translated_text = None;
@@ -981,11 +1046,10 @@ impl StateMachine {
                 if let Some(cancel) = data.in_flight_cancel.take() {
                     cancel.cancel();
                 }
-                drop(data);
                 if should_fade {
-                    self.schedule_empty_fade_dismiss().await;
+                    self.schedule_empty_fade_dismiss(&mut data, SHORT_TEXT_FADE_DELAY);
                 } else {
-                    self.dismiss().await;
+                    self.dismiss_overlay(&mut data, false);
                 }
                 return;
             }
@@ -1016,7 +1080,7 @@ impl StateMachine {
                 }
                 return;
             }
-            shrunk
+            (shrunk, resumed_input)
         };
 
         let is_deletion = text_shrunk || opts.from_delete;
@@ -1026,37 +1090,30 @@ impl StateMachine {
                 if reason == "too_short" && ctx.text.trim().chars().count() == 1 {
                     self.router.warmup_connection_async(&config, &self.secrets);
                 }
-                let should_fade_empty = {
-                    let mut data = self.data.lock().await;
-                    if let Some(handle) = data.debounce_task.take() {
-                        handle.abort();
-                        data.debounce_started_at = None;
-                    }
-                    if let Some(cancel) = data.in_flight_cancel.take() {
-                        cancel.cancel();
-                    }
-                    data.ime_composing = false;
-                    data.ime_last_event_at = None;
-                    data.ime_suppressed = false;
-                    data.last_observed_app = ctx.app_id.clone();
-                    data.last_observed_text = ctx.text.clone();
-                    data.last_translated_text = None;
-                    data.last_anchor_rect = ctx.input_rect;
-                    matches!(reason, "too_short" | "placeholder_hint")
-                        && data.overlay_visible
-                        && !data.is_preview_mode
-                };
-                if should_fade_empty {
-                    self.schedule_empty_fade_dismiss().await;
-                } else if matches!(
+                let mut data = self.data.lock().await;
+                if let Some(handle) = data.debounce_task.take() {
+                    handle.abort();
+                    data.debounce_started_at = None;
+                }
+                if let Some(cancel) = data.in_flight_cancel.take() {
+                    cancel.cancel();
+                }
+                data.ime_composing = false;
+                data.ime_last_event_at = None;
+                data.ime_suppressed = false;
+                data.last_observed_app = ctx.app_id.clone();
+                data.last_observed_text = ctx.text.clone();
+                data.last_translated_text = None;
+                data.last_anchor_rect = ctx.input_rect;
+                if matches!(reason, "too_short" | "placeholder_hint")
+                    && data.overlay_visible && !data.is_preview_mode
+                {
+                    self.schedule_empty_fade_dismiss(&mut data, SHORT_TEXT_FADE_DELAY);
+                } else if resumed_input || matches!(
                     reason,
-                    "paused"
-                        | "password_field"
-                        | "placeholder_hint"
-                        | "too_short"
-                        | "no_linguistic_chars"
+                    "paused" | "password_field" | "placeholder_hint" | "too_short" | "no_linguistic_chars"
                 ) {
-                    self.dismiss().await;
+                    self.dismiss_overlay(&mut data, false);
                 }
                 return;
             }
@@ -1066,9 +1123,7 @@ impl StateMachine {
         {
             let now = Instant::now();
             let mut data = self.data.lock().await;
-            if let Some(handle) = data.empty_dismiss_task.take() {
-                handle.abort();
-            }
+            data.cancel_empty_dismiss();
 
             if !opts.force_immediate && data.is_ime_composing_active(now) {
                 let han_committed = count_han_chars(&ctx.text) > count_han_chars(&data.last_observed_text)
@@ -1432,10 +1487,7 @@ impl StateMachine {
                 }
                 guard.overlay_visible = true;
                 guard.last_payload = Some(payload.clone());
-                let placement = match guard.user_pinned_pos {
-                    Some((px, py)) => OverlayPlacement::Pinned(px, py),
-                    None => OverlayPlacement::Anchor(anchor_stream),
-                };
+                let placement = OverlayPlacement::new(guard.user_pinned_pos, anchor_stream);
                 let cfg = config_for_stream.get();
                 let menu_app =
                     resolve_menu_app_id(guard.is_preview_mode, &guard.last_observed_app);
@@ -1540,9 +1592,7 @@ impl StateMachine {
         let cfg = self.config_store.get();
         let render_state = {
             let mut data = self.data.lock().await;
-            if let Some(handle) = data.empty_dismiss_task.take() {
-                handle.abort();
-            }
+            data.cancel_empty_dismiss();
             data.overlay_visible = true;
             data.last_payload = Some(payload.clone());
             if let Some((displayed, replacement)) = ready_state {
@@ -1554,10 +1604,7 @@ impl StateMachine {
             if !data.is_preview_mode && !data.is_selection_mode && data.active_watch_task.is_none() {
                 data.active_watch_task = Some(self.spawn_active_watch_task());
             }
-            let placement = match data.user_pinned_pos {
-                Some((px, py)) => OverlayPlacement::Pinned(px, py),
-                None => OverlayPlacement::Anchor(anchor),
-            };
+            let placement = OverlayPlacement::new(data.user_pinned_pos, anchor);
             let menu_app = resolve_menu_app_id(data.is_preview_mode, &data.last_observed_app);
             build_render_state(
                 &cfg,
@@ -1594,10 +1641,7 @@ impl StateMachine {
             if !data.overlay_visible {
                 None
             } else if let Some(ref payload) = data.last_payload {
-                let placement = match data.user_pinned_pos {
-                    Some((px, py)) => OverlayPlacement::Pinned(px, py),
-                    None => OverlayPlacement::Anchor(data.last_anchor_rect),
-                };
+                let placement = OverlayPlacement::new(data.user_pinned_pos, data.last_anchor_rect);
                 let menu_app = resolve_menu_app_id(data.is_preview_mode, &data.last_observed_app);
                 Some(build_render_state(
                     &cfg,
@@ -1626,10 +1670,7 @@ impl StateMachine {
                 (true, true, None)
             } else if let Some(ref payload) = data.last_payload {
                 let cfg = self.config_store.get();
-                let placement = match data.user_pinned_pos {
-                    Some((px, py)) => OverlayPlacement::Pinned(px, py),
-                    None => OverlayPlacement::Anchor(data.last_anchor_rect),
-                };
+                let placement = OverlayPlacement::new(data.user_pinned_pos, data.last_anchor_rect);
                 let menu_app = resolve_menu_app_id(data.is_preview_mode, &data.last_observed_app);
                 (
                     true,
@@ -1779,9 +1820,7 @@ impl StateMachine {
                     if let Some(handle) = data.selection_settle_task.take() {
                         handle.abort();
                     }
-                    if let Some(handle) = data.empty_dismiss_task.take() {
-                        handle.abort();
-                    }
+                    data.cancel_empty_dismiss();
                     if let Some(handle) = data.active_watch_task.take() {
                         handle.abort();
                     }
@@ -2034,9 +2073,7 @@ impl StateMachine {
                         if let Some(handle) = data.selection_settle_task.take() {
                             handle.abort();
                         }
-                        if let Some(handle) = data.empty_dismiss_task.take() {
-                            handle.abort();
-                        }
+                        data.cancel_empty_dismiss();
                         if let Some(handle) = data.active_watch_task.take() {
                             handle.abort();
                         }
@@ -2090,51 +2127,47 @@ impl StateMachine {
     }
 
     pub async fn dismiss(&self) {
-        self.dismiss_with_fade(false).await;
+        let mut data = self.data.lock().await;
+        self.dismiss_overlay(&mut data, false);
     }
 
-    pub async fn dismiss_with_fade(&self, fade: bool) {
-        {
-            let mut data = self.data.lock().await;
-            if let Some(cancel) = data.in_flight_cancel.take() {
-                cancel.cancel();
-            }
-            if let Some(cancel) = data.full_replace_cancel.take() {
-                cancel.cancel();
-            }
-            data.full_replace_source_text = None;
-            if let Some(handle) = data.debounce_task.take() {
-                handle.abort();
-            }
-            data.debounce_started_at = None;
-            if let Some(handle) = data.key_settle_task.take() {
-                handle.abort();
-            }
-            if let Some(handle) = data.selection_settle_task.take() {
-                handle.abort();
-            }
-            if let Some(handle) = data.empty_dismiss_task.take() {
-                handle.abort();
-            }
-            if let Some(handle) = data.active_watch_task.take() {
-                handle.abort();
-            }
-            data.current_replacement = None;
-            data.is_preview_mode = false;
-            data.is_selection_mode = false;
-            data.ime_composing = false;
-            data.ime_last_event_at = None;
-            data.ime_suppressed = false;
-            data.last_displayed_translation = None;
-            data.last_payload = None;
-            data.last_translated_text = None;
-            data.user_pinned_pos = None;
-            data.pending_ctx = None;
-            if !data.overlay_visible {
-                return;
-            }
-            data.overlay_visible = false;
+    fn dismiss_overlay(&self, data: &mut MachineData, fade: bool) {
+        if let Some(cancel) = data.in_flight_cancel.take() {
+            cancel.cancel();
         }
+        if let Some(cancel) = data.full_replace_cancel.take() {
+            cancel.cancel();
+        }
+        data.full_replace_source_text = None;
+        if let Some(handle) = data.debounce_task.take() {
+            handle.abort();
+        }
+        data.debounce_started_at = None;
+        if let Some(handle) = data.key_settle_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = data.selection_settle_task.take() {
+            handle.abort();
+        }
+        data.cancel_empty_dismiss();
+        if let Some(handle) = data.active_watch_task.take() {
+            handle.abort();
+        }
+        data.current_replacement = None;
+        data.is_preview_mode = false;
+        data.is_selection_mode = false;
+        data.ime_composing = false;
+        data.ime_last_event_at = None;
+        data.ime_suppressed = false;
+        data.last_displayed_translation = None;
+        data.last_payload = None;
+        data.last_translated_text = None;
+        data.user_pinned_pos = None;
+        data.pending_ctx = None;
+        if !data.overlay_visible {
+            return;
+        }
+        data.overlay_visible = false;
         let _ = self.bridge.hide_native_overlay(fade);
     }
 
@@ -2230,9 +2263,7 @@ impl StateMachine {
             if let Some(handle) = data.selection_settle_task.take() {
                 handle.abort();
             }
-            if let Some(handle) = data.empty_dismiss_task.take() {
-                handle.abort();
-            }
+            data.cancel_empty_dismiss();
             if let Some(handle) = data.active_watch_task.take() {
                 handle.abort();
             }
@@ -2445,10 +2476,7 @@ impl StateMachine {
                 }
                 guard.overlay_visible = true;
                 guard.last_payload = Some(payload.clone());
-                let placement = match guard.user_pinned_pos {
-                    Some((px, py)) => OverlayPlacement::Pinned(px, py),
-                    None => OverlayPlacement::Anchor(input_rect),
-                };
+                let placement = OverlayPlacement::new(guard.user_pinned_pos, input_rect);
                 let cfg = config_for_stream.get();
                 let menu_app =
                     resolve_menu_app_id(guard.is_preview_mode, &guard.last_observed_app);
@@ -2701,7 +2729,6 @@ fn build_render_state(
             .clone()
             .unwrap_or_else(|| cfg.overlay_font_family.clone()),
         font_size: live.font_size.unwrap_or(cfg.overlay_font_size),
-        sync_input_width: if read_only { false } else { cfg.sync_input_width },
         read_only,
         placement,
         current_app_id,
@@ -3015,6 +3042,27 @@ mod tests {
     }
 
     #[test]
+    fn continued_input_cancels_hold_without_rearming_on_duplicate_notifications() {
+        let mut data = MachineData {
+            last_observed_app: "test.editor".to_string(),
+            empty_dismiss_task: Some(tauri::async_runtime::spawn(std::future::pending::<()>())),
+            ..Default::default()
+        };
+        assert!(!data.cancel_empty_dismiss_for_new_input("", "test.editor"));
+        assert!(!data.should_active_watch_dispatch("", "test.editor"));
+
+        assert!(data.cancel_empty_dismiss_for_new_input("新", "test.editor"));
+        assert!(data.empty_dismiss_task.is_none());
+        assert!(data.should_active_watch_dispatch("新", "test.editor"));
+
+        // Clearing after the one-character grace period starts a fresh two-second hold.
+        data.last_observed_text = "新".to_string();
+        data.empty_dismiss_task = Some(tauri::async_runtime::spawn(std::future::pending::<()>()));
+        assert!(data.cancel_empty_dismiss_for_new_input("", "test.editor"));
+        assert!(data.empty_dismiss_task.is_none());
+    }
+
+    #[test]
     fn active_watch_detects_deletions_and_skips_redundant_ticks() {
         let mut data = MachineData::default();
         data.last_observed_app = "antigravity.exe".to_string();
@@ -3081,20 +3129,22 @@ mod tests {
                 InputSignal::DeleteActivity,
                 InputSignal::ValueChanged,
                 InputSignal::EnterPressed,
-                InputSignal::CtrlSoloTap,
-                InputSignal::CtrlSoloTap,
+                InputSignal::CtrlSoloTap(100),
+                InputSignal::CtrlTapInterrupted,
+                InputSignal::CtrlSoloTap(250),
                 InputSignal::KeyActivity,
                 InputSignal::EscapePressed,
             ],
         );
-        assert_eq!(coalesced.len(), 7);
+        assert_eq!(coalesced.len(), 8);
         assert!(matches!(coalesced[0], InputSignal::DeleteActivity));
         assert!(matches!(coalesced[1], InputSignal::ValueChanged));
         assert!(matches!(coalesced[2], InputSignal::EnterPressed));
-        assert!(matches!(coalesced[3], InputSignal::CtrlSoloTap));
-        assert!(matches!(coalesced[4], InputSignal::CtrlSoloTap));
-        assert!(matches!(coalesced[5], InputSignal::KeyActivity));
-        assert!(matches!(coalesced[6], InputSignal::EscapePressed));
+        assert!(matches!(coalesced[3], InputSignal::CtrlSoloTap(_)));
+        assert!(matches!(coalesced[4], InputSignal::CtrlTapInterrupted));
+        assert!(matches!(coalesced[5], InputSignal::CtrlSoloTap(250)));
+        assert!(matches!(coalesced[6], InputSignal::KeyActivity));
+        assert!(matches!(coalesced[7], InputSignal::EscapePressed));
     }
 
     #[test]
@@ -3175,13 +3225,13 @@ mod tests {
     #[test]
     fn double_ctrl_tap_triggers_within_window_and_resets() {
         let mut data = MachineData::default();
-        let t0 = Instant::now();
+        let t0 = 100;
         assert!(!data.register_ctrl_tap(t0));
-        assert!(data.register_ctrl_tap(t0 + Duration::from_millis(260)));
+        assert!(data.register_ctrl_tap(t0 + 260));
         // Third tap starts a fresh pair after reset
-        assert!(!data.register_ctrl_tap(t0 + Duration::from_millis(320)));
+        assert!(!data.register_ctrl_tap(t0 + 320));
         // Expired tap does not trigger
-        assert!(!data.register_ctrl_tap(t0 + Duration::from_millis(900)));
+        assert!(!data.register_ctrl_tap(t0 + 900));
     }
 
     #[test]
