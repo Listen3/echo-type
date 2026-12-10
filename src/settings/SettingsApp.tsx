@@ -421,7 +421,6 @@ export function SettingsApp() {
     try {
       const next = await ipc.setAutostart(!autostart);
       setAutostart(next);
-      showToast(next ? "已开启开机自启" : "已关闭开机自启");
     } catch (e) {
       showToast(`设置开机自启失败: ${String(e)}`);
     } finally {
@@ -442,7 +441,6 @@ export function SettingsApp() {
 
   async function persistConfig(
     nextCfg: AppConfig,
-    toastMsg?: string,
     activateProvider?: ProviderId
   ): Promise<boolean> {
     if (autoSaveTimerRef.current !== null) {
@@ -457,7 +455,6 @@ export function SettingsApp() {
       const saved = await ipc.saveConfig(nextCfg, activateProvider);
       configRef.current = saved;
       setConfig(saved);
-      if (toastMsg) showToast(toastMsg);
       return true;
     } catch (e) {
       pendingSelfSavesRef.current = Math.max(0, pendingSelfSavesRef.current - 1);
@@ -470,13 +467,10 @@ export function SettingsApp() {
     }
   }
 
-  async function patchAndSaveConfig(
-    patch: Partial<AppConfig>,
-    toastMsg?: string
-  ): Promise<boolean> {
+  async function patchAndSaveConfig(patch: Partial<AppConfig>): Promise<boolean> {
     const current = configRef.current;
     if (!current) return false;
-    return persistConfig({ ...current, ...patch }, toastMsg);
+    return persistConfig({ ...current, ...patch });
   }
 
   function updateConfigDraftAndAutoSave(
@@ -546,7 +540,6 @@ export function SettingsApp() {
       const status = await ipc.saveSecret(kind, trimmed);
       setSecrets(status);
       clearInput("");
-      showToast("密钥已保存");
     } catch (e) {
       showToast(`密钥保存失败: ${String(e)}`);
     }
@@ -645,8 +638,6 @@ export function SettingsApp() {
           setSecrets(status);
           setOpenaiProfileEdits({});
           setOpenaiKeyInput("");
-          const label = OPENAI_PROFILES.find(({ id }) => id === draft.profileId)?.label;
-          showToast(`已保存并应用「${label}」`);
         } catch (e) {
           pendingSelfSavesRef.current = Math.max(0, pendingSelfSavesRef.current - 1);
           showToast(`保存失败：${String(e)}`);
@@ -655,13 +646,7 @@ export function SettingsApp() {
       }
       await flushProviderSecrets(providerId);
       await flushPendingConfigSave();
-      const label =
-        providerMeta.find((p) => p.id === providerId)?.label ?? providerId;
-      await persistConfig(
-        configRef.current ?? current,
-        `已应用「${label}」为当前渠道`,
-        providerId
-      );
+      await persistConfig(configRef.current ?? current, providerId);
     } finally {
       setApplyingProvider(false);
     }
@@ -670,7 +655,6 @@ export function SettingsApp() {
   async function handleDeleteSecret(kind: SecretKind) {
     const status = await ipc.deleteSecret(kind);
     setSecrets(status);
-    showToast("已清除密钥");
   }
 
   async function handleDeleteOpenaiKey() {
@@ -725,7 +709,6 @@ export function SettingsApp() {
       setOpenaiModels(models);
       setModelFiltering(false);
       setModelDropdownOpen(true);
-      showToast(`已获取 ${models.length} 个模型`);
     } catch (e) {
       if (revision === openaiTabRevision.current) setFetchModelsError(String(e));
     } finally {
@@ -1073,13 +1056,26 @@ export function SettingsApp() {
 
       {/* Right Elevated Floating Sheet */}
       <main
-        className="flex-1 flex flex-col min-w-0 rounded-[14px] overflow-hidden"
+        className="relative flex-1 flex flex-col min-w-0 rounded-[14px] overflow-hidden"
         style={{
           background: c.winBg,
           border: `1px solid ${c.border}`,
           boxShadow: c.sheetShadow,
         }}
       >
+        {toast && (
+          <span
+            className="absolute right-5 top-2.5 z-50 pointer-events-none text-[11px] px-2.5 py-1 rounded-md"
+            style={{
+              background: c.cardBg,
+              border: `1px solid ${c.errorText}`,
+              color: c.errorText,
+              boxShadow: c.sheetShadow,
+            }}
+          >
+            {toast}
+          </span>
+        )}
         <header
           className="px-6 py-3.5 flex items-center justify-between gap-4 shrink-0"
           style={{ borderBottom: `1px solid ${c.border}` }}
@@ -1088,19 +1084,6 @@ export function SettingsApp() {
             <h1 className="font-semibold text-[15px] leading-tight">
               {activeNavMeta.label}
             </h1>
-          </div>
-          <div className="flex items-center gap-3 shrink-0">
-            {toast && (
-              <span
-                className="text-[11px] px-2.5 py-1 rounded-md"
-                style={{
-                  background: c.greenSoft,
-                  color: c.successText,
-                }}
-              >
-                {toast}
-              </span>
-            )}
           </div>
         </header>
 
@@ -1131,7 +1114,7 @@ export function SettingsApp() {
                   type="button"
                   className="shrink-0 px-2.5 py-1.5 rounded-md text-xs cursor-pointer"
                   style={{ background: c.btnBg, color: c.btnText }}
-                  onClick={() => void ipc.openMacPermissions().catch((error) => setToast(String(error)))}
+                  onClick={() => void ipc.openMacPermissions().catch((error) => showToast(String(error)))}
                 >
                   打开系统设置
                 </button>
@@ -1750,10 +1733,9 @@ export function SettingsApp() {
                       ]}
                       c={c}
                       onCommit={async (nextValue) => {
-                        const ok = await patchAndSaveConfig({
+                        await patchAndSaveConfig({
                           acceptShortcut: nextValue,
                         });
-                        if (ok) showToast(`已更新快捷键：${nextValue}`);
                       }}
                     />
                   </FlatRow>
@@ -1771,10 +1753,9 @@ export function SettingsApp() {
                       ]}
                       c={c}
                       onCommit={async (nextValue) => {
-                        const ok = await patchAndSaveConfig({
+                        await patchAndSaveConfig({
                           toggleShortcut: nextValue,
                         });
-                        if (ok) showToast(`已更新快捷键：${nextValue}`);
                       }}
                     />
                   </FlatRow>
@@ -1846,10 +1827,9 @@ export function SettingsApp() {
                         ]}
                         c={c}
                         onCommit={async (nextValue) => {
-                          const ok = await patchAndSaveConfig({
+                          await patchAndSaveConfig({
                             selectionShortcut: nextValue,
                           });
-                          if (ok) showToast(`已更新划词快捷键：${nextValue}`);
                         }}
                       />
                     </FlatRow>
