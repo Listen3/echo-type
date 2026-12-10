@@ -1,5 +1,5 @@
 use crate::config::{AppConfig, ScopeMode};
-use crate::platform::{FocusedInputContext, ReadCapability};
+use crate::platform::{is_own_app, FocusedInputContext, ReadCapability};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilterDecision {
@@ -9,7 +9,7 @@ pub enum FilterDecision {
 
 pub fn is_app_allowed_by_scope(app_id: &str, config: &AppConfig) -> bool {
     let app = app_id.trim().to_ascii_lowercase();
-    if matches!(app.as_str(), "echotype.exe" | "com.echotype.app") {
+    if is_own_app(&app) {
         return false;
     }
     match config.scope_mode {
@@ -42,7 +42,7 @@ pub fn evaluate_context(ctx: &FocusedInputContext, config: &AppConfig) -> Filter
     }
 
     let app = ctx.app_id.trim().to_ascii_lowercase();
-    if matches!(app.as_str(), "echotype.exe" | "com.echotype.app") {
+    if is_own_app(&app) {
         return FilterDecision::Skip("self_process");
     }
 
@@ -588,7 +588,7 @@ mod tests {
     fn scope_helper_blocks_sensitive_apps_and_enforces_whitelist() {
         let mut cfg = AppConfig::default();
         assert!(!is_app_allowed_by_scope("EchoType.exe", &cfg));
-        assert!(!is_app_allowed_by_scope("com.echotype.app", &cfg));
+        assert!(!is_app_allowed_by_scope(crate::platform::BUNDLE_IDENTIFIER, &cfg));
         #[cfg(target_os = "macos")]
         {
             assert!(!is_app_allowed_by_scope("com.1password.1password", &cfg));

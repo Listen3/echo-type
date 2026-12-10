@@ -1065,7 +1065,8 @@ export function SettingsApp() {
       >
         {toast && (
           <span
-            className="absolute right-5 top-2.5 z-50 pointer-events-none text-[11px] px-2.5 py-1 rounded-md"
+            role="alert"
+            className="absolute right-5 top-2.5 z-50 max-w-[calc(100%-2.5rem)] wrap-anywhere pointer-events-none text-[11px] px-2.5 py-1 rounded-md"
             style={{
               background: c.cardBg,
               border: `1px solid ${c.errorText}`,

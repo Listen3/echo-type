@@ -180,12 +180,31 @@ static id editable_node(NSArray *chain) {
     return nil;
 }
 
-static bool can_use_clipboard(id focus, id editor) {
-    if (editor || !focus) return true;
+static bool may_hide_editor(id focus) {
     NSString *role = string_attribute(ax_element(focus), kAXRoleAttribute);
     // Custom-drawn editors often expose only their container.
     return !role || [@[@"AXUnknown", @"AXGroup", @"AXLayoutArea", @"AXWebArea",
                        @"AXScrollArea", @"AXWindow", @"AXApplication"] containsObject:role];
+}
+
+static bool can_use_clipboard(id focus, id editor) {
+    return editor || may_hide_editor(focus);
+}
+
+static void request_editor_accessibility(AXUIElementRef app, NSString *app_id) {
+    // Reading the application role wakes some web rendering engines.
+    attribute(app, kAXRoleAttribute);
+    AXError manual = AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+    if (manual == kAXErrorSuccess) {
+        os_log_debug(OS_LOG_DEFAULT, "EchoType accessibility fallback: %{public}@ manual=%d",
+            app_id, (int)manual);
+        return;
+    }
+
+    // Some renderers handle this setter even when they report that it is unimplemented.
+    AXError enhanced = AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+    os_log_debug(OS_LOG_DEFAULT, "EchoType accessibility fallback: %{public}@ manual=%d enhanced=%d",
+        app_id, (int)manual, (int)enhanced);
 }
 
 static NSString *clean_text(NSString *text) {
@@ -310,7 +329,7 @@ bool echo_read_input(EchoInput *out, bool copy) {
         out->secure = secure_chain(chain);
         id editor = out->secure ? nil : editable_node(chain);
         NSString *app_id = app.bundleIdentifier ?: app.localizedName ?: @"";
-        if (pid == getpid()) app_id = @"com.echotype.app";
+        if (pid == getpid()) app_id = NSBundle.mainBundle.bundleIdentifier ?: @"echotype";
         AXUIElementRef anchor = ax_element(editor ?: focus);
         out->rect = bounds(anchor);
         if (out->rect.width == 0 && pid != getpid()) {
@@ -489,7 +508,9 @@ bool echo_replace_input(const uint8_t *text, size_t length,
 @property(nonatomic) bool marked_supported;
 @property(nonatomic) bool secure;
 @property(nonatomic) bool trusted;
-@property(nonatomic, copy) NSString *renderer_app_id;
+@property(nonatomic, copy) NSString *app_id;
+@property(nonatomic) bool tried_editor_accessibility;
+@property(nonatomic) NSTimeInterval editor_retry_until;
 @property(nonatomic) NSUInteger ime_generation;
 - (void)refreshApplication;
 - (void)refreshFocus;
@@ -639,8 +660,10 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     pid_t pid = front.processIdentifier;
     if (_pid == pid && _trusted == trusted) {
-        // Renderer accessibility can become available after activation, without a focus event.
-        if (_renderer_app_id && !_editor && trusted) [self refreshFocus];
+        // A renderer can expose its editor asynchronously without issuing a focus notification.
+        if (trusted && _editor_retry_until > NSProcessInfo.processInfo.systemUptime) {
+            [self refreshFocus];
+        }
         return;
     }
     _control(0, 0, true, 0);
@@ -661,26 +684,12 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
     _secure = false;
     _trusted = trusted;
     _pid = pid;
-    _renderer_app_id = nil;
+    _app_id = front.bundleIdentifier ?: @"";
+    _tried_editor_accessibility = false;
+    _editor_retry_until = 0;
     if (trusted && pid > 0 && pid != getpid()) {
         _application = AXUIElementCreateApplication(pid);
         AXUIElementSetMessagingTimeout(_application, 0.15f);
-        if ([front.bundleIdentifier isEqualToString:@"com.openai.codex"] ||
-            [front.bundleIdentifier isEqualToString:@"com.google.antigravity"]) {
-            _renderer_app_id = front.bundleIdentifier;
-            // Chromium can enable its basic accessibility tree when an assistive app reads the role.
-            attribute(_application, kAXRoleAttribute);
-            AXError manual = AXUIElementSetAttributeValue(_application, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
-            if (manual == kAXErrorSuccess) {
-                os_log_debug(OS_LOG_DEFAULT, "EchoType renderer accessibility: %{public}@ manual=%d",
-                    _renderer_app_id, (int)manual);
-            } else {
-                AXError enhanced = AXUIElementSetAttributeValue(_application,
-                    CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
-                os_log_debug(OS_LOG_DEFAULT, "EchoType renderer accessibility: %{public}@ manual=%d enhanced=%d",
-                    _renderer_app_id, (int)manual, (int)enhanced);
-            }
-        }
         if (AXObserverCreate(pid, ax_notification, &_observer) == kAXErrorSuccess) {
             [self observe:_application notification:kAXFocusedUIElementChangedNotification];
             [self observe:_application notification:kAXFocusedWindowChangedNotification];
@@ -692,19 +701,39 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
 }
 
 - (void)refreshFocus {
-    if (!_trusted || _pid == getpid()) return;
+    if (!_trusted || !_application || _pid == getpid()) return;
     id focus = focused_element(_pid);
-    if ((!focus && !_focus) || [focus isEqual:_focus]) return;
+    bool same_focus = (!focus && !_focus) || [focus isEqual:_focus];
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    bool retrying = _editor_retry_until > now;
+    if (same_focus && _focus && !retrying) return;
+
+    NSArray *chain = ancestors(focus);
+    bool secure = secure_chain(chain);
+    id editor = secure ? nil : editable_node(chain);
+    bool may_need_accessibility = !secure && (editor ? !editor_text(ax_element(editor)) : may_hide_editor(focus));
+    if (!_tried_editor_accessibility && may_need_accessibility) {
+        _tried_editor_accessibility = true;
+        _editor_retry_until = now + 4;
+        request_editor_accessibility(_application, _app_id);
+    } else if (!may_need_accessibility) {
+        _editor_retry_until = 0;
+    }
+
+    bool same_editor = (!editor && !_editor) || [editor isEqual:_editor];
+    if (same_focus && same_editor && secure == _secure) {
+        if (retrying && editor && !may_need_accessibility) _signal(EchoValue);
+        return;
+    }
+
     [self endComposition];
     [self observeEditor:ax_element(_editor) enable:false];
     _focus = focus;
-    NSArray *chain = ancestors(focus);
-    _secure = secure_chain(chain);
+    _secure = secure;
     _marked_supported = false;
-    _editor = _secure ? nil : editable_node(chain);
-    if (_renderer_app_id) {
-        os_log_debug(OS_LOG_DEFAULT, "EchoType renderer focus: %{public}@ role=%{public}@ editor=%d",
-            _renderer_app_id, string_attribute(ax_element(focus), kAXRoleAttribute) ?: @"none", _editor != nil);
+    _editor = editor;
+    if (_tried_editor_accessibility && editor && !may_need_accessibility) {
+        os_log_debug(OS_LOG_DEFAULT, "EchoType accessibility fallback found an editor: %{public}@", _app_id);
     }
     [self observeEditor:ax_element(_editor) enable:true];
     _signal(EchoFocus);

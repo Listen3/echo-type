@@ -145,7 +145,7 @@ pub fn default_blacklist() -> Vec<String> {
         "com.sublimetext.4",
         "com.sublimetext.3",
         "dev.zed.Zed",
-        "com.echotype.app",
+        crate::platform::BUNDLE_IDENTIFIER,
     ];
     #[cfg(not(target_os = "macos"))]
     let items: &[&str] = &[
@@ -191,7 +191,7 @@ pub fn default_blacklist() -> Vec<String> {
 fn self_app_identifier() -> &'static str {
     #[cfg(target_os = "macos")]
     {
-        "com.echotype.app"
+        crate::platform::BUNDLE_IDENTIFIER
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -527,6 +527,7 @@ fn write_config(path: &Path, config: &AppConfig) -> Result<()> {
 
 impl ConfigStore {
     pub fn load_or_default() -> Result<Self> {
+        // The data directory predates the bundle identifier and is shared across upgrades.
         let proj = ProjectDirs::from("com", "echotype", "EchoType")
             .context("Failed to resolve application config directory")?;
         let dir = proj.config_dir();

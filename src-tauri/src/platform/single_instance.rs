@@ -124,7 +124,7 @@ mod imp {
     }
 
     fn acquire() -> io::Result<Option<SingleInstanceGuard>> {
-        let directory = std::env::temp_dir().join("com.echotype.app");
+        let directory = std::env::temp_dir().join(super::super::BUNDLE_IDENTIFIER);
         fs::DirBuilder::new()
             .mode(0o700)
             .recursive(true)

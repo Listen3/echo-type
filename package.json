@@ -1,7 +1,7 @@
 {
   "name": "echotype",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Type in your language, echo in any language. Cross-platform type-while-translating desktop assistant.",
   "type": "module",
   "scripts": {

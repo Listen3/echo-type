@@ -17,6 +17,15 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::Sender;
 
+pub const BUNDLE_IDENTIFIER: &str = "io.github.listen3.echotype";
+
+pub(crate) fn is_own_app(app_id: &str) -> bool {
+    let app_id = app_id.trim();
+    app_id.eq_ignore_ascii_case(BUNDLE_IDENTIFIER)
+        || app_id.eq_ignore_ascii_case("echotype.exe")
+        || app_id.eq_ignore_ascii_case("echotype")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenRect {
@@ -164,5 +173,20 @@ pub fn create_platform_bridge() -> Box<dyn PlatformBridge> {
     #[cfg(target_os = "linux")]
     {
         Box::new(linux::LinuxBridge::new())
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_filter_matches_the_packaged_bundle_identifier() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
+        assert_eq!(config["identifier"].as_str(), Some(BUNDLE_IDENTIFIER));
+        assert!(is_own_app("IO.GITHUB.LISTEN3.ECHOTYPE"));
+        assert!(!is_own_app("io.github.another.echotype"));
     }
 }

@@ -17,7 +17,7 @@ use crate::core::filter::{
 };
 use crate::core::lang_detect::resolve_lang_pair;
 use crate::platform::{
-    FocusedInputContext, InputSignal, NativeOverlayStatus, OverlayAction, OverlayPlacement,
+    is_own_app, FocusedInputContext, InputSignal, NativeOverlayStatus, OverlayAction, OverlayPlacement,
     OverlayRenderState, PlatformBridge, ReadCapability, ScreenRect,
 };
 use crate::translator::{is_provider_configured, TranslateRequest, TranslatorRouter};
@@ -162,6 +162,27 @@ struct MachineData {
 }
 
 impl MachineData {
+    fn visible_translation_for(&self, next: &OverlayPayload) -> Option<&OverlayPayload> {
+        if !self.overlay_visible || self.is_preview_mode {
+            return None;
+        }
+        self.last_payload.as_ref().filter(|previous| {
+            previous.status != OverlayStatus::Error
+                && !previous.translated_text.trim().is_empty()
+                && previous.source_lang == next.source_lang
+                && previous.target_lang == next.target_lang
+                && previous.provider_name == next.provider_name
+        })
+    }
+
+    fn has_visible_stream_prefix(&self, template: &OverlayPayload, partial: &str) -> bool {
+        self.visible_translation_for(template).is_some_and(|previous| {
+            previous.status == OverlayStatus::Translating
+                && previous.original_text == template.original_text
+                && previous.translated_text.trim().starts_with(partial.trim())
+        })
+    }
+
     fn should_skip_for_cooldown(&self, text: &str, now: Instant) -> bool {
         if let Some(until) = self.replace_lock_until {
             if now < until {
@@ -1297,7 +1318,7 @@ impl StateMachine {
         let config = self.config_store.get();
         let debounce_ms = compute_debounce_ms(&config, &ctx.text, force_immediate, is_deletion);
 
-        let (seq, loading_prev_opt) = {
+        let (seq, loading_payload) = {
             let mut data = self.data.lock().await;
             if let Some(handle) = data.debounce_task.take() {
                 handle.abort();
@@ -1310,26 +1331,14 @@ impl StateMachine {
             if !data.is_preview_mode && data.active_watch_task.is_none() {
                 data.active_watch_task = Some(self.spawn_active_watch_task());
             }
-            let loading_prev = if !force_immediate
+            let mut loading_payload = None;
+            if !force_immediate
+                && !data.is_selection_mode
                 && data.overlay_visible
                 && !data.is_preview_mode
-                && data
-                    .last_payload
-                    .as_ref()
-                    .map(|p| p.status != OverlayStatus::Translating)
-                    .unwrap_or(true)
+                && data.last_payload.as_ref().is_some_and(|p| p.status == OverlayStatus::Ready)
+                && is_provider_configured(&config, &self.secrets)
             {
-                data.last_displayed_translation
-                    .clone()
-                    .filter(|s| !s.is_empty())
-            } else {
-                None
-            };
-            (data.request_seq, loading_prev)
-        };
-
-        if let Some(previous_displayed) = loading_prev_opt {
-            if is_provider_configured(&config, &self.secrets) {
                 let sliced = slice_for_translation(&ctx.text, config.max_text_len, true);
                 let pair = resolve_lang_pair(
                     &sliced.slice_to_translate,
@@ -1338,21 +1347,25 @@ impl StateMachine {
                     &config.secondary_lang,
                     config.auto_bidirectional,
                 );
-                self.present_overlay(
-                    ctx.input_rect,
-                    OverlayPayload {
-                        status: OverlayStatus::Translating,
-                        source_lang: pair.source_lang,
-                        target_lang: pair.target_lang,
-                        original_text: sliced.slice_to_translate,
-                        translated_text: previous_displayed,
-                        provider_name: config.active_provider.display_name().to_string(),
-                        error_message: None,
-                    },
-                    None,
-                )
-                .await;
+                let mut payload = OverlayPayload {
+                    status: OverlayStatus::Translating,
+                    source_lang: pair.source_lang,
+                    target_lang: pair.target_lang,
+                    original_text: sliced.slice_to_translate,
+                    translated_text: String::new(),
+                    provider_name: config.active_provider.display_name().to_string(),
+                    error_message: None,
+                };
+                if let Some(previous) = data.visible_translation_for(&payload) {
+                    payload.translated_text.clone_from(&previous.translated_text);
+                    loading_payload = Some(payload);
+                }
             }
+            (data.request_seq, loading_payload)
+        };
+
+        if let Some(payload) = loading_payload {
+            self.present_overlay(ctx.input_rect, payload, None).await;
         }
 
         let sm = Arc::clone(self);
@@ -1377,7 +1390,13 @@ impl StateMachine {
         ctx: FocusedInputContext,
         force_immediate: bool,
     ) {
-        self.data.lock().await.is_preview_mode = false;
+        let was_preview = {
+            let mut data = self.data.lock().await;
+            if data.request_seq != seq {
+                return;
+            }
+            std::mem::take(&mut data.is_preview_mode)
+        };
         let config = self.config_store.get();
         if !config.enabled {
             return;
@@ -1465,45 +1484,35 @@ impl StateMachine {
         };
 
         let cancel = CancellationToken::new();
-        let previous_displayed = {
+        let mut loading_payload = OverlayPayload {
+            status: OverlayStatus::Translating,
+            source_lang: pair.source_lang.clone(),
+            target_lang: pair.target_lang.clone(),
+            original_text: sliced.slice_to_translate.clone(),
+            translated_text: String::new(),
+            provider_name: provider.display_name().to_string(),
+            error_message: None,
+        };
+        let show_loading = {
             let mut data = self.data.lock().await;
             if data.request_seq != seq {
                 return;
             }
             data.in_flight_cancel = Some(cancel.clone());
-            data.last_displayed_translation.clone().unwrap_or_default()
+            let mut show_loading = force_immediate;
+            if !was_preview && !data.is_selection_mode {
+                if let Some(previous) = data.visible_translation_for(&loading_payload) {
+                    loading_payload.translated_text.clone_from(&previous.translated_text);
+                    show_loading = previous.status != OverlayStatus::Translating
+                        || previous.original_text != loading_payload.original_text;
+                }
+            }
+            show_loading
         };
 
-        if !previous_displayed.is_empty() {
-            self.present_overlay(
-                ctx.input_rect,
-                OverlayPayload {
-                    status: OverlayStatus::Translating,
-                    source_lang: pair.source_lang.clone(),
-                    target_lang: pair.target_lang.clone(),
-                    original_text: sliced.slice_to_translate.clone(),
-                    translated_text: previous_displayed,
-                    provider_name: provider.display_name().to_string(),
-                    error_message: None,
-                },
-                None,
-            )
-            .await;
-        } else if force_immediate {
-            self.present_overlay(
-                ctx.input_rect,
-                OverlayPayload {
-                    status: OverlayStatus::Translating,
-                    source_lang: pair.source_lang.clone(),
-                    target_lang: pair.target_lang.clone(),
-                    original_text: sliced.slice_to_translate.clone(),
-                    translated_text: "正在翻译…".to_string(),
-                    provider_name: provider.display_name().to_string(),
-                    error_message: None,
-                },
-                None,
-            )
-            .await;
+        if show_loading {
+            self.present_overlay(ctx.input_rect, loading_payload.clone(), None)
+                .await;
         }
 
         let req = TranslateRequest {
@@ -1511,53 +1520,8 @@ impl StateMachine {
             source_lang: pair.source_lang.clone(),
             target_lang: pair.target_lang.clone(),
         };
-
-        let data_for_stream = Arc::clone(&self.data);
-        let bridge_for_stream = Arc::clone(&self.bridge);
-        let config_for_stream = Arc::clone(&self.config_store);
-        let anchor_stream = ctx.input_rect;
-        let src_clone = pair.source_lang.clone();
-        let dst_clone = pair.target_lang.clone();
-        let orig_clone = sliced.slice_to_translate.clone();
-        let prov_name = provider.display_name().to_string();
-
-        let on_chunk: Box<dyn Fn(String) + Send + Sync> = Box::new(move |partial| {
-            if partial.trim().is_empty() {
-                return;
-            }
-            let payload = OverlayPayload {
-                status: OverlayStatus::Translating,
-                source_lang: src_clone.clone(),
-                target_lang: dst_clone.clone(),
-                original_text: orig_clone.clone(),
-                translated_text: partial,
-                provider_name: prov_name.clone(),
-                error_message: None,
-            };
-            let render_state = {
-                let Ok(mut guard) = data_for_stream.try_lock() else {
-                    return;
-                };
-                if guard.request_seq != seq {
-                    return;
-                }
-                guard.overlay_visible = true;
-                guard.last_payload = Some(payload.clone());
-                let placement = OverlayPlacement::new(guard.user_pinned_pos, anchor_stream);
-                let cfg = config_for_stream.get();
-                let menu_app =
-                    resolve_menu_app_id(guard.is_preview_mode, &guard.last_observed_app);
-                build_render_state(
-                    &cfg,
-                    &guard.live_style,
-                    &payload,
-                    placement,
-                    guard.is_selection_mode,
-                    menu_app,
-                )
-            };
-            let _ = bridge_for_stream.render_overlay(render_state);
-        });
+        loading_payload.translated_text.clear();
+        let on_chunk = self.stream_overlay_callback(seq, ctx.input_rect, loading_payload, false);
 
         let result = match tokio::time::timeout(
             PREVIEW_TRANSLATE_TIMEOUT,
@@ -1637,6 +1601,56 @@ impl StateMachine {
                 .await;
             }
         }
+    }
+
+    fn stream_overlay_callback(
+        &self,
+        seq: u64,
+        anchor: Option<ScreenRect>,
+        template: OverlayPayload,
+        is_selection_request: bool,
+    ) -> Box<dyn Fn(String) + Send + Sync> {
+        let data = Arc::clone(&self.data);
+        let bridge = Arc::clone(&self.bridge);
+        let config = Arc::clone(&self.config_store);
+        Box::new(move |partial| {
+            if partial.trim().is_empty() {
+                return;
+            }
+            let Ok(mut guard) = data.try_lock() else {
+                return;
+            };
+            if guard.request_seq != seq
+                || (is_selection_request && !guard.is_selection_mode)
+                || guard.in_flight_cancel.is_none()
+                || guard.is_preview_mode
+            {
+                return;
+            }
+            // The provider sends the accumulated text. Keep the current frame while it catches up.
+            if guard.has_visible_stream_prefix(&template, &partial) {
+                return;
+            }
+            let payload = OverlayPayload {
+                translated_text: partial,
+                ..template.clone()
+            };
+            let placement = OverlayPlacement::new(guard.user_pinned_pos, anchor);
+            let cfg = config.get();
+            let menu_app = resolve_menu_app_id(false, &guard.last_observed_app);
+            let render_state = build_render_state(
+                &cfg,
+                &guard.live_style,
+                &payload,
+                placement,
+                guard.is_selection_mode,
+                menu_app,
+            );
+            guard.overlay_visible = true;
+            guard.last_payload = Some(payload);
+            drop(guard);
+            let _ = bridge.render_overlay(render_state);
+        })
     }
 
     async fn present_overlay(
@@ -2306,8 +2320,24 @@ impl StateMachine {
         );
         let char_count = raw_text.chars().count();
 
+        let mut loading_payload = OverlayPayload {
+            status: OverlayStatus::Translating,
+            source_lang: pair.source_lang.clone(),
+            target_lang: pair.target_lang.clone(),
+            original_text: raw_text.clone(),
+            translated_text: String::new(),
+            provider_name: cfg.active_provider.display_name().to_string(),
+            error_message: None,
+        };
         let (seq, cancel) = {
             let mut data = self.data.lock().await;
+            if data.is_selection_mode && data.last_observed_app == app_id
+                && data.last_observed_text == raw_text
+            {
+                if let Some(previous) = data.visible_translation_for(&loading_payload) {
+                    loading_payload.translated_text.clone_from(&previous.translated_text);
+                }
+            }
             if let Some(handle) = data.debounce_task.take() {
                 handle.abort();
             }
@@ -2423,20 +2453,7 @@ impl StateMachine {
             return;
         }
 
-        self.present_overlay(
-            input_rect,
-            OverlayPayload {
-                status: OverlayStatus::Translating,
-                source_lang: pair.source_lang.clone(),
-                target_lang: pair.target_lang.clone(),
-                original_text: raw_text.clone(),
-                translated_text: "正在翻译…".to_string(),
-                provider_name: cfg.active_provider.display_name().to_string(),
-                error_message: None,
-            },
-            None,
-        )
-        .await;
+        self.present_overlay(input_rect, loading_payload, None).await;
 
         let sm = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
@@ -2501,44 +2518,20 @@ impl StateMachine {
             target_lang: target_lang.clone(),
         };
 
-        let data_for_stream = Arc::clone(&self.data);
-        let bridge_for_stream = Arc::clone(&self.bridge);
-        let config_for_stream = Arc::clone(&self.config_store);
-        let src_clone = source_lang.clone();
-        let dst_clone = target_lang.clone();
-        let orig_clone = raw_text.clone();
-        let prov_name = provider.display_name().to_string();
-
-        let on_chunk: Box<dyn Fn(String) + Send + Sync> = Box::new(move |partial| {
-            if partial.trim().is_empty() {
-                return;
-            }
-            let payload = OverlayPayload {
+        let on_chunk = self.stream_overlay_callback(
+            seq,
+            input_rect,
+            OverlayPayload {
                 status: OverlayStatus::Translating,
-                source_lang: src_clone.clone(),
-                target_lang: dst_clone.clone(),
-                original_text: orig_clone.clone(),
-                translated_text: partial,
-                provider_name: prov_name.clone(),
+                source_lang: source_lang.clone(),
+                target_lang: target_lang.clone(),
+                original_text: raw_text.clone(),
+                translated_text: String::new(),
+                provider_name: provider.display_name().to_string(),
                 error_message: None,
-            };
-            let render_state = {
-                let Ok(mut guard) = data_for_stream.try_lock() else {
-                    return;
-                };
-                if guard.request_seq != seq || !guard.is_selection_mode {
-                    return;
-                }
-                guard.overlay_visible = true;
-                guard.last_payload = Some(payload.clone());
-                let placement = OverlayPlacement::new(guard.user_pinned_pos, input_rect);
-                let cfg = config_for_stream.get();
-                let menu_app =
-                    resolve_menu_app_id(guard.is_preview_mode, &guard.last_observed_app);
-                build_render_state(&cfg, &guard.live_style, &payload, placement, true, menu_app)
-            };
-            let _ = bridge_for_stream.render_overlay(render_state);
-        });
+            },
+            true,
+        );
 
         let result = match tokio::time::timeout(
             FULL_REPLACE_TRANSLATE_TIMEOUT,
@@ -2794,11 +2787,6 @@ fn build_render_state(
     }
 }
 
-fn is_own_app(app_id: &str) -> bool {
-    let lower = app_id.trim().to_ascii_lowercase();
-    matches!(lower.as_str(), "echotype.exe" | "echotype" | "com.echotype.app")
-}
-
 pub fn is_ime_overlay_process(app_id: &str) -> bool {
     let lower = app_id.trim().to_ascii_lowercase();
     if lower.is_empty() {
@@ -2966,6 +2954,41 @@ pub fn is_same_input_box(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_preview_waits_for_an_append_or_revision() {
+        let previous = OverlayPayload {
+            status: OverlayStatus::Translating,
+            source_lang: "en".into(),
+            target_lang: "zh".into(),
+            original_text: "Can we meet this afternoon?".into(),
+            translated_text: " 今天下午见 ☕ ".into(),
+            provider_name: "AI 兼容".into(),
+            error_message: None,
+        };
+        let mut data = MachineData {
+            overlay_visible: true,
+            last_payload: Some(previous.clone()),
+            ..Default::default()
+        };
+
+        assert!(data.has_visible_stream_prefix(&previous, "今天"));
+        assert!(data.has_visible_stream_prefix(&previous, "今天下午见 ☕"));
+        assert!(!data.has_visible_stream_prefix(&previous, "今天下午见 ☕？"));
+        assert!(!data.has_visible_stream_prefix(&previous, "今天晚上见"));
+        let other_language = OverlayPayload {
+            target_lang: "ja".into(),
+            ..previous.clone()
+        };
+        assert!(!data.has_visible_stream_prefix(&other_language, "今天"));
+        let other_request = OverlayPayload {
+            original_text: "Can we meet this week?".into(),
+            ..previous.clone()
+        };
+        assert!(!data.has_visible_stream_prefix(&other_request, "今天"));
+        data.overlay_visible = false;
+        assert!(!data.has_visible_stream_prefix(&previous, "今天"));
+    }
 
     #[test]
     fn cooldown_prevents_self_translation_loop() {

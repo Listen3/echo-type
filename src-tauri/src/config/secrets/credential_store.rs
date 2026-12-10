@@ -2,6 +2,7 @@ use super::SecretKind;
 use anyhow::{Context, Result};
 use keyring::{Entry, Error};
 
+// Keep the original credential service so upgrades can read existing Windows keys.
 const SERVICE_NAME: &str = "com.echotype.app";
 
 fn entry(kind: SecretKind) -> Result<Entry> {

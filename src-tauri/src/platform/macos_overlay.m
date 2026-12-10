@@ -103,6 +103,8 @@ static NSRect selection_panel_frame(NSRect anchor, NSSize size, NSRect screen) {
 @property(nonatomic, strong) NSTrackingArea *tracker;
 @property(nonatomic) NSRect languageRect, textRect, useRect, copyRect, loadingRect, closeRect;
 @property(nonatomic) NSSize textSize;
+@property(nonatomic) CGFloat textAlignmentOffset;
+@property(nonatomic) bool wrapsText;
 @property(nonatomic) CGFloat opacity, scrollOffset, maxScroll;
 @property(nonatomic) bool hover, dragging, userScrolled, copiedFeedback;
 @property(nonatomic) NSPoint mouseStart, windowStart;
@@ -287,11 +289,21 @@ static NSString *truncate_app_id(NSString *appId) {
     self.needsDisplay = YES;
 }
 
+static CGFloat vertical_ink_offset(NSAttributedString *text) {
+    NSSize unbounded = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
+    NSRect ink = [text boundingRectWithSize:unbounded options:NSStringDrawingUsesDeviceMetrics];
+    if (NSIsEmptyRect(ink)) return 0;
+    NSRect line = [text boundingRectWithSize:unbounded options:0];
+    // Attributed-string bounds grow upwards from the baseline; the overlay view is flipped.
+    return NSMidY(ink) - NSMidY(line);
+}
+
 static void draw_label(NSString *string, NSRect rect, NSFont *font, NSColor *foreground) {
     NSDictionary *attrs = @{ NSFontAttributeName:font, NSForegroundColorAttributeName:foreground };
-    NSSize size = [string sizeWithAttributes:attrs];
-    [string drawAtPoint:NSMakePoint(NSMidX(rect) - size.width / 2, NSMidY(rect) - size.height / 2)
-        withAttributes:attrs];
+    NSAttributedString *label = [[NSAttributedString alloc] initWithString:string attributes:attrs];
+    NSSize size = label.size;
+    [label drawAtPoint:NSMakePoint(NSMidX(rect) - size.width / 2,
+        NSMidY(rect) - size.height / 2 + vertical_ink_offset(label))];
 }
 
 - (void)drawRect:(NSRect)dirty {
@@ -374,15 +386,13 @@ static void draw_label(NSString *string, NSRect rect, NSFont *font, NSColor *for
 
     [NSGraphicsContext saveGraphicsState];
     NSRectClip(_textRect);
-    if (_style.lines > 1 || _style.read_only) {
-        CGFloat drawY = _textSize.height <= NSHeight(_textRect)
-            ? NSMinY(_textRect) + (NSHeight(_textRect) - _textSize.height) * 0.5
-            : NSMinY(_textRect) - _scrollOffset;
+    if (_wrapsText) {
+        CGFloat drawY = NSMinY(_textRect) - _scrollOffset + _textAlignmentOffset;
         [_text drawWithRect:NSMakeRect(NSMinX(_textRect), drawY, NSWidth(_textRect), _textSize.height + 1)
             options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
     } else {
         [_text drawAtPoint:NSMakePoint(NSMinX(_textRect) - fmax(0, _textSize.width - NSWidth(_textRect)),
-            NSMidY(_textRect) - _textSize.height / 2)];
+            NSMidY(_textRect) - _textSize.height / 2 + _textAlignmentOffset)];
     }
     [NSGraphicsContext restoreGraphicsState];
 
@@ -450,17 +460,22 @@ static void draw_label(NSString *string, NSRect rect, NSFont *font, NSColor *for
     CGFloat layoutWidth = fmax(width, chrome + 16);
     CGFloat textWidth = layoutWidth - chrome;
     CGFloat padding = multiline ? 6 : 4;
-    CGFloat viewport;
-    if (multiline) {
-        _textSize = [_text boundingRectWithSize:NSMakeSize(textWidth, CGFLOAT_MAX)
-            options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading].size;
-        viewport = clamp(ceil(_textSize.height), lineHeight, lineHeight * _style.lines);
+    NSSize wrappedSize = multiline ? [_text boundingRectWithSize:NSMakeSize(textWidth, CGFLOAT_MAX)
+        options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading].size : NSZeroSize;
+    _wrapsText = multiline && wrappedSize.height > lineHeight;
+    CGFloat viewport = lineHeight;
+    if (_wrapsText) {
+        _textSize = wrappedSize;
         _textSize.height = ceil(_textSize.height);
+        viewport = clamp(_textSize.height, lineHeight, lineHeight * _style.lines);
+        // Use a stable reference so the wrapped text does not move vertically between streamed updates.
+        NSAttributedString *reference = [[NSAttributedString alloc] initWithString:@"国Hg" attributes:attributes];
+        _textAlignmentOffset = vertical_ink_offset(reference);
     } else {
         _textSize = _text.size;
-        viewport = lineHeight;
+        _textAlignmentOffset = vertical_ink_offset(_text);
     }
-    _maxScroll = multiline ? fmax(0, _textSize.height - viewport) : 0;
+    _maxScroll = _wrapsText ? fmax(0, _textSize.height - viewport) : 0;
     if (_maxScroll <= 0.5) {
         _scrollOffset = 0;
     } else if (_userScrolled) {
@@ -471,14 +486,13 @@ static void draw_label(NSString *string, NSRect rect, NSFont *font, NSColor *for
 
     CGFloat heightCap = style.read_only ? 320 : 260;
     CGFloat height = clamp(viewport + padding * 2, 32, heightCap);
-    bool multi = multiline && _textSize.height > lineHeight;
-    CGFloat row = multi ? padding : (height - 19) / 2;
+    CGFloat row = _wrapsText ? padding : (height - 19) / 2;
     _languageRect = NSMakeRect(19, row, label, 19);
     _closeRect = NSMakeRect(layoutWidth - 23, row, 16, 19);
     _useRect = (ready && !style.read_only) ? NSMakeRect(NSMinX(_closeRect) - actionW - 3, row + 1, actionW, 17) : NSZeroRect;
     _copyRect = (ready && style.read_only) ? NSMakeRect(NSMinX(_closeRect) - actionW - 3, row + 1, actionW, 17) : NSZeroRect;
     _loadingRect = loading ? NSMakeRect(NSMinX(_closeRect) - actionW - 3, row + 1, actionW, 17) : NSZeroRect;
-    _textRect = NSMakeRect(NSMaxX(_languageRect) + 6, multi ? padding : (height - viewport) / 2,
+    _textRect = NSMakeRect(NSMaxX(_languageRect) + 6, _wrapsText ? padding : (height - viewport) / 2,
         textWidth, viewport);
 
     NSRect frame;
@@ -562,8 +576,7 @@ void echo_overlay_render(const EchoOverlay *overlay) {
         style.text = style.language = style.target_lang = style.font = style.app_id = NULL;
         dispatch_async(dispatch_get_main_queue(), ^{
             ++visibility_generation;
-            if (style.status == Ready && !style.read_only &&
-                ([appId isEqualToString:@"com.openai.codex"] || [appId isEqualToString:@"com.google.antigravity"])) {
+            if (style.status == Ready && !style.read_only && appId.length) {
                 os_log_debug(OS_LOG_DEFAULT, "EchoType editor translation ready: %{public}@", appId);
             }
             [content apply:style language:language targetLang:targetLang appId:appId text:text font:font];

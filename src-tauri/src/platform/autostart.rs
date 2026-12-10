@@ -138,28 +138,31 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::AUTOSTART_ARG;
+    use crate::platform::BUNDLE_IDENTIFIER;
     use anyhow::{Context, Result};
     use std::fs;
     use std::path::PathBuf;
 
-    fn plist_path() -> Result<PathBuf> {
+    const LEGACY_PLIST: &str = "com.echotype.app.plist";
+
+    fn launch_agents_dir() -> Result<PathBuf> {
         let home = std::env::var_os("HOME").context("HOME environment variable not set")?;
         Ok(PathBuf::from(home)
             .join("Library")
-            .join("LaunchAgents")
-            .join("com.echotype.app.plist"))
+            .join("LaunchAgents"))
     }
 
     pub fn is_autostart_enabled() -> Result<bool> {
-        Ok(plist_path()?.exists())
+        let directory = launch_agents_dir()?;
+        Ok(directory.join(format!("{BUNDLE_IDENTIFIER}.plist")).exists()
+            || directory.join(LEGACY_PLIST).exists())
     }
 
     pub fn set_autostart_enabled(enabled: bool) -> Result<bool> {
-        let path = plist_path()?;
+        let directory = launch_agents_dir()?;
+        let path = directory.join(format!("{BUNDLE_IDENTIFIER}.plist"));
         if enabled {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
+            fs::create_dir_all(&directory)?;
             let exe = std::env::current_exe().context("Failed to locate EchoType executable")?;
             let plist = format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -167,7 +170,7 @@ mod imp {
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.echotype.app</string>
+  <string>{BUNDLE_IDENTIFIER}</string>
   <key>ProgramArguments</key>
   <array>
     <string>{}</string>
@@ -182,10 +185,19 @@ mod imp {
                 AUTOSTART_ARG
             );
             fs::write(&path, plist)?;
-        } else if path.exists() {
-            fs::remove_file(&path)?;
+        } else {
+            remove_plist(&path)?;
         }
+        remove_plist(&directory.join(LEGACY_PLIST))?;
         Ok(enabled)
+    }
+
+    fn remove_plist(path: &std::path::Path) -> Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
