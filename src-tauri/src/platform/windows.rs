@@ -25,19 +25,20 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LCONTROL,
-    VK_LMENU, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RWIN, VK_SHIFT,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
-    GetWindowRect, GetWindowThreadProcessId, SetWindowsHookExW, TranslateMessage,
+    CallNextHookEx, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
+    GetMessageW, GetWindowRect, GetWindowThreadProcessId, SetWindowsHookExW, TranslateMessage,
     EVENT_OBJECT_FOCUS, EVENT_OBJECT_IME_CHANGE, EVENT_OBJECT_IME_HIDE, EVENT_OBJECT_IME_SHOW,
-    EVENT_OBJECT_TEXTSELECTIONCHANGED, EVENT_OBJECT_VALUECHANGE, EVENT_SYSTEM_FOREGROUND, HHOOK,
-    KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, GUITHREADINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    EVENT_OBJECT_TEXTSELECTIONCHANGED, EVENT_OBJECT_VALUECHANGE, EVENT_SYSTEM_FOREGROUND,
+    GUITHREADINFO, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
     WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
 };
 
-use super::ctrl_tap::CtrlTap;
+use super::ctrl_tap::{CtrlTap, TapKind};
 use crate::platform::windows_overlay::NativeOverlayHost;
 use crate::platform::{
     FocusedInputContext, InputSignal, OverlayAction, OverlayPlacement, OverlayRenderState,
@@ -56,11 +57,25 @@ static INPUT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static CTRL_TAP: RefCell<CtrlTap> = RefCell::default();
+    static ALT_TAP: RefCell<CtrlTap> = RefCell::default();
     static HELD_KEYS: RefCell<[bool; 256]> = const { RefCell::new([false; 256]) };
 }
 
 fn update_ctrl_tap(control: u8, other_input: bool) {
-    let signal = CTRL_TAP.with(|tap| tap.borrow_mut().update(control, other_input, monotonic_ms()));
+    let signal = CTRL_TAP.with(|tap| {
+        tap.borrow_mut()
+            .update_for(TapKind::Ctrl, control, other_input, monotonic_ms())
+    });
+    if let (Some(tx), Some(signal)) = (SIGNAL_TX.get(), signal) {
+        let _ = tx.try_send(signal);
+    }
+}
+
+fn update_alt_tap(alt: u8, other_input: bool) {
+    let signal = ALT_TAP.with(|tap| {
+        tap.borrow_mut()
+            .update_for(TapKind::Alt, alt, other_input, monotonic_ms())
+    });
     if let (Some(tx), Some(signal)) = (SIGNAL_TX.get(), signal) {
         let _ = tx.try_send(signal);
     }
@@ -376,6 +391,15 @@ unsafe fn query_selection_uia(uia: &IUIAutomation) -> Result<Option<FocusedInput
                     capability: ReadCapability::FullText,
                 }));
             }
+            return Ok(Some(FocusedInputContext {
+                app_id,
+                text: String::new(),
+                placeholder_hint: None,
+                input_rect: None,
+                is_password: false,
+                is_editable: false,
+                capability: ReadCapability::FullText,
+            }));
         }
     }
 
@@ -518,44 +542,73 @@ unsafe fn other_modifiers_down() -> bool {
     [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].into_iter().any(|key| key_is_down(key))
 }
 
+unsafe fn other_modifiers_down_for_alt() -> bool {
+    [VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN]
+        .into_iter()
+        .any(|key| key_is_down(key))
+}
+
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let msg = wparam.0 as u32;
         let kbd = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
         if kbd.flags.0 & LLKHF_INJECTED_FLAG == 0 {
-            let ctrl_key = match VIRTUAL_KEY(kbd.vkCode as u16) {
+            let vk = VIRTUAL_KEY(kbd.vkCode as u16);
+            let ctrl_key = match vk {
                 VK_CONTROL | VK_LCONTROL => 1,
                 VK_RCONTROL => 2,
                 _ => 0,
             };
-            let held = CTRL_TAP.with(|tap| tap.borrow().held());
+            let alt_key = match vk {
+                VK_MENU | VK_LMENU => 1,
+                VK_RMENU => 2,
+                _ => 0,
+            };
+            let ctrl_held = CTRL_TAP.with(|tap| tap.borrow().held());
+            let alt_held = ALT_TAP.with(|tap| tap.borrow().held());
             if down {
                 INPUT_GENERATION.fetch_add(1, Ordering::Relaxed);
             }
-            if ctrl_key == 0 {
+            if ctrl_key != 0 {
+                let next = if down { ctrl_held | ctrl_key } else { ctrl_held & !ctrl_key };
+                let other_keys = HELD_KEYS.with(|keys| keys.borrow().iter().any(|pressed| *pressed));
+                update_ctrl_tap(next, other_keys || other_modifiers_down());
+                update_alt_tap(alt_held, true);
+            } else if alt_key != 0 {
+                let next = if down { alt_held | alt_key } else { alt_held & !alt_key };
+                let other_keys = HELD_KEYS.with(|keys| keys.borrow().iter().any(|pressed| *pressed));
+                update_alt_tap(next, other_keys || other_modifiers_down_for_alt());
+                update_ctrl_tap(ctrl_held, true);
+            } else {
                 HELD_KEYS.with(|keys| {
                     if let Some(key) = keys.borrow_mut().get_mut(kbd.vkCode as usize) {
                         *key = down;
                     }
                 });
-                update_ctrl_tap(held, true);
+                update_ctrl_tap(ctrl_held, true);
+                update_alt_tap(alt_held, true);
                 if down {
                     if let Some(tx) = SIGNAL_TX.get() {
-                        let signal = match VIRTUAL_KEY(kbd.vkCode as u16) {
-                            VK_ESCAPE => InputSignal::EscapePressed,
-                            VK_RETURN => InputSignal::EnterPressed,
-                            VK_BACK | VK_DELETE => InputSignal::DeleteActivity,
-                            VIRTUAL_KEY(0x58) | VIRTUAL_KEY(0x5A) if held != 0 => InputSignal::DeleteActivity,
-                            _ => InputSignal::KeyActivity,
+                        let signal = match vk {
+                            VK_ESCAPE => Some(InputSignal::EscapePressed),
+                            VK_RETURN => Some(InputSignal::EnterPressed),
+                            VK_BACK | VK_DELETE => Some(InputSignal::DeleteActivity),
+                            VIRTUAL_KEY(0x58) | VIRTUAL_KEY(0x5A) if ctrl_held != 0 => {
+                                Some(InputSignal::DeleteActivity)
+                            }
+                            VK_SHIFT
+                            | VK_LSHIFT
+                            | VK_RSHIFT
+                            | VK_LWIN
+                            | VK_RWIN => None,
+                            _ => Some(InputSignal::KeyActivity),
                         };
-                        let _ = tx.try_send(signal);
+                        if let Some(signal) = signal {
+                            let _ = tx.try_send(signal);
+                        }
                     }
                 }
-            } else {
-                let next = if down { held | ctrl_key } else { held & !ctrl_key };
-                let other_keys = HELD_KEYS.with(|keys| keys.borrow().iter().any(|pressed| *pressed));
-                update_ctrl_tap(next, other_keys || other_modifiers_down());
             }
         }
     }
@@ -563,13 +616,27 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
 }
 
 unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let msg = wparam.0 as u32;
     if code >= 0 && matches!(
-        wparam.0 as u32,
+        msg,
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
     ) {
         INPUT_GENERATION.fetch_add(1, Ordering::Relaxed);
-        let held = CTRL_TAP.with(|tap| tap.borrow().held());
-        update_ctrl_tap(held, true);
+        let ctrl_held = CTRL_TAP.with(|tap| tap.borrow().held());
+        update_ctrl_tap(ctrl_held, true);
+        let alt_held = ALT_TAP.with(|tap| tap.borrow().held());
+        update_alt_tap(alt_held, true);
+        if matches!(
+            msg,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+        ) {
+            let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            if super::windows_overlay::is_visible_overlay_outside_point(ms.pt.x, ms.pt.y) {
+                if let Some(tx) = SIGNAL_TX.get() {
+                    let _ = tx.try_send(InputSignal::OutsideClick);
+                }
+            }
+        }
     }
     CallNextHookEx(None, code, wparam, lparam)
 }
@@ -942,6 +1009,22 @@ impl PlatformBridge for WindowsBridge {
         clipboard
             .set_text(text.to_string())
             .context("Failed to copy translation to clipboard")
+    }
+
+    fn has_active_selection(&self) -> Option<bool> {
+        let Ok(_guard) = self.uia_lock.lock() else {
+            return None;
+        };
+        let (reply_tx, reply_rx) = std_mpsc::channel();
+        if self.uia_tx.send((UiaQueryKind::Selection, reply_tx)).is_err() {
+            return None;
+        }
+        match reply_rx.recv_timeout(Duration::from_millis(120)) {
+            Ok(Ok(Some(ctx))) if ctx.capability == ReadCapability::FullText => {
+                Some(!ctx.text.trim().is_empty())
+            }
+            _ => None,
+        }
     }
 
     fn render_overlay(&self, state: OverlayRenderState) -> Result<()> {

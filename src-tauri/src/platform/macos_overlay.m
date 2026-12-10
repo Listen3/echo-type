@@ -36,6 +36,7 @@ enum {
 };
 
 static EchoActionCallback action_callback;
+static bool overlay_menu_open = false;
 
 static NSColor *color(uint32_t rgba, CGFloat alpha) {
     return [NSColor colorWithSRGBRed:(rgba >> 24) / 255.0 green:((rgba >> 16) & 255) / 255.0
@@ -100,7 +101,7 @@ static NSRect selection_panel_frame(NSRect anchor, NSSize size, NSRect screen) {
 @property(nonatomic, copy) NSString *appId;
 @property(nonatomic, strong) NSAttributedString *text;
 @property(nonatomic, strong) NSTrackingArea *tracker;
-@property(nonatomic) NSRect languageRect, textRect, useRect, copyRect, closeRect;
+@property(nonatomic) NSRect languageRect, textRect, useRect, copyRect, loadingRect, closeRect;
 @property(nonatomic) NSSize textSize;
 @property(nonatomic) CGFloat opacity, scrollOffset, maxScroll;
 @property(nonatomic) bool hover, dragging, userScrolled, copiedFeedback;
@@ -273,7 +274,9 @@ static NSString *truncate_app_id(NSString *appId) {
     [menu addItem:[self makeMenuItem:@"关闭悬浮框" tag:Dismiss enabled:YES]];
 
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    overlay_menu_open = true;
     [menu popUpMenuPositioningItem:nil atLocation:point inView:self];
+    overlay_menu_open = false;
 }
 
 - (void)scrollWheel:(NSEvent *)event {
@@ -312,6 +315,25 @@ static void draw_label(NSString *string, NSRect rect, NSFont *font, NSColor *for
         CGFloat alpha = 0.625 + 0.375 * sin(NSProcessInfo.processInfo.systemUptime * 4.5);
         [color(p.accent, alpha) setFill];
         [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(NSMaxX(_languageRect), NSMinY(_languageRect) + 1, 5, 5)] fill];
+        if (!NSIsEmptyRect(_loadingRect)) {
+            [color(p.button, 1) setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:_loadingRect xRadius:4 yRadius:4] fill];
+            CGFloat cx = NSMidX(_loadingRect);
+            CGFloat cy = NSMidY(_loadingRect);
+            CGFloat r = 4.3;
+            [color(p.muted, 0.28) setStroke];
+            NSBezierPath *track = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - r, cy - r, r * 2, r * 2)];
+            track.lineWidth = 1.3;
+            [track stroke];
+            double deg = fmod(NSProcessInfo.processInfo.systemUptime * 360.0, 360.0);
+            [color(p.accent, 0.95) setStroke];
+            NSBezierPath *arc = [NSBezierPath bezierPath];
+            arc.lineWidth = 1.5;
+            arc.lineCapStyle = NSLineCapStyleRound;
+            [arc appendBezierPathWithArcWithCenter:NSMakePoint(cx, cy) radius:r
+                startAngle:deg endAngle:deg + 220.0 clockwise:NO];
+            [arc stroke];
+        }
     }
     if (_style.status == Ready) {
         if (_style.read_only) {
@@ -415,8 +437,9 @@ static void draw_label(NSString *string, NSRect rect, NSFont *font, NSColor *for
         NSFontAttributeName:[NSFont systemFontOfSize:10 weight:NSFontWeightMedium]
     }].width));
     bool ready = style.status == Ready;
-    CGFloat actionW = ready ? (style.read_only ? 20 : 34) : 0;
-    CGFloat chrome = 7 + 6 + 6 + label + 6 + 6 + (ready ? (actionW + 3) : 0) + 16 + 7;
+    bool loading = style.status == Loading;
+    CGFloat actionW = ready ? (style.read_only ? 20 : 34) : (loading ? 20 : 0);
+    CGFloat chrome = 7 + 6 + 6 + label + 6 + 6 + (actionW > 0 ? (actionW + 3) : 0) + 16 + 7;
     CGFloat widthLimit = fmin(680, NSWidth(screen));
     CGFloat minimumWidth = fmin(140, widthLimit);
     if (style.input_width > 0) {
@@ -454,6 +477,7 @@ static void draw_label(NSString *string, NSRect rect, NSFont *font, NSColor *for
     _closeRect = NSMakeRect(layoutWidth - 23, row, 16, 19);
     _useRect = (ready && !style.read_only) ? NSMakeRect(NSMinX(_closeRect) - actionW - 3, row + 1, actionW, 17) : NSZeroRect;
     _copyRect = (ready && style.read_only) ? NSMakeRect(NSMinX(_closeRect) - actionW - 3, row + 1, actionW, 17) : NSZeroRect;
+    _loadingRect = loading ? NSMakeRect(NSMinX(_closeRect) - actionW - 3, row + 1, actionW, 17) : NSZeroRect;
     _textRect = NSMakeRect(NSMaxX(_languageRect) + 6, multi ? padding : (height - viewport) / 2,
         textWidth, viewport);
 
@@ -482,7 +506,7 @@ static void draw_label(NSString *string, NSRect rect, NSFont *font, NSColor *for
 
     if (style.status == Loading && !_timer) {
         __weak EchoOverlayView *view = self;
-        _timer = [NSTimer timerWithTimeInterval:1.0 / 20 repeats:YES block:^(__unused NSTimer *timer) {
+        _timer = [NSTimer timerWithTimeInterval:1.0 / 30 repeats:YES block:^(__unused NSTimer *timer) {
             view.needsDisplay = YES;
         }];
         [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
@@ -496,6 +520,14 @@ static void draw_label(NSString *string, NSRect rect, NSFont *font, NSColor *for
 static EchoPanel *panel;
 static EchoOverlayView *content;
 static NSUInteger visibility_generation;
+
+bool echo_overlay_is_visible_and_outside(double cg_x, double cg_y) {
+    if (!panel || !panel.visible || overlay_menu_open) {
+        return false;
+    }
+    NSPoint point = NSMakePoint(cg_x, desktop_top() - cg_y);
+    return !NSPointInRect(point, panel.frame);
+}
 
 void echo_overlay_start(EchoActionCallback callback) {
     dispatch_async(dispatch_get_main_queue(), ^{

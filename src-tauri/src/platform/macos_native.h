@@ -19,11 +19,11 @@ typedef struct {
 
 enum EchoSignal {
     EchoForeground, EchoFocus, EchoValue, EchoSelection, EchoImeStart,
-    EchoImeChange, EchoImeEnd, EchoKey, EchoDelete, EchoEnter, EchoEscape
+    EchoImeChange, EchoImeEnd, EchoKey, EchoDelete, EchoEnter, EchoEscape, EchoOutsideClick
 };
 
 typedef void (*EchoSignalCallback)(int32_t);
-typedef void (*EchoCtrlCallback)(uint8_t, bool, uint64_t);
+typedef void (*EchoCtrlCallback)(uint8_t, uint8_t, bool, uint64_t);
 typedef void (*EchoActionCallback)(int32_t, int32_t, int32_t);
 
 typedef struct {
@@ -43,6 +43,7 @@ bool echo_system_dark(void);
 void echo_watch(EchoSignalCallback callback, EchoCtrlCallback control);
 bool echo_read_input(EchoInput *out, bool copy);
 bool echo_read_selection(EchoInput *out);
+int32_t echo_has_selection(void);
 bool echo_copy_clipboard(const uint8_t *text, size_t length);
 void echo_free_input(EchoInput *input);
 bool echo_replace_input(const uint8_t *text, size_t length,
@@ -50,3 +51,4 @@ bool echo_replace_input(const uint8_t *text, size_t length,
 void echo_overlay_start(EchoActionCallback callback);
 void echo_overlay_render(const EchoOverlay *overlay);
 void echo_overlay_hide(bool fade);
+bool echo_overlay_is_visible_and_outside(double cg_x, double cg_y);

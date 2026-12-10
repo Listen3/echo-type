@@ -2,6 +2,12 @@ use super::InputSignal;
 
 const MAX_TAP_MS: u64 = 350;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TapKind {
+    Ctrl,
+    Alt,
+}
+
 #[derive(Default)]
 pub(super) struct CtrlTap {
     held: u8,
@@ -10,10 +16,21 @@ pub(super) struct CtrlTap {
 }
 
 impl CtrlTap {
-    // The mask tracks physical Ctrl keys so releasing one while holding the other
-    // never completes a gesture. Any other input invalidates the entire hold.
+    #[cfg(test)]
     pub(super) fn update(
         &mut self,
+        held: u8,
+        other_input: bool,
+        timestamp_ms: u64,
+    ) -> Option<InputSignal> {
+        self.update_for(TapKind::Ctrl, held, other_input, timestamp_ms)
+    }
+
+    // The mask tracks physical modifier keys so releasing one while holding the other
+    // never completes a gesture. Any other input invalidates the entire hold.
+    pub(super) fn update_for(
+        &mut self,
+        kind: TapKind,
         held: u8,
         other_input: bool,
         timestamp_ms: u64,
@@ -21,7 +38,7 @@ impl CtrlTap {
         let previous = std::mem::replace(&mut self.held, held);
         if other_input || previous != 0 && held != 0 && previous != held {
             self.started_at = None;
-            return self.interrupt();
+            return self.interrupt(kind);
         }
         if previous == 0 && held.count_ones() == 1 {
             self.started_at = Some(timestamp_ms);
@@ -32,15 +49,21 @@ impl CtrlTap {
                 .is_some_and(|started| timestamp_ms.saturating_sub(started) <= MAX_TAP_MS)
             {
                 self.tap_pending = true;
-                return Some(InputSignal::CtrlSoloTap(timestamp_ms));
+                return Some(match kind {
+                    TapKind::Ctrl => InputSignal::CtrlSoloTap(timestamp_ms),
+                    TapKind::Alt => InputSignal::AltSoloTap,
+                });
             }
-            return self.interrupt();
+            return self.interrupt(kind);
         }
         None
     }
 
-    fn interrupt(&mut self) -> Option<InputSignal> {
-        std::mem::take(&mut self.tap_pending).then_some(InputSignal::CtrlTapInterrupted)
+    fn interrupt(&mut self, kind: TapKind) -> Option<InputSignal> {
+        match (kind, std::mem::take(&mut self.tap_pending)) {
+            (TapKind::Ctrl, true) => Some(InputSignal::CtrlTapInterrupted),
+            _ => None,
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -96,5 +119,29 @@ mod tests {
         ));
         tap.update(1, false, 200);
         assert!(tap.update(0, false, 551).is_none());
+    }
+
+    #[test]
+    fn alt_solo_tap_triggers_cleanly_and_ignores_chords_and_long_holds() {
+        let mut alt = CtrlTap::default();
+        assert!(alt.update_for(TapKind::Alt, 1, false, 100).is_none());
+        assert!(matches!(
+            alt.update_for(TapKind::Alt, 0, false, 160),
+            Some(InputSignal::AltSoloTap)
+        ));
+
+        // Alt+Tab / Alt+Enter chord rejects trigger
+        assert!(alt.update_for(TapKind::Alt, 1, false, 300).is_none());
+        assert!(alt.update_for(TapKind::Alt, 1, true, 320).is_none());
+        assert!(alt.update_for(TapKind::Alt, 0, false, 350).is_none());
+
+        // Overlapping Left+Right Alt or long hold rejects trigger
+        assert!(alt.update_for(TapKind::Alt, 1, false, 400).is_none());
+        assert!(alt.update_for(TapKind::Alt, 3, false, 420).is_none());
+        assert!(alt.update_for(TapKind::Alt, 0, false, 450).is_none());
+
+        assert!(alt.update_for(TapKind::Alt, 2, false, 500).is_none());
+        assert!(alt.update_for(TapKind::Alt, 2, false, 860).is_none());
+        assert!(alt.update_for(TapKind::Alt, 0, false, 880).is_none());
     }
 }

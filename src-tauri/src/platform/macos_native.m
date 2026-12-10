@@ -399,6 +399,42 @@ bool echo_copy_clipboard(const uint8_t *text, size_t length) {
     }
 }
 
+int32_t echo_has_selection(void) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted() || IsSecureEventInputEnabled()) return -1;
+        NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+        pid_t pid = app.processIdentifier;
+        if (pid <= 0 || pid == getpid()) return -1;
+        id focus = focused_element(pid);
+        NSArray *chain = ancestors(focus);
+        if (secure_chain(chain)) return -1;
+        bool saw_empty = false;
+        for (id node in chain) {
+            AXUIElementRef el = ax_element(node);
+            if (!el) continue;
+            id rawSelected = attribute(el, kAXSelectedTextAttribute);
+            if ([rawSelected isKindOfClass:NSAttributedString.class]) {
+                rawSelected = [rawSelected string];
+            }
+            if ([rawSelected isKindOfClass:NSString.class]) {
+                NSString *cleaned = clean_text(rawSelected);
+                if ([[cleaned stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] length] > 0) {
+                    return 1;
+                }
+                saw_empty = true;
+            }
+            CFRange range;
+            if (ax_value(attribute(el, kAXSelectedTextRangeAttribute), kAXValueCFRangeType, &range)) {
+                if (range.length > 0) {
+                    return 1;
+                }
+                saw_empty = true;
+            }
+        }
+        return saw_empty ? 0 : -1;
+    }
+}
+
 void echo_free_input(EchoInput *input) {
     free(input->app_id);
     free(input->text);
@@ -507,11 +543,18 @@ static uint8_t control_mask(CGEventFlags flags) {
     return sides ?: 1;
 }
 
+static uint8_t alt_mask(CGEventFlags flags) {
+    if (!(flags & kCGEventFlagMaskAlternate)) return 0;
+    uint8_t sides = ((flags & NX_DEVICELALTKEYMASK) ? 1 : 0) | ((flags & NX_DEVICERALTKEYMASK) ? 2 : 0);
+    return sides ?: 1;
+}
+
 static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *data) {
     (void)proxy;
     EchoWatcher *watch = (__bridge EchoWatcher *)data;
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        watch.control(0, true, 0);
+        watch.control(0, 0, true, 0);
+        watch.control(1, 0, true, 0);
         memset(held_keys, 0, sizeof(held_keys));
         atomic_fetch_add_explicit(&input_generation, 1, memory_order_relaxed);
         if (watch.tap) CGEventTapEnable(watch.tap, true);
@@ -525,31 +568,45 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
         ? (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) : 0;
     CGEventFlags flags = CGEventGetFlags(event);
     uint8_t control = control_mask(flags);
+    uint8_t alt = alt_mask(flags);
     bool ctrl_event = type == kCGEventFlagsChanged && (key == kVK_Control || key == kVK_RightControl);
+    bool alt_event = type == kCGEventFlagsChanged && (key == kVK_Option || key == kVK_RightOption);
     bool secure = IsSecureEventInputEnabled();
     if (key_event && key < sizeof(held_keys) / sizeof(held_keys[0])) {
         held_keys[key] = type == kCGEventKeyDown;
     }
-    bool other_input = !ctrl_event || secure || !watch.trusted || watch.pid == getpid()
+    bool ctrl_other = !ctrl_event || secure || !watch.trusted || watch.pid == getpid()
         || (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift
             | kCGEventFlagMaskSecondaryFn));
-    if (ctrl_event && control && !other_input) {
-        for (size_t i = 0; i < sizeof(held_keys) / sizeof(held_keys[0]); ++i) {
-            if (held_keys[i]) {
-                other_input = true;
-                break;
-            }
+    bool alt_other = !alt_event || secure || !watch.trusted || watch.pid == getpid()
+        || (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskShift
+            | kCGEventFlagMaskSecondaryFn));
+    if ((ctrl_event && control && !ctrl_other) || (alt_event && alt && !alt_other)) {
+        bool any_pressed = false;
+        for (size_t i = 0; i < sizeof(held_keys) / sizeof(held_keys[0]) && !any_pressed; ++i) {
+            any_pressed = held_keys[i];
         }
-        for (CGMouseButton button = 0; button < 5 && !other_input; ++button) {
-            other_input = CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, button);
+        for (CGMouseButton button = 0; button < 5 && !any_pressed; ++button) {
+            any_pressed = CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, button);
+        }
+        if (any_pressed) {
+            ctrl_other = true;
+            alt_other = true;
         }
     }
-    if (type == kCGEventKeyDown || mouse_press || type == kCGEventScrollWheel || (ctrl_event && control)) {
+    if (type == kCGEventKeyDown || mouse_press || type == kCGEventScrollWheel
+        || (ctrl_event && control) || (alt_event && alt)) {
         atomic_fetch_add_explicit(&input_generation, 1, memory_order_relaxed);
     }
-    watch.control(control, other_input, CGEventGetTimestamp(event) / NSEC_PER_MSEC);
+    uint64_t ts_ms = CGEventGetTimestamp(event) / NSEC_PER_MSEC;
+    watch.control(0, control, ctrl_other, ts_ms);
+    watch.control(1, alt, alt_other, ts_ms);
 
     if (mouse_press) {
+        CGPoint loc = CGEventGetLocation(event);
+        if (echo_overlay_is_visible_and_outside(loc.x, loc.y) && watch.signal) {
+            watch.signal(EchoOutsideClick);
+        }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             [watch refreshFocus];
         });
@@ -586,7 +643,8 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
         if (_renderer_app_id && !_editor && trusted) [self refreshFocus];
         return;
     }
-    _control(0, true, 0);
+    _control(0, 0, true, 0);
+    _control(1, 0, true, 0);
     atomic_fetch_add_explicit(&input_generation, 1, memory_order_relaxed);
     [self endComposition];
     if (_observer) {

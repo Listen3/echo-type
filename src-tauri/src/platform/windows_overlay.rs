@@ -40,17 +40,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer,
-    LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage,
-    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HCURSOR, HMENU, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TPM_TOPALIGN, ULW_ALPHA, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect,
+    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx,
+    TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HCURSOR, HMENU,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TPM_TOPALIGN, ULW_ALPHA, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NULL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::UiTheme;
@@ -68,10 +68,32 @@ const SHADOW_PAD: f32 = 4.0;
 
 static OVERLAY_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static OVERLAY_MENU_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
 pub(crate) fn is_overlay_menu_suppressing_focus() -> bool {
     OVERLAY_MENU_OPEN.load(Ordering::Acquire)
         || monotonic_ms() < OVERLAY_MENU_SUPPRESS_UNTIL_MS.load(Ordering::Acquire)
+}
+
+pub(crate) fn is_visible_overlay_outside_point(x: i32, y: i32) -> bool {
+    if is_overlay_menu_suppressing_focus() {
+        return false;
+    }
+    let raw = OVERLAY_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return false;
+        }
+        x < rc.left || x > rc.right || y < rc.top || y > rc.bottom
+    }
 }
 
 const MENU_CMD_COPY: usize = 1001;
@@ -717,6 +739,7 @@ unsafe fn run_overlay_thread(
 
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state_box) as isize);
     let raw_hwnd = hwnd.0 as isize;
+    OVERLAY_HWND.store(raw_hwnd, Ordering::Release);
     hwnd_slot.store(raw_hwnd, Ordering::Release);
     let _ = ready_tx.send(Ok(raw_hwnd));
 
@@ -770,7 +793,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let is_loading = next_state.status == NativeOverlayStatus::Translating;
                 if is_loading && !st.timer_active {
                     st.breathe_start = Instant::now();
-                    SetTimer(hwnd, TIMER_BREATHE, 40, None);
+                    SetTimer(hwnd, TIMER_BREATHE, 33, None);
                     st.timer_active = true;
                 } else if !is_loading && st.timer_active {
                     let _ = KillTimer(hwnd, TIMER_BREATHE);
@@ -1023,6 +1046,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(1)
         }
         WM_NCDESTROY => {
+            OVERLAY_HWND.store(0, Ordering::Release);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Box::from_raw(ptr));
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1036,7 +1060,7 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
         return;
     };
     let trimmed = state.text.trim();
-    if trimmed.is_empty() && state.status != NativeOverlayStatus::Error {
+    if trimmed.is_empty() && state.status == NativeOverlayStatus::Ready {
         return;
     }
 
@@ -1121,8 +1145,12 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
         return;
     };
 
-    let display_text = if state.status == NativeOverlayStatus::Error && trimmed.is_empty() {
-        "翻译失败".to_string()
+    let display_text = if trimmed.is_empty() {
+        match state.status {
+            NativeOverlayStatus::Error => "翻译失败".to_string(),
+            NativeOverlayStatus::Translating => "正在翻译…".to_string(),
+            NativeOverlayStatus::Ready => String::new(),
+        }
     } else {
         trimmed.to_string()
     };
@@ -1140,6 +1168,7 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
     let _ = measure_layout.GetMetrics(&mut single_metrics);
 
     let is_ready = state.status == NativeOverlayStatus::Ready;
+    let is_translating = state.status == NativeOverlayStatus::Translating;
     let lang_text = lang_short_label(&state.target_lang);
     let lang_utf16 = to_utf16(&lang_text);
     let lang_format = st
@@ -1175,11 +1204,13 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
         } else {
             34.0
         }
+    } else if is_translating {
+        20.0
     } else {
         0.0
     };
     let close_btn_w: f32 = 16.0;
-    let right_group_w = if is_ready {
+    let right_group_w = if action_btn_w > 0.0 {
         action_btn_w + 3.0 + close_btn_w
     } else {
         close_btn_w
@@ -1265,7 +1296,11 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
     let text_x = lang_x + lang_badge_w + gap;
     let close_x = card_right - right_pad - close_btn_w;
     let use_x = close_x - 3.0 - action_btn_w;
-    let text_right = if is_ready { use_x - gap } else { close_x - gap };
+    let text_right = if action_btn_w > 0.0 {
+        use_x - gap
+    } else {
+        close_x - gap
+    };
     let text_top = if single_line_mode {
         card_top + (card_h - final_metrics.height) * 0.5 + 0.8
     } else {
@@ -1559,8 +1594,68 @@ unsafe fn render_current_frame(hwnd: HWND, st: &mut WindowState) {
             }
         }
 
-        // 6. Right action buttons ("使用" or Copy icon + "×")
+        // 6. Right action buttons (loading spinner, "使用", Copy icon + "×")
         let ctrl_alpha = if st.hovered { 1.0 } else { 0.65 };
+        if is_translating {
+            let loading_rect = DipRect {
+                left: use_x,
+                top: top_row_y + 1.0,
+                right: use_x + action_btn_w,
+                bottom: top_row_y + 18.0,
+            };
+            if let Ok(btn_bg_brush) = st
+                .render_target
+                .CreateSolidColorBrush(&with_alpha(palette.btn_bg, ctrl_alpha), None)
+            {
+                st.render_target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: loading_rect.to_d2d(),
+                        radiusX: 4.0,
+                        radiusY: 4.0,
+                    },
+                    &btn_bg_brush,
+                );
+            }
+            let cx = (loading_rect.left + loading_rect.right) * 0.5;
+            let cy = (loading_rect.top + loading_rect.bottom) * 0.5;
+            let r = 4.3_f32;
+            if let Ok(track_brush) = st
+                .render_target
+                .CreateSolidColorBrush(&with_alpha(palette.muted_color, 0.28), None)
+            {
+                let ring = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: r,
+                    radiusY: r,
+                };
+                st.render_target.DrawEllipse(&ring, &track_brush, 1.3, None);
+            }
+            if let Ok(spin_brush) = st
+                .render_target
+                .CreateSolidColorBrush(&with_alpha(palette.loading_accent, 0.95), None)
+            {
+                let theta0 = st.breathe_start.elapsed().as_secs_f32() * 6.5;
+                let arc_rad = std::f32::consts::PI * (220.0 / 180.0);
+                let steps = 12usize;
+                for i in 0..steps {
+                    let a0 = theta0 + arc_rad * (i as f32 / steps as f32);
+                    let a1 = theta0 + arc_rad * ((i + 1) as f32 / steps as f32);
+                    st.render_target.DrawLine(
+                        D2D_POINT_2F {
+                            x: cx + r * a0.cos(),
+                            y: cy + r * a0.sin(),
+                        },
+                        D2D_POINT_2F {
+                            x: cx + r * a1.cos(),
+                            y: cy + r * a1.sin(),
+                        },
+                        &spin_brush,
+                        1.5,
+                        None,
+                    );
+                }
+            }
+        }
         if let Some(copy_rect) = st.hits.copy_rect {
             let is_copied = st.copied_until.is_some_and(|until| Instant::now() < until);
             if let Ok(btn_bg_brush) = st

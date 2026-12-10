@@ -97,10 +97,8 @@ mod tests {
     #[test]
     fn cached_openai_translations_are_scoped_to_the_active_profile() {
         let cache = TranslationCache::new(2);
-        let mut config = AppConfig {
-            active_provider: ProviderId::OpenAiCompat,
-            ..AppConfig::default()
-        };
+        let mut config = AppConfig::default();
+        config.active_provider = ProviderId::OpenAiCompat;
         let openai = CacheKey::new(&config, "zh", "en", "你好");
         cache.put(openai.clone(), "Hi".into());
         config.openai_compat.active_profile = OpenAiProfileId::Bailian;

@@ -16,7 +16,7 @@ Built with Rust and native OS graphics (**Direct2D / DirectWrite** on Windows, *
 - **Responsive Real-Time Editing**: Low-latency debounce (`300ms` fast MT / `420ms` LLM by default), TLS/TCP connection warmup, IME composition awareness, and instant session-cache recall when editing or deleting text.
 - **One-Step Replacement & Smart Fallback**: Press `Alt+Enter` (Windows) / `Cmd+Enter` (macOS) or click the translation / **Use** button to replace text safely (verifying source text & active app on macOS, with automatic clipboard backup and restoration). For custom-drawn / non-accessibility input boxes, pressing the shortcut automatically falls back to clipboard capture.
 - **Echo Mode & Manual Trigger**: Enabled by default for real-time translation as you type; disable **Echo Mode** for zero-distraction on-demand translation with `Alt+Enter` / `Cmd+Enter`.
-- **BYOK Multi-Engine Routing**: Supports DeepL (Free/Pro), Tencent Cloud TMT (TC3-HMAC-SHA256), and OpenAI-compatible APIs (OpenAI, DeepSeek, SiliconFlow, Alibaba Bailian, local Ollama with SSE streaming) with explicit **Apply** switching and one-click system prompt reset.
+- **BYOK Multi-Engine Routing**: Supports **OpenAI-compatible APIs** (**Alibaba Bailian Qwen-MT**, OpenAI, DeepSeek, SiliconFlow, local Ollama with SSE streaming), **DeepL** (Free/Pro), and **Tencent Cloud TMT** (TC3-HMAC-SHA256). Each OpenAI-compatible preset isolates its own settings, API key, and cache, activated explicitly via **Save and Apply** / **Apply**.
 - **8 Built-in Themes & Live Preview**: Customize window theme, opacity, font family/size, and max lines (1–5), with a live preview in Settings. The overlay sizes itself to the translation and uses the input width as its upper limit, with a minimum for narrow fields.
 - **Privacy & Scope Control**: Windows stores API keys in Credential Manager. macOS stores them in a private local file that only the current user can read or write. EchoType skips password fields and supports allowlists and blocklists by process name or app bundle ID.
 - **Zero-Server Auto-Update**: Checks [GitHub Releases](https://github.com/Listen3/echo-type/releases) directly from the sidebar version badge or tray menu and streams installers with live progress.
@@ -37,7 +37,7 @@ Grab the latest prebuilt installer from [**GitHub Releases**](https://github.com
 ### 1. Configure a Translation Engine
 
 1. Launch EchoType (tray / menu bar icon → **Settings**).
-2. Select a provider under **Providers**, enter your credentials or local Ollama endpoint, and test the connection. Each OpenAI-compatible preset stores its own settings and key. Click **Save and Apply** to activate the selected preset. For DeepL or Tencent TMT, click **Apply**.
+2. Select a provider under **Providers** (`OpenAI Compatible` is recommended—open the first **Alibaba Bailian** tab with `qwen-mt-flash` prefilled, or choose `DeepL` / `Tencent TMT`), enter your credentials or local Ollama endpoint, and test the connection. Each OpenAI-compatible preset stores its own settings and key; click **Save and Apply** to activate the selected preset, or **Apply** for DeepL / Tencent TMT.
 3. Choose your primary target language (`en`, `zh`, `ja`, `ko`, etc.) and optional bidirectional auto-switching from the sidebar quick picker or **General**.
 
 ### 2. Daily Workflow
@@ -62,9 +62,12 @@ Grab the latest prebuilt installer from [**GitHub Releases**](https://github.com
 
 | Engine | Category | Default Debounce | Notes |
 | --- | --- | --- | --- |
+| **OpenAI Compatible** *(Recommended: **Alibaba Bailian · Qwen-MT**)* | LLM / Dedicated MT Streaming | `420 ms` | Alibaba Bailian (native `translation_options` + streaming for Qwen-MT), OpenAI, DeepSeek, SiliconFlow, Ollama & custom prompts |
 | **DeepL API** | Fast MT | `300 ms` | Supports Free (`:fx`), Pro, and custom endpoints |
 | **Tencent Cloud TMT** | Fast MT | `300 ms` | Native TC3-HMAC-SHA256 signing |
-| **OpenAI Compatible** | LLM / Streaming | `420 ms` | OpenAI, DeepSeek, SiliconFlow, Ollama, custom prompts & SSE |
+
+> **Recommended Engine: Qwen-MT (Alibaba Bailian)**
+> Under **Settings → Providers → OpenAI Compatible → Alibaba Bailian**, we recommend `qwen-mt-flash` or `qwen-mt-plus`. EchoType natively integrates Qwen-MT's `translation_options` and streaming responses—delivering low latency, natural phrasing, strong terminology handling, and low cost for both Echo Mode and Selection Translation. *(Note: `qwen-mt-uni` targets multimodal documents; use `qwen-mt-flash`, `qwen-mt-lite`, or `qwen-mt-plus` for plain text.)*
 
 > Debounce delay can be customized in **Settings → General** (`80 ms` – `2500 ms`); standalone Pinyin composition automatically adds a short grace window.
 

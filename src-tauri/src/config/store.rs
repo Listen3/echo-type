@@ -37,6 +37,7 @@ pub enum SelectionTriggerMode {
     #[default]
     SingleCtrl,
     DoubleCtrl,
+    SingleAlt,
     Shortcut,
     Off,
 }
@@ -251,7 +252,7 @@ impl OpenAiProfileId {
             Self::SiliconFlow => ("https://api.siliconflow.cn/v1", "Qwen/Qwen2.5-7B-Instruct"),
             Self::Bailian => (
                 "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                "qwen-turbo",
+                "qwen-mt-flash",
             ),
             Self::Ollama => ("http://127.0.0.1:11434/v1", "qwen2.5:7b"),
             Self::Custom => ("", ""),
@@ -812,6 +813,9 @@ mod tests {
         assert!(from_empty.echo_mode);
         assert_eq!(from_empty.selection_trigger_mode, SelectionTriggerMode::SingleCtrl);
         assert_eq!(from_empty.selection_shortcut, "Alt+Q");
+
+        let with_alt: AppConfig = serde_json::from_str(r#"{"selectionTriggerMode":"singleAlt"}"#).unwrap();
+        assert_eq!(with_alt.selection_trigger_mode, SelectionTriggerMode::SingleAlt);
 
         let mut from_legacy: AppConfig =
             serde_json::from_str(r#"{"fallbackCaptureShortcut":"Alt+T","echoMode":false,"blacklist":["custom.exe"]}"#).unwrap();

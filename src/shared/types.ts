@@ -7,6 +7,7 @@ export type GuiTheme = "system" | "light" | "dark";
 export type SelectionTriggerMode =
   | "singleCtrl"
   | "doubleCtrl"
+  | "singleAlt"
   | "shortcut"
   | "off";
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import appIcon from "../../src-tauri/icons/64x64.png";
 import { ipc, LANG_LABELS, LANG_SHORT, LANG_ZH_HINT } from "../shared/ipc";
 import { OverlayText } from "../shared/OverlayText";
 import {
@@ -48,11 +49,15 @@ declare global {
 const DEFAULT_OPENAI_SYSTEM_PROMPT =
   "You are a precise real-time translator. Translate the user's input from {source} to {target}. Output ONLY the translated text with natural tone, preserving punctuation and formatting. Do not add explanations or quotes.";
 
-const OPENAI_PROFILES: { id: OpenAiProfileId; label: string }[] = [
+const OPENAI_PROFILES: {
+  id: OpenAiProfileId;
+  label: string;
+  recommended?: boolean;
+}[] = [
+  { id: "bailian", label: "阿里云百炼", recommended: true },
   { id: "openai", label: "OpenAI" },
   { id: "deepseek", label: "DeepSeek" },
   { id: "siliconflow", label: "硅基流动" },
-  { id: "bailian", label: "阿里云百炼" },
   { id: "ollama", label: "Ollama" },
   { id: "custom", label: "自定义" },
 ];
@@ -792,6 +797,16 @@ export function SettingsApp() {
     configured: boolean;
   }[] = [
     {
+      id: "openAiCompat",
+      label: "OpenAI 兼容",
+      desc: OPENAI_PROFILES.find(({ id }) => id === activeOpenaiProfile)?.label ?? "阿里云百炼",
+      configured:
+        !!savedOpenaiProfile.baseUrl.trim() && !!savedOpenaiProfile.model.trim() &&
+        (secrets.openaiKeyProfiles.includes(activeOpenaiProfile) ||
+          savedOpenaiProfile.baseUrl.includes("127.0.0.1") ||
+          savedOpenaiProfile.baseUrl.includes("localhost")),
+    },
+    {
       id: "deepl",
       label: "DeepL",
       desc: "Free / Pro",
@@ -802,16 +817,6 @@ export function SettingsApp() {
       label: "腾讯翻译",
       desc: "腾讯云 TMT",
       configured: secrets.hasTencentId && secrets.hasTencentKey,
-    },
-    {
-      id: "openAiCompat",
-      label: "OpenAI 兼容",
-      desc: OPENAI_PROFILES.find(({ id }) => id === activeOpenaiProfile)?.label ?? "OpenAI",
-      configured:
-        !!savedOpenaiProfile.baseUrl.trim() && !!savedOpenaiProfile.model.trim() &&
-        (secrets.openaiKeyProfiles.includes(activeOpenaiProfile) ||
-          savedOpenaiProfile.baseUrl.includes("127.0.0.1") ||
-          savedOpenaiProfile.baseUrl.includes("localhost")),
     },
   ];
   const activeProviderLabel =
@@ -828,12 +833,12 @@ export function SettingsApp() {
           {/* Brand Row */}
           <div className="px-1 pt-0.5 flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <span
-                className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center text-[11px] font-bold tracking-tight"
-                style={{ background: c.btnBg, color: c.btnText }}
-              >
-                ET
-              </span>
+              <img
+                src={appIcon}
+                alt="EchoType"
+                draggable={false}
+                className="w-6 h-6 shrink-0 object-contain"
+              />
               <span className="font-semibold text-[13px] tracking-tight">
                 EchoType
               </span>
@@ -1382,7 +1387,7 @@ export function SettingsApp() {
                       className="py-3 flex flex-wrap gap-1.5"
                       style={{ borderBottom: `1px solid ${c.border}` }}
                     >
-                      {OPENAI_PROFILES.map(({ id, label }) => {
+                      {OPENAI_PROFILES.map(({ id, label, recommended }) => {
                         const selected = id === selectedOpenaiProfile;
                         return (
                           <button
@@ -1391,14 +1396,25 @@ export function SettingsApp() {
                             aria-pressed={selected}
                             disabled={applyingProvider}
                             onClick={() => selectOpenaiProfile(id)}
-                            className="px-2.5 py-1 rounded-md text-xs cursor-pointer"
+                            className="px-2.5 py-1 rounded-md text-xs cursor-pointer inline-flex items-center gap-1.5"
                             style={{
                               background: selected ? c.accentSoft : c.subtleBg,
                               border: `1px solid ${selected ? c.btnBg : c.border}`,
                               color: c.text,
                             }}
                           >
-                            {label}
+                            <span>{label}</span>
+                            {recommended && (
+                              <span
+                                className="px-1.5 py-0.2 rounded text-[10px] font-medium leading-tight"
+                                style={{
+                                  background: c.greenSoft,
+                                  color: c.successText,
+                                }}
+                              >
+                                推荐
+                              </span>
+                            )}
                           </button>
                         );
                       })}
@@ -1445,7 +1461,9 @@ export function SettingsApp() {
                         hint={
                           openaiModels.length > 0
                             ? `已加载 ${openaiModels.length} 个模型，输入关键词可实时搜索`
-                            : "点击右侧获取模型列表，或直接输入模型 ID"
+                            : selectedOpenaiProfile === "bailian"
+                              ? "推荐 qwen-mt-flash / qwen-mt-plus（千问专用翻译模型），或点击右侧获取列表"
+                              : "点击右侧获取模型列表，或直接输入模型 ID"
                         }
                         c={c}
                       >
@@ -1763,9 +1781,13 @@ export function SettingsApp() {
                   <FlatRow
                     label="划词翻译触发方式"
                     hint={
-                      config.selectionTriggerMode === "shortcut" || config.selectionTriggerMode === "off"
-                        ? undefined
-                        : "单独按下并松开 Ctrl 时触发"
+                      config.selectionTriggerMode === "doubleCtrl"
+                        ? "连续按两次 Ctrl 触发"
+                        : config.selectionTriggerMode === "singleAlt"
+                          ? (isMac ? "单独按下并松开 Option 时触发" : "单独按下并松开 Alt 时触发")
+                          : config.selectionTriggerMode === "shortcut" || config.selectionTriggerMode === "off"
+                            ? undefined
+                            : "单独按下并松开 Ctrl 时触发"
                     }
                     c={c}
                   >
@@ -1780,6 +1802,10 @@ export function SettingsApp() {
                         [
                           { id: "singleCtrl" as SelectionTriggerMode, label: "单按 Ctrl" },
                           { id: "doubleCtrl" as SelectionTriggerMode, label: "双击 Ctrl" },
+                          {
+                            id: "singleAlt" as SelectionTriggerMode,
+                            label: isMac ? "单按 Option" : "单按 Alt",
+                          },
                           { id: "shortcut" as SelectionTriggerMode, label: "组合键" },
                           { id: "off" as SelectionTriggerMode, label: "关闭" },
                         ] as const
@@ -2859,16 +2885,28 @@ function ShortcutRecorder({
   );
 }
 
+function isRecommendedModel(model: string): boolean {
+  const lower = model.trim().toLowerCase();
+  return lower.startsWith("qwen-mt") && lower !== "qwen-mt-uni";
+}
+
 function filterAndRankModels(
   models: string[],
   query: string,
   filtering: boolean
 ): string[] {
-  if (!filtering) return models;
   const q = query.trim().toLowerCase();
-  if (!q) return models;
+  if (!filtering || !q) {
+    const rec: string[] = [];
+    const rest: string[] = [];
+    for (const model of models) {
+      if (isRecommendedModel(model)) rec.push(model);
+      else rest.push(model);
+    }
+    return [...rec, ...rest];
+  }
   const tokens = q.split(/\s+/).filter(Boolean);
-  const scored: { model: string; rank: number }[] = [];
+  const scored: { model: string; rank: number; rec: number }[] = [];
 
   for (const model of models) {
     const lower = model.toLowerCase();
@@ -2877,11 +2915,11 @@ function filterAndRankModels(
     if (lower === q) rank = 0;
     else if (lower.startsWith(q)) rank = 1;
     else if (lower.includes(q)) rank = 2;
-    scored.push({ model, rank });
+    scored.push({ model, rank, rec: isRecommendedModel(model) ? 1 : 0 });
   }
 
   scored.sort(
-    (a, b) => a.rank - b.rank || a.model.length - b.model.length
+    (a, b) => a.rank - b.rank || b.rec - a.rec || a.model.length - b.model.length
   );
   return scored.map((item) => item.model);
 }
@@ -3018,6 +3056,7 @@ function ModelCombobox({
                 visibleModels.map((model, idx) => {
                   const selected = model === value;
                   const highlighted = idx === activeIdx;
+                  const recommended = isRecommendedModel(model);
                   return (
                     <button
                       key={model}
@@ -3038,14 +3077,27 @@ function ModelCombobox({
                       }}
                     >
                       <span className="truncate">{model}</span>
-                      {selected && (
-                        <span
-                          className="text-[11px] shrink-0"
-                          style={{ color: c.btnBg }}
-                        >
-                          ✓
-                        </span>
-                      )}
+                      <span className="inline-flex items-center gap-1.5 shrink-0">
+                        {recommended && (
+                          <span
+                            className="px-1.5 py-0.2 rounded text-[10px] font-sans font-medium leading-tight"
+                            style={{
+                              background: c.greenSoft,
+                              color: c.successText,
+                            }}
+                          >
+                            推荐
+                          </span>
+                        )}
+                        {selected && (
+                          <span
+                            className="text-[11px]"
+                            style={{ color: c.btnBg }}
+                          >
+                            ✓
+                          </span>
+                        )}
+                      </span>
                     </button>
                   );
                 })

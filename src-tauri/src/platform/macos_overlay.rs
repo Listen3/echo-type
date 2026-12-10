@@ -80,6 +80,7 @@ pub fn render(state: OverlayRenderState) {
     let trimmed = state.text.trim();
     let text = match (state.status, trimmed.is_empty()) {
         (NativeOverlayStatus::Error, true) => "翻译失败",
+        (NativeOverlayStatus::Translating, true) => "正在翻译…",
         (_, true) => return,
         _ => trimmed,
     };

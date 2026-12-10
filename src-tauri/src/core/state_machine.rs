@@ -150,6 +150,7 @@ struct MachineData {
     is_preview_mode: bool,
     is_selection_mode: bool,
     selection_capturing: bool,
+    selection_started_at: Option<Instant>,
     last_ctrl_tap_at: Option<u64>,
     ime_composing: bool,
     ime_last_event_at: Option<Instant>,
@@ -470,15 +471,28 @@ impl StateMachine {
                     SelectionTriggerMode::DoubleCtrl => {
                         self.data.lock().await.register_ctrl_tap(timestamp_ms)
                     }
-                    SelectionTriggerMode::Shortcut | SelectionTriggerMode::Off => false,
+                    SelectionTriggerMode::SingleAlt
+                    | SelectionTriggerMode::Shortcut
+                    | SelectionTriggerMode::Off => false,
                 };
                 if should_trigger {
+                    self.trigger_selection_translate().await;
+                }
+            }
+            InputSignal::AltSoloTap => {
+                let cfg = self.config_store.get();
+                if cfg.enabled && cfg.selection_trigger_mode == SelectionTriggerMode::SingleAlt {
                     self.trigger_selection_translate().await;
                 }
             }
             InputSignal::EscapePressed => {
                 let is_vis = self.data.lock().await.overlay_visible;
                 if is_vis {
+                    self.dismiss().await;
+                }
+            }
+            InputSignal::OutsideClick => {
+                if self.data.lock().await.is_selection_mode {
                     self.dismiss().await;
                 }
             }
@@ -643,6 +657,32 @@ impl StateMachine {
             InputSignal::TextSelectionChanged => {
                 let mut data = self.data.lock().await;
                 if data.is_selection_mode {
+                    if data
+                        .selection_started_at
+                        .map(|t| t.elapsed() < Duration::from_millis(250))
+                        .unwrap_or(false)
+                    {
+                        return;
+                    }
+                    if let Some(prev) = data.selection_settle_task.take() {
+                        prev.abort();
+                    }
+                    let sm = Arc::clone(self);
+                    let handle = tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(SELECTION_SETTLE_DELAY).await;
+                        if !sm.data.lock().await.is_selection_mode {
+                            return;
+                        }
+                        let bridge = Arc::clone(&sm.bridge);
+                        let has_sel = tokio::task::spawn_blocking(move || bridge.has_active_selection())
+                            .await
+                            .ok()
+                            .flatten();
+                        if has_sel == Some(false) && sm.data.lock().await.is_selection_mode {
+                            sm.dismiss().await;
+                        }
+                    });
+                    data.selection_settle_task = Some(handle);
                     return;
                 }
                 if let Some(prev) = data.selection_settle_task.take() {
@@ -696,6 +736,9 @@ impl StateMachine {
                 data.key_settle_task = Some(self.spawn_settle_task(false, false, now));
             }
             InputSignal::KeyActivity => {
+                if self.data.lock().await.is_selection_mode {
+                    self.dismiss().await;
+                }
                 let now = Instant::now();
                 let mut data = self.data.lock().await;
                 data.last_key_activity = Some(now);
@@ -705,6 +748,9 @@ impl StateMachine {
                 data.key_settle_task = Some(self.spawn_settle_task(true, false, now));
             }
             InputSignal::DeleteActivity => {
+                if self.data.lock().await.is_selection_mode {
+                    self.dismiss().await;
+                }
                 let now = Instant::now();
                 let mut data = self.data.lock().await;
                 data.last_key_activity = Some(now);
@@ -724,6 +770,10 @@ impl StateMachine {
                 }
             }
             InputSignal::EnterPressed => {
+                if self.data.lock().await.is_selection_mode {
+                    self.dismiss().await;
+                    return;
+                }
                 let now = Instant::now();
                 let mut data = self.data.lock().await;
                 data.last_key_activity = Some(now);
@@ -2160,6 +2210,7 @@ impl StateMachine {
         data.current_replacement = None;
         data.is_preview_mode = false;
         data.is_selection_mode = false;
+        data.selection_started_at = None;
         data.ime_composing = false;
         data.ime_last_event_at = None;
         data.ime_suppressed = false;
@@ -2284,6 +2335,7 @@ impl StateMachine {
             data.in_flight_cancel = Some(cancel.clone());
             data.is_preview_mode = false;
             data.is_selection_mode = true;
+            data.selection_started_at = Some(Instant::now());
             data.ime_composing = false;
             data.ime_last_event_at = None;
             data.ime_suppressed = false;
@@ -2378,7 +2430,7 @@ impl StateMachine {
                 source_lang: pair.source_lang.clone(),
                 target_lang: pair.target_lang.clone(),
                 original_text: raw_text.clone(),
-                translated_text: String::new(),
+                translated_text: "正在翻译…".to_string(),
                 provider_name: cfg.active_provider.display_name().to_string(),
                 error_message: None,
             },
@@ -3140,19 +3192,23 @@ mod tests {
                 InputSignal::CtrlSoloTap(100),
                 InputSignal::CtrlTapInterrupted,
                 InputSignal::CtrlSoloTap(250),
+                InputSignal::AltSoloTap,
                 InputSignal::KeyActivity,
+                InputSignal::OutsideClick,
                 InputSignal::EscapePressed,
             ],
         );
-        assert_eq!(coalesced.len(), 8);
+        assert_eq!(coalesced.len(), 10);
         assert!(matches!(coalesced[0], InputSignal::DeleteActivity));
         assert!(matches!(coalesced[1], InputSignal::ValueChanged));
         assert!(matches!(coalesced[2], InputSignal::EnterPressed));
         assert!(matches!(coalesced[3], InputSignal::CtrlSoloTap(_)));
         assert!(matches!(coalesced[4], InputSignal::CtrlTapInterrupted));
         assert!(matches!(coalesced[5], InputSignal::CtrlSoloTap(250)));
-        assert!(matches!(coalesced[6], InputSignal::KeyActivity));
-        assert!(matches!(coalesced[7], InputSignal::EscapePressed));
+        assert!(matches!(coalesced[6], InputSignal::AltSoloTap));
+        assert!(matches!(coalesced[7], InputSignal::KeyActivity));
+        assert!(matches!(coalesced[8], InputSignal::OutsideClick));
+        assert!(matches!(coalesced[9], InputSignal::EscapePressed));
     }
 
     #[test]

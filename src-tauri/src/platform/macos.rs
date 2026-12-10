@@ -5,13 +5,15 @@ use std::sync::{Mutex, OnceLock};
 use anyhow::{anyhow, Result};
 use tokio::sync::mpsc::Sender;
 
+use super::ctrl_tap::{CtrlTap, TapKind};
 use super::{
     macos_overlay, FocusedInputContext, InputSignal, OverlayAction, OverlayRenderState,
     PermissionStatus, PlatformBridge, ReadCapability, ScreenRect,
 };
 
 thread_local! {
-    static CTRL_TAP: RefCell<super::ctrl_tap::CtrlTap> = RefCell::default();
+    static CTRL_TAP: RefCell<CtrlTap> = RefCell::default();
+    static ALT_TAP: RefCell<CtrlTap> = RefCell::default();
 }
 
 static SIGNALS: OnceLock<Sender<InputSignal>> = OnceLock::new();
@@ -50,9 +52,13 @@ struct NativeInput {
 extern "C" {
     fn echo_ax_trusted() -> bool;
     fn echo_system_dark() -> bool;
-    fn echo_watch(callback: extern "C" fn(i32), control: extern "C" fn(u8, bool, u64));
+    fn echo_watch(
+        callback: extern "C" fn(i32),
+        control: extern "C" fn(u8, u8, bool, u64),
+    );
     fn echo_read_input(output: *mut NativeInput, copy: bool) -> bool;
     fn echo_read_selection(output: *mut NativeInput) -> bool;
+    fn echo_has_selection() -> i32;
     fn echo_copy_clipboard(text: *const u8, length: usize) -> bool;
     fn echo_free_input(input: *mut NativeInput);
     fn echo_replace_input(
@@ -88,6 +94,7 @@ extern "C" fn signal_received(signal: i32) {
         8 => InputSignal::DeleteActivity,
         9 => InputSignal::EnterPressed,
         10 => InputSignal::EscapePressed,
+        11 => InputSignal::OutsideClick,
         _ => return,
     };
     if let Some(tx) = SIGNALS.get() {
@@ -95,8 +102,18 @@ extern "C" fn signal_received(signal: i32) {
     }
 }
 
-extern "C" fn control_changed(held: u8, other_input: bool, timestamp_ms: u64) {
-    let signal = CTRL_TAP.with(|tap| tap.borrow_mut().update(held, other_input, timestamp_ms));
+extern "C" fn control_changed(kind: u8, held: u8, other_input: bool, timestamp_ms: u64) {
+    let signal = match kind {
+        0 => CTRL_TAP.with(|tap| {
+            tap.borrow_mut()
+                .update_for(TapKind::Ctrl, held, other_input, timestamp_ms)
+        }),
+        1 => ALT_TAP.with(|tap| {
+            tap.borrow_mut()
+                .update_for(TapKind::Alt, held, other_input, timestamp_ms)
+        }),
+        _ => None,
+    };
     if let (Some(tx), Some(signal)) = (SIGNALS.get(), signal) {
         let _ = tx.try_send(signal);
     }
@@ -244,6 +261,14 @@ impl PlatformBridge for MacosBridge {
             Ok(())
         } else {
             Err(anyhow!("无法复制译文到剪贴板"))
+        }
+    }
+
+    fn has_active_selection(&self) -> Option<bool> {
+        match unsafe { echo_has_selection() } {
+            1 => Some(true),
+            0 => Some(false),
+            _ => None,
         }
     }
 

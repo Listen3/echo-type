@@ -79,6 +79,8 @@ pub enum InputSignal {
     EscapePressed,
     CtrlSoloTap(u64),
     CtrlTapInterrupted,
+    AltSoloTap,
+    OutsideClick,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +143,9 @@ pub trait PlatformBridge: Send + Sync {
     }
     fn copy_to_clipboard(&self, _text: &str) -> Result<()> {
         Ok(())
+    }
+    fn has_active_selection(&self) -> Option<bool> {
+        None
     }
     fn render_overlay(&self, state: OverlayRenderState) -> Result<()>;
     fn hide_native_overlay(&self, fade: bool) -> Result<()>;
