@@ -24,7 +24,7 @@ export type SecretKind =
   | "deeplApiKey"
   | "tencentSecretId"
   | "tencentSecretKey"
-  | "openAiApiKey";
+  | { openAiApiKey: OpenAiProfileId };
 
 export interface DeepLConfig {
   useFreeApi: boolean;
@@ -36,12 +36,31 @@ export interface TencentConfig {
   projectId: number;
 }
 
-export interface OpenAiCompatConfig {
+export type OpenAiProfileId =
+  | "openai"
+  | "deepseek"
+  | "siliconflow"
+  | "bailian"
+  | "ollama"
+  | "custom";
+
+export interface OpenAiProfileConfig {
   baseUrl: string;
   model: string;
   systemPrompt: string;
   stream: boolean;
   temperature: number;
+}
+
+export interface OpenAiCompatConfig {
+  activeProfile: OpenAiProfileId;
+  profiles: Record<OpenAiProfileId, OpenAiProfileConfig>;
+}
+
+export interface OpenAiProfileDraft {
+  profileId: OpenAiProfileId;
+  profile: OpenAiProfileConfig;
+  apiKey?: string;
 }
 
 export interface AppConfig {
@@ -77,7 +96,7 @@ export interface SecretStatus {
   hasDeeplKey: boolean;
   hasTencentId: boolean;
   hasTencentKey: boolean;
-  hasOpenaiKey: boolean;
+  openaiKeyProfiles: OpenAiProfileId[];
 }
 
 export type OverlayStatus = "translating" | "ready" | "error";

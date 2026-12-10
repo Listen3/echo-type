@@ -2,29 +2,39 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{OpenAiCompatConfig, ProviderId};
+use crate::config::{OpenAiProfileConfig, ProviderId};
 use crate::translator::{lang_display_name, ProviderKind, TranslateRequest, TranslatorProvider};
 
 pub struct OpenAiCompatProvider {
     http: reqwest::Client,
     api_key: String,
-    config: OpenAiCompatConfig,
+    config: OpenAiProfileConfig,
 }
 
 #[derive(Serialize)]
 struct ChatCompletionRequest<'a> {
     model: &'a str,
     messages: Vec<ChatMessage<'a>>,
-    temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
     stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    translation_options: Option<TranslationOptions<'a>>,
 }
 
 #[derive(Serialize)]
 struct ChatMessage<'a> {
-    role: &'a str,
-    content: &'a str,
+    role: &'static str,
+    content: Cow<'a, str>,
+}
+
+#[derive(Serialize)]
+struct TranslationOptions<'a> {
+    source_lang: &'a str,
+    target_lang: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -58,7 +68,7 @@ struct StreamDelta {
 }
 
 impl OpenAiCompatProvider {
-    pub fn new(http: reqwest::Client, api_key: String, config: OpenAiCompatConfig) -> Self {
+    pub fn new(http: reqwest::Client, api_key: String, config: OpenAiProfileConfig) -> Self {
         Self {
             http,
             api_key,
@@ -84,6 +94,48 @@ impl OpenAiCompatProvider {
             .replace("{target}", dst)
     }
 
+    fn request_body<'a>(
+        &'a self,
+        req: &'a TranslateRequest,
+        stream: bool,
+    ) -> Result<ChatCompletionRequest<'a>> {
+        let model = self.config.model.trim();
+        let normalized = model.to_ascii_lowercase();
+        if normalized == "qwen-mt-uni" {
+            anyhow::bail!(
+                "qwen-mt-uni 是全模态文档翻译模型，不支持纯文本 /chat/completions 接口。请改用 qwen-mt-flash 或 qwen-mt-lite。"
+            );
+        }
+
+        let user = ChatMessage {
+            role: "user",
+            content: Cow::Borrowed(&req.text),
+        };
+        let (messages, temperature, translation_options) = if normalized.starts_with("qwen-mt") {
+            (
+                vec![user],
+                None,
+                Some(TranslationOptions {
+                    source_lang: qwen_mt_language(&req.source_lang),
+                    target_lang: qwen_mt_language(&req.target_lang),
+                }),
+            )
+        } else {
+            let system = ChatMessage {
+                role: "system",
+                content: Cow::Owned(self.build_system_prompt(req)),
+            };
+            (vec![system, user], Some(self.config.temperature), None)
+        };
+        Ok(ChatCompletionRequest {
+            model,
+            messages,
+            temperature,
+            stream,
+            translation_options,
+        })
+    }
+
     fn build_request_builder(&self, url: &str) -> reqwest::RequestBuilder {
         let mut builder = self
             .http
@@ -94,6 +146,21 @@ impl OpenAiCompatProvider {
             builder = builder.header("Authorization", format!("Bearer {}", key));
         }
         builder
+    }
+}
+
+fn qwen_mt_language(code: &str) -> &str {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "auto" => "auto",
+        "zh" | "zh-cn" | "zh-hans" => "Chinese",
+        "zh-tw" | "zh_tw" | "zh-hant" => "Traditional Chinese",
+        "en" | "en-us" | "en-gb" => "English",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        "fr" => "French",
+        "de" => "German",
+        "es" => "Spanish",
+        _ => code.trim(),
     }
 }
 
@@ -117,22 +184,7 @@ impl TranslatorProvider for OpenAiCompatProvider {
 
     async fn translate(&self, req: TranslateRequest, cancel: CancellationToken) -> Result<String> {
         let url = self.endpoint();
-        let sys_prompt = self.build_system_prompt(&req);
-        let body = ChatCompletionRequest {
-            model: self.config.model.trim(),
-            messages: vec![
-                ChatMessage {
-                    role: "system",
-                    content: &sys_prompt,
-                },
-                ChatMessage {
-                    role: "user",
-                    content: &req.text,
-                },
-            ],
-            temperature: self.config.temperature,
-            stream: false,
-        };
+        let body = self.request_body(&req, false)?;
 
         let fut = self.build_request_builder(&url).json(&body).send();
         let resp = tokio::select! {
@@ -176,22 +228,9 @@ impl TranslatorProvider for OpenAiCompatProvider {
         }
 
         let url = self.endpoint();
-        let sys_prompt = self.build_system_prompt(&req);
-        let body = ChatCompletionRequest {
-            model: self.config.model.trim(),
-            messages: vec![
-                ChatMessage {
-                    role: "system",
-                    content: &sys_prompt,
-                },
-                ChatMessage {
-                    role: "user",
-                    content: &req.text,
-                },
-            ],
-            temperature: self.config.temperature,
-            stream: true,
-        };
+        let body = self.request_body(&req, true)?;
+        // Model Studio returns the entire translation so far for each Qwen-MT Plus chunk.
+        let cumulative = body.model.to_ascii_lowercase().starts_with("qwen-mt-plus");
 
         let fut = self.build_request_builder(&url).json(&body).send();
         let resp = tokio::select! {
@@ -206,7 +245,7 @@ impl TranslatorProvider for OpenAiCompatProvider {
         }
 
         let mut stream = resp.bytes_stream();
-        let mut buffer = String::new();
+        let mut buffer = Vec::new();
         let mut accumulated = String::new();
 
         loop {
@@ -219,16 +258,15 @@ impl TranslatorProvider for OpenAiCompatProvider {
                 break;
             };
             let bytes = chunk_res.context("读取 AI 流数据失败")?;
-            buffer.push_str(&String::from_utf8_lossy(&bytes));
+            buffer.extend_from_slice(&bytes);
 
-            while let Some(newline_pos) = buffer.find('\n') {
-                let line = buffer[..newline_pos].trim().to_string();
-                buffer.drain(..=newline_pos);
-
-                if line.is_empty() || !line.starts_with("data:") {
+            while let Some(newline_pos) = buffer.iter().position(|&byte| byte == b'\n') {
+                let line: Vec<_> = buffer.drain(..=newline_pos).collect();
+                let line = String::from_utf8_lossy(&line);
+                let Some(data) = line.trim().strip_prefix("data:") else {
                     continue;
-                }
-                let data = line.trim_start_matches("data:").trim();
+                };
+                let data = data.trim();
                 if data == "[DONE]" {
                     let final_text = accumulated.trim().to_string();
                     if final_text.is_empty() {
@@ -246,6 +284,9 @@ impl TranslatorProvider for OpenAiCompatProvider {
                         .and_then(|d| d.content)
                     {
                         if !delta.is_empty() {
+                            if cumulative {
+                                accumulated.clear();
+                            }
                             accumulated.push_str(&delta);
                             on_chunk(accumulated.clone());
                         }
@@ -346,6 +387,137 @@ pub async fn fetch_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn provider(model: &str) -> OpenAiCompatProvider {
+        OpenAiCompatProvider::new(
+            reqwest::Client::new(),
+            String::new(),
+            OpenAiProfileConfig {
+                base_url: "invalid-test-endpoint".into(),
+                model: model.into(),
+                ..OpenAiProfileConfig::default()
+            },
+        )
+    }
+
+    fn translation_request(source: &str, target: &str) -> TranslateRequest {
+        TranslateRequest {
+            text: "待翻译文本".into(),
+            source_lang: source.into(),
+            target_lang: target.into(),
+        }
+    }
+
+    #[test]
+    fn qwen_mt_flash_serializes_translation_options_for_both_request_modes() {
+        let provider = provider("  qwen-mt-flash  ");
+        for stream in [false, true] {
+            let request = translation_request("auto", "en");
+            let body =
+                serde_json::to_value(provider.request_body(&request, stream).unwrap()).unwrap();
+            assert_eq!(
+                body,
+                json!({
+                    "model": "qwen-mt-flash",
+                    "messages": [{ "role": "user", "content": "待翻译文本" }],
+                    "stream": stream,
+                    "translation_options": { "source_lang": "auto", "target_lang": "English" }
+                })
+            );
+        }
+        let request = translation_request(" zh ", "JA");
+        let body = serde_json::to_value(provider.request_body(&request, false).unwrap()).unwrap();
+        assert_eq!(
+            body["translation_options"],
+            json!({
+                "source_lang": "Chinese", "target_lang": "Japanese"
+            })
+        );
+    }
+
+    #[test]
+    fn standard_chat_keeps_system_prompt_and_temperature() {
+        let provider = provider("qwen-turbo");
+        let request = translation_request("zh", "en");
+        let body = serde_json::to_value(provider.request_body(&request, true).unwrap()).unwrap();
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][1]["role"], "user");
+        assert!(body.get("temperature").is_some());
+        assert!(body.get("translation_options").is_none());
+    }
+
+    #[tokio::test]
+    async fn qwen_mt_uni_is_rejected_before_sending_either_request() {
+        let provider = provider("  QWEN-MT-UNI ");
+        let request = translation_request("auto", "en");
+        let errors = [
+            provider
+                .translate(request.clone(), CancellationToken::new())
+                .await
+                .unwrap_err(),
+            provider
+                .translate_stream(request, Box::new(|_| {}), CancellationToken::new())
+                .await
+                .unwrap_err(),
+        ];
+        for error in errors {
+            let message = error.to_string();
+            assert!(message.contains("全模态文档翻译模型"));
+            assert!(message.contains("/chat/completions"));
+            assert!(message.contains("qwen-mt-flash") && message.contains("qwen-mt-lite"));
+        }
+    }
+
+    #[tokio::test]
+    async fn qwen_mt_plus_stream_uses_cumulative_chunks() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut provider = provider("qwen-mt-plus");
+        provider.http = reqwest::Client::builder().no_proxy().build().unwrap();
+        provider.config.base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                socket.read_line(&mut header).await.unwrap();
+                if header == "\r\n" || header.is_empty() {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            socket.read_exact(&mut vec![0; length]).await.unwrap();
+            let events = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"你\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{events}",
+                events.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let translation = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            provider.translate_stream(
+                translation_request("en", "zh"),
+                Box::new(|_| {}),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(translation, "你好");
+        server.await.unwrap();
+    }
 
     #[test]
     fn builds_models_endpoint_from_various_base_urls() {

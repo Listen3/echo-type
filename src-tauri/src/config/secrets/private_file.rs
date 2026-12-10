@@ -1,25 +1,20 @@
-use super::{SecretKind, SecretStatus};
+use super::SecretKind;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
-use std::sync::Mutex;
 use tempfile::NamedTempFile;
 
 type Credentials = BTreeMap<String, String>;
 
-pub struct SecretStore {
+pub(super) struct PrivateFile {
     path: PathBuf,
-    write_lock: Mutex<()>,
 }
 
-impl SecretStore {
-    pub fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            write_lock: Mutex::new(()),
-        }
+impl PrivateFile {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self { path }
     }
 
     fn read(&self) -> Result<Credentials> {
@@ -32,11 +27,7 @@ impl SecretStore {
         }
     }
 
-    pub fn set(&self, kind: SecretKind, value: &str) -> Result<()> {
-        let _guard = self
-            .write_lock
-            .lock()
-            .map_err(|_| anyhow::anyhow!("密钥文件写入失败"))?;
+    pub(super) fn set(&self, kind: SecretKind, value: &str) -> Result<()> {
         let mut entries = self.read()?;
         let value = value.trim();
         if value.is_empty() {
@@ -61,53 +52,72 @@ impl SecretStore {
         Ok(())
     }
 
-    pub fn get(&self, kind: SecretKind) -> Option<String> {
-        self.read().ok()?.remove(kind.account_name())
-    }
-
-    pub fn delete(&self, kind: SecretKind) -> Result<()> {
-        self.set(kind, "")
-    }
-
-    pub fn status(&self) -> SecretStatus {
-        let entries = self.read().unwrap_or_default();
-        let has = |kind: SecretKind| entries.contains_key(kind.account_name());
-        SecretStatus {
-            has_deepl_key: has(SecretKind::DeeplApiKey),
-            has_tencent_id: has(SecretKind::TencentSecretId),
-            has_tencent_key: has(SecretKind::TencentSecretKey),
-            has_openai_key: has(SecretKind::OpenAiApiKey),
-        }
+    pub(super) fn get(&self, kind: SecretKind) -> Result<Option<String>> {
+        Ok(self.read()?.remove(kind.account_name()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::OpenAiProfileId;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn credentials_survive_restart_and_are_owner_only() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("secrets.json");
-        let store = SecretStore::new(path.clone());
-        assert!(!store.status().has_deepl_key);
+        let store = PrivateFile::new(path.clone());
+        assert!(store.get(SecretKind::DeeplApiKey).unwrap().is_none());
         assert!(!path.exists());
         store.set(SecretKind::DeeplApiKey, " example ").unwrap();
-        store.set(SecretKind::OpenAiApiKey, "other").unwrap();
+        store.set(SecretKind::LegacyOpenAiApiKey, "other").unwrap();
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let reopened = SecretStore::new(path.clone());
+        let reopened = PrivateFile::new(path.clone());
         assert_eq!(
-            reopened.get(SecretKind::DeeplApiKey).as_deref(),
+            reopened.get(SecretKind::DeeplApiKey).unwrap().as_deref(),
             Some("example")
         );
-        reopened.delete(SecretKind::DeeplApiKey).unwrap();
-        assert!(reopened.status().has_openai_key);
-        reopened.delete(SecretKind::OpenAiApiKey).unwrap();
+        reopened.set(SecretKind::DeeplApiKey, "").unwrap();
+        assert!(reopened
+            .get(SecretKind::LegacyOpenAiApiKey)
+            .unwrap()
+            .is_some());
+        reopened.set(SecretKind::LegacyOpenAiApiKey, "").unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn private_file_keeps_openai_profile_keys_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.json");
+        let deepseek = SecretKind::OpenAiApiKey(OpenAiProfileId::DeepSeek);
+        let bailian = SecretKind::OpenAiApiKey(OpenAiProfileId::Bailian);
+
+        let store = PrivateFile::new(path.clone());
+        store.set(deepseek, "test-deepseek").unwrap();
+        store.set(bailian, "test-bailian").unwrap();
+
+        let reopened = PrivateFile::new(path);
+        assert_eq!(
+            reopened.get(deepseek).unwrap().as_deref(),
+            Some("test-deepseek")
+        );
+        assert_eq!(
+            reopened.get(bailian).unwrap().as_deref(),
+            Some("test-bailian")
+        );
+        reopened.set(deepseek, "").unwrap();
+        assert!(reopened.get(deepseek).unwrap().is_none());
+        assert_eq!(
+            reopened.get(bailian).unwrap().as_deref(),
+            Some("test-bailian")
+        );
     }
 
     #[test]
@@ -115,7 +125,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("secrets.json");
         fs::write(&path, b"invalid").unwrap();
-        let store = SecretStore::new(path.clone());
+        let store = PrivateFile::new(path.clone());
         assert!(store.set(SecretKind::DeeplApiKey, "example").is_err());
         assert_eq!(fs::read(&path).unwrap(), b"invalid");
     }

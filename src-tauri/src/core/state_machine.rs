@@ -372,12 +372,12 @@ impl StateMachine {
                     let mut data = self.data.lock().await;
                     if !data.is_preview_mode {
                         if let Some(ref payload) = data.last_payload {
-                            let key = CacheKey {
-                                provider: cfg.active_provider,
-                                source_lang: payload.source_lang.clone(),
-                                target_lang: payload.target_lang.clone(),
-                                text: payload.original_text.clone(),
-                            };
+                            let key = CacheKey::new(
+                                &cfg,
+                                &payload.source_lang,
+                                &payload.target_lang,
+                                &payload.original_text,
+                            );
                             self.session_cache.remove(&key);
                             self.cache.remove(&key);
                         }
@@ -1188,12 +1188,12 @@ impl StateMachine {
                 &config.secondary_lang,
                 config.auto_bidirectional,
             );
-            let cache_key = CacheKey {
-                provider: config.active_provider,
-                source_lang: pair.source_lang.clone(),
-                target_lang: pair.target_lang.clone(),
-                text: sliced.slice_to_translate.clone(),
-            };
+            let cache_key = CacheKey::new(
+                &config,
+                &pair.source_lang,
+                &pair.target_lang,
+                &sliced.slice_to_translate,
+            );
             if let Some(cached) = self.session_cache.get(&cache_key) {
                 {
                     let mut data = self.data.lock().await;
@@ -1347,12 +1347,12 @@ impl StateMachine {
             config.auto_bidirectional,
         );
 
-        let cache_key = CacheKey {
-            provider: config.active_provider,
-            source_lang: pair.source_lang.clone(),
-            target_lang: pair.target_lang.clone(),
-            text: sliced.slice_to_translate.clone(),
-        };
+        let cache_key = CacheKey::new(
+            &config,
+            &pair.source_lang,
+            &pair.target_lang,
+            &sliced.slice_to_translate,
+        );
 
         if let Some(cached) = self.cache.get(&cache_key) {
             {
@@ -1387,9 +1387,15 @@ impl StateMachine {
             return;
         }
 
-        let provider = match self.router.build_provider(&config, &self.secrets) {
+        let provider = match self
+            .router
+            .build_provider(&config, &self.config_store, &self.secrets)
+        {
             Ok(p) => p,
             Err(e) => {
+                if self.data.lock().await.request_seq != seq {
+                    return;
+                }
                 self.present_overlay(
                     ctx.input_rect,
                     OverlayPayload {
@@ -1960,17 +1966,15 @@ impl StateMachine {
             return;
         }
 
-        let cache_key = CacheKey {
-            provider: cfg.active_provider,
-            source_lang: source_lang.clone(),
-            target_lang: target_lang.clone(),
-            text: full_text.clone(),
-        };
+        let cache_key = CacheKey::new(&cfg, &source_lang, &target_lang, &full_text);
 
         let result = if let Some(cached) = self.cache.get(&cache_key) {
             Ok(cached)
         } else {
-            match self.router.build_provider(&cfg, &self.secrets) {
+            match self
+                .router
+                .build_provider(&cfg, &self.config_store, &self.secrets)
+            {
                 Ok(p) => {
                     let req = TranslateRequest {
                         text: full_text.clone(),
@@ -2335,12 +2339,7 @@ impl StateMachine {
             return;
         }
 
-        let cache_key = CacheKey {
-            provider: cfg.active_provider,
-            source_lang: pair.source_lang.clone(),
-            target_lang: pair.target_lang.clone(),
-            text: raw_text.clone(),
-        };
+        let cache_key = CacheKey::new(&cfg, &pair.source_lang, &pair.target_lang, &raw_text);
         if let Some(cached) = self
             .session_cache
             .get(&cache_key)
@@ -2414,13 +2413,17 @@ impl StateMachine {
         if cancel.is_cancelled() {
             return;
         }
-        let provider = match self.router.build_provider(&cfg, &self.secrets) {
+        let provider = match self
+            .router
+            .build_provider(&cfg, &self.config_store, &self.secrets)
+        {
             Ok(p) => p,
             Err(err) => {
                 let mut data = self.data.lock().await;
-                if data.request_seq == seq {
-                    data.in_flight_cancel = None;
+                if data.request_seq != seq {
+                    return;
                 }
+                data.in_flight_cancel = None;
                 drop(data);
                 self.present_overlay(
                     input_rect,
@@ -2516,13 +2519,9 @@ impl StateMachine {
 
         match result {
             Ok(translated) => {
-                let cache_key = CacheKey {
-                    provider: cfg.active_provider,
-                    source_lang: source_lang.clone(),
-                    target_lang: target_lang.clone(),
-                    text: raw_text.clone(),
-                };
-                self.session_cache.put(cache_key.clone(), translated.clone());
+                let cache_key = CacheKey::new(&cfg, &source_lang, &target_lang, &raw_text);
+                self.session_cache
+                    .put(cache_key.clone(), translated.clone());
                 self.cache.put(cache_key, translated.clone());
                 self.data.lock().await.last_displayed_translation = Some(translated.clone());
                 self.present_overlay(
@@ -2622,6 +2621,13 @@ impl StateMachine {
     pub fn clear_cache(&self) {
         self.cache.clear();
         self.session_cache.clear();
+    }
+
+    pub async fn reset_translation(&self) {
+        let mut data = self.data.lock().await;
+        data.request_seq += 1;
+        self.dismiss_overlay(&mut data, false);
+        self.clear_cache();
     }
 
     pub async fn preview_sample_overlay(self: &Arc<Self>) {
@@ -2932,6 +2938,7 @@ mod tests {
         for i in 1..=51 {
             let k = CacheKey {
                 provider: ProviderId::Deepl,
+                openai_profile: None,
                 source_lang: "zh".into(),
                 target_lang: "en".into(),
                 text: format!("句子{}", i),
@@ -2940,6 +2947,7 @@ mod tests {
         }
         let first = CacheKey {
             provider: ProviderId::Deepl,
+            openai_profile: None,
             source_lang: "zh".into(),
             target_lang: "en".into(),
             text: "句子1".into(),

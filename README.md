@@ -18,7 +18,7 @@ Built with Rust and native OS graphics (**Direct2D / DirectWrite** on Windows, *
 - **Echo Mode & Manual Trigger**: Enabled by default for real-time translation as you type; disable **Echo Mode** for zero-distraction on-demand translation with `Alt+Enter` / `Cmd+Enter`.
 - **BYOK Multi-Engine Routing**: Supports DeepL (Free/Pro), Tencent Cloud TMT (TC3-HMAC-SHA256), and OpenAI-compatible APIs (OpenAI, DeepSeek, SiliconFlow, Alibaba Bailian, local Ollama with SSE streaming) with explicit **Apply** switching and one-click system prompt reset.
 - **8 Built-in Themes & Live Preview**: Customize window theme, opacity, font family/size, and max lines (1–5), with a live preview in Settings. The overlay sizes itself to the translation and uses the input width as its upper limit, with a minimum for narrow fields.
-- **Privacy & Scope Control**: API keys are stored in Windows Credential Manager or, on macOS, in a local file readable and writable only by the current user; password fields are skipped automatically, and process (`*.exe`) / macOS App Bundle ID blacklist/whitelist rules are configurable.
+- **Privacy & Scope Control**: Windows stores API keys in Credential Manager. macOS stores them in a private local file that only the current user can read or write. EchoType skips password fields and supports allowlists and blocklists by process name or app bundle ID.
 - **Zero-Server Auto-Update**: Checks [GitHub Releases](https://github.com/Listen3/echo-type/releases) directly from the sidebar version badge or tray menu and streams installers with live progress.
 
 ---
@@ -37,7 +37,7 @@ Grab the latest prebuilt installer from [**GitHub Releases**](https://github.com
 ### 1. Configure a Translation Engine
 
 1. Launch EchoType (tray / menu bar icon → **Settings**).
-2. Select a provider under **Providers** (`DeepL`, `Tencent TMT`, or `OpenAI Compatible`), enter your API credentials or local Ollama endpoint, test the connection, and click **Apply**. All other settings auto-save immediately.
+2. Select a provider under **Providers**, enter your credentials or local Ollama endpoint, and test the connection. Each OpenAI-compatible preset stores its own settings and key. Click **Save and Apply** to activate the selected preset. For DeepL or Tencent TMT, click **Apply**.
 3. Choose your primary target language (`en`, `zh`, `ja`, `ko`, etc.) and optional bidirectional auto-switching from the sidebar quick picker or **General**.
 
 ### 2. Daily Workflow

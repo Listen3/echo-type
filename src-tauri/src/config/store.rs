@@ -1,8 +1,9 @@
+use super::{SecretKind, SecretStore};
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -197,9 +198,9 @@ fn self_app_identifier() -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OpenAiCompatConfig {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct OpenAiProfileConfig {
     pub base_url: String,
     pub model: String,
     pub system_prompt: String,
@@ -207,7 +208,7 @@ pub struct OpenAiCompatConfig {
     pub temperature: f32,
 }
 
-impl Default for OpenAiCompatConfig {
+impl Default for OpenAiProfileConfig {
     fn default() -> Self {
         Self {
             base_url: "https://api.openai.com/v1".to_string(),
@@ -216,6 +217,152 @@ impl Default for OpenAiCompatConfig {
             stream: true,
             temperature: 0.2,
         }
+    }
+}
+
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenAiProfileId {
+    #[default]
+    OpenAi,
+    DeepSeek,
+    SiliconFlow,
+    Bailian,
+    Ollama,
+    Custom,
+}
+
+impl OpenAiProfileId {
+    pub const ALL: [Self; 6] = [
+        Self::OpenAi,
+        Self::DeepSeek,
+        Self::SiliconFlow,
+        Self::Bailian,
+        Self::Ollama,
+        Self::Custom,
+    ];
+
+    fn defaults(self) -> OpenAiProfileConfig {
+        let (base_url, model) = match self {
+            Self::OpenAi => return OpenAiProfileConfig::default(),
+            Self::DeepSeek => ("https://api.deepseek.com/v1", "deepseek-chat"),
+            Self::SiliconFlow => ("https://api.siliconflow.cn/v1", "Qwen/Qwen2.5-7B-Instruct"),
+            Self::Bailian => (
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "qwen-turbo",
+            ),
+            Self::Ollama => ("http://127.0.0.1:11434/v1", "qwen2.5:7b"),
+            Self::Custom => ("", ""),
+        };
+        OpenAiProfileConfig {
+            base_url: base_url.into(),
+            model: model.into(),
+            ..OpenAiProfileConfig::default()
+        }
+    }
+
+    fn from_legacy_url(base_url: &str) -> Self {
+        let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+            return Self::Custom;
+        };
+        match url.host_str().unwrap_or_default() {
+            "api.openai.com" => Self::OpenAi,
+            "api.deepseek.com" => Self::DeepSeek,
+            "api.siliconflow.cn" | "api.siliconflow.com" => Self::SiliconFlow,
+            "localhost" | "127.0.0.1" | "[::1]" if url.port() == Some(11434) => Self::Ollama,
+            host if (host.starts_with("dashscope.") && host.ends_with(".aliyuncs.com"))
+                || host.ends_with(".maas.aliyuncs.com") =>
+            {
+                Self::Bailian
+            }
+            _ => Self::Custom,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "OpenAiCompatInput")]
+pub struct OpenAiCompatConfig {
+    pub active_profile: OpenAiProfileId,
+    profiles: std::collections::BTreeMap<OpenAiProfileId, OpenAiProfileConfig>,
+    #[serde(skip)]
+    pub(crate) revision: u64,
+    // Keep the destination pinned until the old credential has been transferred.
+    pub(crate) legacy_key_profile: Option<OpenAiProfileId>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OpenAiCompatInput {
+    #[serde(rename_all = "camelCase")]
+    Profiles {
+        active_profile: OpenAiProfileId,
+        profiles: std::collections::BTreeMap<OpenAiProfileId, OpenAiProfileConfig>,
+        #[serde(default = "default_legacy_key_profile")]
+        legacy_key_profile: Option<OpenAiProfileId>,
+    },
+    Legacy(OpenAiProfileConfig),
+}
+
+fn default_legacy_key_profile() -> Option<OpenAiProfileId> {
+    Some(OpenAiProfileId::OpenAi)
+}
+
+impl Default for OpenAiCompatConfig {
+    fn default() -> Self {
+        Self {
+            active_profile: OpenAiProfileId::OpenAi,
+            profiles: OpenAiProfileId::ALL
+                .into_iter()
+                .map(|id| (id, id.defaults()))
+                .collect(),
+            revision: 0,
+            legacy_key_profile: default_legacy_key_profile(),
+        }
+    }
+}
+
+impl From<OpenAiCompatInput> for OpenAiCompatConfig {
+    fn from(input: OpenAiCompatInput) -> Self {
+        match input {
+            OpenAiCompatInput::Profiles {
+                active_profile,
+                profiles,
+                legacy_key_profile,
+            } => {
+                let mut config = Self {
+                    active_profile,
+                    legacy_key_profile,
+                    ..Self::default()
+                };
+                config.profiles.extend(profiles);
+                config
+            }
+            OpenAiCompatInput::Legacy(profile) => {
+                let id = OpenAiProfileId::from_legacy_url(&profile.base_url);
+                let mut config = Self {
+                    active_profile: id,
+                    legacy_key_profile: Some(id),
+                    ..Self::default()
+                };
+                config.profiles.insert(id, profile);
+                config
+            }
+        }
+    }
+}
+
+impl OpenAiCompatConfig {
+    pub fn active(&self) -> &OpenAiProfileConfig {
+        &self.profiles[&self.active_profile]
+    }
+
+    pub fn apply_profile(&mut self, id: OpenAiProfileId, profile: OpenAiProfileConfig) {
+        self.profiles.insert(id, profile);
+        self.active_profile = id;
+        self.revision += 1;
     }
 }
 
@@ -351,8 +498,10 @@ impl AppConfig {
         if self.overlay_font_family.trim().is_empty() {
             self.overlay_font_family = "system".to_string();
         }
-        if self.openai_compat.system_prompt.trim().is_empty() {
-            self.openai_compat.system_prompt = DEFAULT_OPENAI_SYSTEM_PROMPT.to_string();
+        for profile in self.openai_compat.profiles.values_mut() {
+            if profile.system_prompt.trim().is_empty() {
+                profile.system_prompt = DEFAULT_OPENAI_SYSTEM_PROMPT.to_string();
+            }
         }
         self
     }
@@ -363,14 +512,29 @@ pub struct ConfigStore {
     inner: RwLock<AppConfig>,
 }
 
+fn write_config(path: &Path, config: &AppConfig) -> Result<()> {
+    let result = (|| -> Result<()> {
+        let mut file =
+            tempfile::NamedTempFile::new_in(path.parent().context("Missing config directory")?)?;
+        serde_json::to_writer_pretty(&mut file, config)?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        Ok(())
+    })();
+    result.with_context(|| format!("Failed to write config {:?}", path))
+}
+
 impl ConfigStore {
     pub fn load_or_default() -> Result<Self> {
         let proj = ProjectDirs::from("com", "echotype", "EchoType")
             .context("Failed to resolve application config directory")?;
         let dir = proj.config_dir();
-        fs::create_dir_all(dir).with_context(|| format!("Failed to create config dir {:?}", dir))?;
-        let path = dir.join("config.json");
+        fs::create_dir_all(dir)
+            .with_context(|| format!("Failed to create config dir {:?}", dir))?;
+        Self::load(dir.join("config.json"))
+    }
 
+    fn load(path: PathBuf) -> Result<Self> {
         let config = if path.exists() {
             let raw = fs::read_to_string(&path)
                 .with_context(|| format!("Failed to read config {:?}", path))?;
@@ -381,21 +545,20 @@ impl ConfigStore {
                     let migrated = parsed.migrate_command_shortcuts() || migrated;
                     let sanitized = parsed.sanitized();
                     if migrated {
-                        if let Ok(json) = serde_json::to_string_pretty(&sanitized) {
-                            let _ = fs::write(&path, json);
-                        }
+                        let _ = write_config(&path, &sanitized);
                     }
                     sanitized
                 }
                 Err(e) => {
                     log::warn!("Invalid config.json, using default: {}", e);
-                    AppConfig::default()
+                    let mut defaults = AppConfig::default();
+                    defaults.openai_compat.legacy_key_profile = None;
+                    defaults
                 }
             }
         } else {
             let def = AppConfig::default();
-            let json = serde_json::to_string_pretty(&def)?;
-            let _ = fs::write(&path, json);
+            let _ = write_config(&path, &def);
             def
         };
 
@@ -411,34 +574,179 @@ impl ConfigStore {
     }
 
     pub fn get(&self) -> AppConfig {
-        self.inner.read().expect("config lock poisoned").clone()
+        self.with_current(AppConfig::clone)
     }
 
-    pub fn save(&self, next: AppConfig) -> Result<AppConfig> {
-        let next = next.sanitized();
-
-        let json = serde_json::to_string_pretty(&next)?;
-        fs::write(&self.path, json)
-            .with_context(|| format!("Failed to write config {:?}", self.path))?;
-
-        let mut guard = self.inner.write().expect("config lock poisoned");
-        *guard = next.clone();
-        Ok(next)
+    pub(crate) fn with_current<T>(&self, read: impl FnOnce(&AppConfig) -> T) -> T {
+        read(&self.inner.read().expect("config lock poisoned"))
     }
 
     pub fn update<F>(&self, f: F) -> Result<AppConfig>
     where
         F: FnOnce(&mut AppConfig),
     {
-        let mut current = self.get();
-        f(&mut current);
-        self.save(current)
+        let mut guard = self.inner.write().expect("config lock poisoned");
+        let mut next = guard.clone();
+        f(&mut next);
+        self.persist(&mut guard, next)
+    }
+
+    pub(crate) fn apply_openai_profile(
+        &self,
+        id: OpenAiProfileId,
+        profile: OpenAiProfileConfig,
+        api_key: Option<&str>,
+        secrets: &SecretStore,
+    ) -> Result<AppConfig> {
+        let mut guard = self.inner.write().expect("config lock poisoned");
+        let kind = SecretKind::OpenAiApiKey(id);
+        let mut next = guard.clone();
+        next.openai_compat.apply_profile(id, profile);
+        next.active_provider = ProviderId::OpenAiCompat;
+
+        let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) else {
+            return self.persist(&mut guard, next);
+        };
+        let previous = secrets.read(kind)?;
+        secrets.set(kind, key)?;
+        match self.persist(&mut guard, next) {
+            Ok(saved) => Ok(saved),
+            Err(err) => {
+                secrets
+                    .set(kind, previous.as_deref().unwrap_or_default())
+                    .with_context(|| format!("{err}; 恢复原密钥失败"))?;
+                Err(err)
+            }
+        }
+    }
+
+    fn persist(&self, current: &mut AppConfig, next: AppConfig) -> Result<AppConfig> {
+        let next = next.sanitized();
+        write_config(&self.path, &next)?;
+        *current = next.clone();
+        Ok(next)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrates_legacy_openai_options_to_the_matching_profile() {
+        use OpenAiProfileId::*;
+        for (url, id) in [
+            ("https://api.openai.com/v1", OpenAi),
+            ("https://api.deepseek.com/v1/", DeepSeek),
+            ("https://api.siliconflow.cn/v1", SiliconFlow),
+            ("https://dashscope.aliyuncs.com/compatible-mode/v1", Bailian),
+            (
+                "https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+                Bailian,
+            ),
+            ("http://localhost:11434/v1", Ollama),
+            ("https://third-party.example/v1", Custom),
+        ] {
+            let old_profile = OpenAiProfileConfig {
+                base_url: url.into(),
+                model: "existing-model".into(),
+                system_prompt: "existing prompt".into(),
+                stream: false,
+                temperature: 0.8,
+            };
+            let cfg: AppConfig = serde_json::from_value(serde_json::json!({
+                "activeProvider": "openAiCompat",
+                "openaiCompat": old_profile,
+            }))
+            .unwrap();
+            assert_eq!(cfg.active_provider, ProviderId::OpenAiCompat);
+            assert_eq!(cfg.openai_compat.active_profile, id);
+            assert_eq!(cfg.openai_compat.active(), &old_profile);
+            assert_eq!(cfg.openai_compat.legacy_key_profile, Some(id));
+            for other in OpenAiProfileId::ALL
+                .into_iter()
+                .filter(|&other| other != id)
+            {
+                assert_eq!(cfg.openai_compat.profiles[&other], other.defaults());
+            }
+        }
+    }
+
+    #[test]
+    fn openai_profile_updates_round_trip_independently() {
+        use OpenAiProfileId::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let store = ConfigStore::load(path.clone()).unwrap();
+        let deepseek = OpenAiProfileConfig {
+            model: "deepseek-reasoner".into(),
+            stream: false,
+            ..DeepSeek.defaults()
+        };
+        let bailian = OpenAiProfileConfig {
+            base_url: "https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1".into(),
+            model: "qwen-mt-flash".into(),
+            system_prompt: "Keep paragraphs".into(),
+            temperature: 0.7,
+            ..Bailian.defaults()
+        };
+        store
+            .update(|cfg| cfg.openai_compat.apply_profile(DeepSeek, deepseek.clone()))
+            .unwrap();
+        store
+            .update(|cfg| {
+                cfg.openai_compat.apply_profile(Bailian, bailian.clone());
+                cfg.openai_compat.legacy_key_profile = None;
+            })
+            .unwrap();
+
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["openaiCompat"]["activeProfile"], "bailian");
+        assert_eq!(
+            saved["openaiCompat"]["profiles"]["deepseek"]["model"],
+            "deepseek-reasoner"
+        );
+        let loaded = ConfigStore::load(path).unwrap().get();
+        assert_eq!(loaded.openai_compat.active(), &bailian);
+        assert_eq!(loaded.openai_compat.profiles[&DeepSeek], deepseek);
+        assert_eq!(loaded.openai_compat.profiles[&OpenAi], OpenAi.defaults());
+        assert_eq!(loaded.openai_compat.legacy_key_profile, None);
+    }
+
+    #[test]
+    fn invalid_profile_config_is_not_treated_as_legacy_or_rewritten_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let contents = r#"{"openaiCompat":{"activeProfile":"invalid","profiles":{"custom":{"model":"saved"}}}}"#;
+        assert!(serde_json::from_str::<AppConfig>(contents).is_err());
+        fs::write(&path, contents).unwrap();
+
+        let loaded = ConfigStore::load(path.clone()).unwrap().get();
+        assert_eq!(loaded.openai_compat.legacy_key_profile, None);
+        assert_eq!(fs::read_to_string(path).unwrap(), contents);
+    }
+
+    #[test]
+    fn runtime_rejects_an_openai_snapshot_after_its_profile_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::load(dir.path().join("config.json")).unwrap();
+        let secrets = SecretStore::new(
+            #[cfg(target_os = "macos")]
+            store.secret_file_path(),
+        );
+        let id = OpenAiProfileId::Custom;
+        let profile = OpenAiProfileConfig {
+            base_url: "https://previous.example/v1".into(),
+            ..OpenAiProfileConfig::default()
+        };
+        let old = store.apply_openai_profile(id, profile.clone(), None, &secrets).unwrap();
+        let updated = OpenAiProfileConfig { base_url: "https://current.example/v1".into(), ..profile };
+        store.apply_openai_profile(id, updated, None, &secrets).unwrap();
+
+        let router = crate::translator::TranslatorRouter::new();
+        let error = router.build_provider(&old, &store, &secrets).err().unwrap();
+        assert_eq!(error.to_string(), "翻译配置已更新，请重试");
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -482,14 +790,23 @@ mod tests {
         custom.overlay_opacity = 10;
         custom.overlay_font_size = 30;
         custom.overlay_font_family = " ".to_string();
-        custom.openai_compat.system_prompt = "   ".to_string();
+        custom.openai_compat.apply_profile(
+            OpenAiProfileId::OpenAi,
+            OpenAiProfileConfig {
+                system_prompt: "   ".to_string(),
+                ..OpenAiProfileConfig::default()
+            },
+        );
         let sanitized = custom.sanitized();
         assert_eq!(sanitized.max_text_len, 1000);
         assert_eq!(sanitized.overlay_max_lines, 5);
         assert_eq!(sanitized.overlay_opacity, 25);
         assert_eq!(sanitized.overlay_font_size, 20);
         assert_eq!(sanitized.overlay_font_family, "system");
-        assert_eq!(sanitized.openai_compat.system_prompt, DEFAULT_OPENAI_SYSTEM_PROMPT);
+        assert_eq!(
+            sanitized.openai_compat.active().system_prompt,
+            DEFAULT_OPENAI_SYSTEM_PROMPT
+        );
 
         let from_empty: AppConfig = serde_json::from_str("{}").unwrap();
         assert!(from_empty.echo_mode);

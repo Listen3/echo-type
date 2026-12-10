@@ -17,14 +17,14 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{
-    AppConfig, ConfigStore, GuiTheme, ProviderId, SecretKind, SecretStatus, SecretStore,
-    SelectionTriggerMode, UiTheme,
+    AppConfig, ConfigStore, GuiTheme, OpenAiProfileConfig, OpenAiProfileId, ProviderId, SecretKind,
+    SecretStatus, SecretStore, SelectionTriggerMode, UiTheme,
 };
 use crate::core::{LiveOverlayStyle, RuntimeStatus, StateMachine};
 use crate::platform::{
     create_platform_bridge, InputSignal, OverlayAction, PermissionStatus, PlatformBridge,
 };
-use crate::translator::{TranslateRequest, TranslatorRouter};
+use crate::translator::{openai_api_key, TranslateRequest, TranslatorRouter};
 
 pub struct AppState {
     pub config_store: Arc<ConfigStore>,
@@ -47,6 +47,14 @@ pub struct TestConnectionResult {
     pub error: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenAiProfileDraft {
+    profile_id: OpenAiProfileId,
+    profile: OpenAiProfileConfig,
+    api_key: Option<String>,
+}
+
 #[tauri::command]
 fn get_config(state: State<'_, AppState>) -> AppConfig {
     state.config_store.get()
@@ -56,12 +64,17 @@ fn get_config(state: State<'_, AppState>) -> AppConfig {
 async fn save_config(
     app: AppHandle,
     state: State<'_, AppState>,
-    next_config: AppConfig,
+    mut next_config: AppConfig,
+    activate_provider: Option<ProviderId>,
 ) -> Result<AppConfig, String> {
     validate_shortcuts(&next_config)?;
     let saved = state
         .config_store
-        .save(next_config)
+        .update(|current| {
+            next_config.openai_compat = current.openai_compat.clone();
+            next_config.active_provider = activate_provider.unwrap_or(current.active_provider);
+            *current = next_config;
+        })
         .map_err(|e| e.to_string())?;
     state.state_machine.clear_cache();
     state.shortcuts_paused.store(false, Ordering::SeqCst);
@@ -75,6 +88,27 @@ async fn save_config(
     state.state_machine.on_config_updated(&saved).await;
     state.state_machine.refresh_overlay_appearance().await;
     Ok(saved)
+}
+
+#[tauri::command]
+async fn save_openai_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    draft: OpenAiProfileDraft,
+) -> Result<(AppConfig, SecretStatus), String> {
+    let saved = state
+        .config_store
+        .apply_openai_profile(
+            draft.profile_id,
+            draft.profile,
+            draft.api_key.as_deref(),
+            &state.secrets,
+        )
+        .map_err(|err| err.to_string())?;
+    state.state_machine.reset_translation().await;
+    let _ = app.emit("config:updated", &saved);
+    state.router.warmup_connection_async(&saved, &state.secrets);
+    Ok((saved, state.secrets.status()))
 }
 
 #[tauri::command]
@@ -151,9 +185,24 @@ async fn test_provider_connection(
     state: State<'_, AppState>,
     provider_id: ProviderId,
     draft_config: Option<AppConfig>,
+    openai_draft: Option<OpenAiProfileDraft>,
 ) -> Result<TestConnectionResult, String> {
     let cfg = draft_config.unwrap_or_else(|| state.config_store.get());
-    let provider = match state.router.build_provider_for(provider_id, &cfg, &state.secrets) {
+    let provider = match (provider_id, openai_draft) {
+        (ProviderId::OpenAiCompat, Some(draft)) => Ok(state.router.build_openai_provider(
+            draft.profile_id,
+            draft.profile,
+            draft.api_key.as_deref(),
+            &state.secrets,
+        )),
+        (ProviderId::OpenAiCompat, None) => state.config_store.with_current(|current| {
+            state.router.build_provider_for(provider_id, current, &state.secrets)
+        }),
+        _ => state
+            .router
+            .build_provider_for(provider_id, &cfg, &state.secrets),
+    };
+    let provider = match provider {
         Ok(p) => p,
         Err(e) => {
             return Ok(TestConnectionResult {
@@ -171,7 +220,9 @@ async fn test_provider_connection(
         target_lang: "en".to_string(),
     };
     let started = Instant::now();
-    let res = provider.translate(req, CancellationToken::new()).await;
+    let res = provider
+        .translate_stream(req, Box::new(|_| {}), CancellationToken::new())
+        .await;
     let latency_ms = started.elapsed().as_millis();
 
     match res {
@@ -193,14 +244,11 @@ async fn test_provider_connection(
 #[tauri::command]
 async fn list_openai_models(
     state: State<'_, AppState>,
+    profile_id: OpenAiProfileId,
     base_url: String,
     draft_api_key: Option<String>,
 ) -> Result<Vec<String>, String> {
-    let api_key = draft_api_key
-        .map(|k| k.trim().to_string())
-        .filter(|k| !k.is_empty())
-        .or_else(|| state.secrets.get(SecretKind::OpenAiApiKey))
-        .unwrap_or_default();
+    let api_key = openai_api_key(profile_id, draft_api_key.as_deref(), &state.secrets);
 
     state
         .router
@@ -704,6 +752,14 @@ pub fn run() {
             let secrets = Arc::new(SecretStore::new(config_store.secret_file_path()));
             #[cfg(not(target_os = "macos"))]
             let secrets = Arc::new(SecretStore::new());
+            if let Some(id) = config_store.get().openai_compat.legacy_key_profile {
+                let migration = secrets.migrate_openai_key(id).and_then(|()| {
+                    config_store.update(|cfg| cfg.openai_compat.legacy_key_profile = None)
+                });
+                if let Err(err) = migration {
+                    log::warn!("Failed to migrate the legacy OpenAI credential: {err}");
+                }
+            }
             let router = Arc::new(TranslatorRouter::new());
             let bridge = Arc::new(create_platform_bridge());
 
@@ -788,6 +844,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
+            save_openai_profile,
             set_shortcuts_paused,
             save_secret,
             delete_secret,
@@ -878,14 +935,20 @@ mod tests {
         );
 
         let mut cfg = AppConfig::default();
-        cfg.openai_compat.system_prompt = "line1\u{2028}line2\u{2029}end".to_string();
+        cfg.openai_compat.apply_profile(
+            OpenAiProfileId::OpenAi,
+            OpenAiProfileConfig {
+                system_prompt: "line1\u{2028}line2\u{2029}end".to_string(),
+                ..OpenAiProfileConfig::default()
+            },
+        );
         let bootstrap = SettingsBootstrap {
             config: cfg,
             secrets: SecretStatus {
                 has_deepl_key: true,
                 has_tencent_id: false,
                 has_tencent_key: false,
-                has_openai_key: true,
+                openai_key_profiles: [OpenAiProfileId::OpenAi].into(),
             },
             autostart: false,
             is_dark: true,

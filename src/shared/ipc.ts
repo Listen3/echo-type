@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppConfig,
+  OpenAiProfileDraft,
+  OpenAiProfileId,
   ProviderId,
   RuntimeStatus,
   SecretKind,
@@ -18,8 +20,10 @@ export const ipc = {
   openMacPermissions: () =>
     invoke<void>("open_macos_permission_settings"),
   getConfig: () => invoke<AppConfig>("get_config"),
-  saveConfig: (nextConfig: AppConfig) =>
-    invoke<AppConfig>("save_config", { nextConfig }),
+  saveConfig: (nextConfig: AppConfig, activateProvider?: ProviderId) =>
+    invoke<AppConfig>("save_config", { nextConfig, activateProvider }),
+  saveOpenaiProfile: (draft: OpenAiProfileDraft) =>
+    invoke<[AppConfig, SecretStatus]>("save_openai_profile", { draft }),
   saveSecret: (kind: SecretKind, value: string) =>
     invoke<SecretStatus>("save_secret", { kind, value }),
   deleteSecret: (kind: SecretKind) =>
@@ -31,14 +35,16 @@ export const ipc = {
   getRuntimeStatus: () => invoke<RuntimeStatus>("get_runtime_status"),
   testProviderConnection: (
     providerId: ProviderId,
-    draftConfig?: AppConfig
+    draftConfig?: AppConfig,
+    openaiDraft?: OpenAiProfileDraft
   ) =>
     invoke<TestConnectionResult>("test_provider_connection", {
       providerId,
       draftConfig,
+      openaiDraft,
     }),
-  listOpenaiModels: (baseUrl: string, draftApiKey?: string) =>
-    invoke<string[]>("list_openai_models", { baseUrl, draftApiKey }),
+  listOpenaiModels: (profileId: OpenAiProfileId, baseUrl: string, draftApiKey?: string) =>
+    invoke<string[]>("list_openai_models", { profileId, baseUrl, draftApiKey }),
   acceptTranslation: () => invoke<void>("accept_translation"),
   dismissOverlay: () => invoke<void>("dismiss_overlay"),
   cycleTargetLang: () => invoke<string>("cycle_target_lang"),

@@ -2,14 +2,28 @@ use lru::LruCache;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
 
-use crate::config::ProviderId;
+use crate::config::{AppConfig, OpenAiProfileId, ProviderId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
     pub provider: ProviderId,
+    pub openai_profile: Option<(OpenAiProfileId, u64)>,
     pub source_lang: String,
     pub target_lang: String,
     pub text: String,
+}
+
+impl CacheKey {
+    pub fn new(config: &AppConfig, source_lang: &str, target_lang: &str, text: &str) -> Self {
+        Self {
+            provider: config.active_provider,
+            openai_profile: (config.active_provider == ProviderId::OpenAiCompat)
+                .then_some((config.openai_compat.active_profile, config.openai_compat.revision)),
+            source_lang: source_lang.into(),
+            target_lang: target_lang.into(),
+            text: text.into(),
+        }
+    }
 }
 
 pub struct TranslationCache {
@@ -56,6 +70,7 @@ mod tests {
         let cache = TranslationCache::new(2);
         let k1 = CacheKey {
             provider: ProviderId::Deepl,
+            openai_profile: None,
             source_lang: "zh".into(),
             target_lang: "en".into(),
             text: "一".into(),
@@ -77,5 +92,25 @@ mod tests {
         assert!(cache.get(&k2).is_none());
         assert_eq!(cache.get(&k1).as_deref(), Some("one"));
         assert_eq!(cache.get(&k3).as_deref(), Some("three"));
+    }
+
+    #[test]
+    fn cached_openai_translations_are_scoped_to_the_active_profile() {
+        let cache = TranslationCache::new(2);
+        let mut config = AppConfig {
+            active_provider: ProviderId::OpenAiCompat,
+            ..AppConfig::default()
+        };
+        let openai = CacheKey::new(&config, "zh", "en", "你好");
+        cache.put(openai.clone(), "Hi".into());
+        config.openai_compat.active_profile = OpenAiProfileId::Bailian;
+        assert!(cache
+            .get(&CacheKey::new(&config, "zh", "en", "你好"))
+            .is_none());
+        assert_eq!(cache.get(&openai).as_deref(), Some("Hi"));
+        config.openai_compat.apply_profile(OpenAiProfileId::OpenAi, Default::default());
+        assert!(cache
+            .get(&CacheKey::new(&config, "zh", "en", "你好"))
+            .is_none());
     }
 }

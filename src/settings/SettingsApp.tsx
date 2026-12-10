@@ -14,6 +14,8 @@ import {
 import type {
   AppConfig,
   GuiTheme,
+  OpenAiProfileConfig,
+  OpenAiProfileId,
   ProviderId,
   ScopeMode,
   SecretKind,
@@ -46,11 +48,13 @@ declare global {
 const DEFAULT_OPENAI_SYSTEM_PROMPT =
   "You are a precise real-time translator. Translate the user's input from {source} to {target}. Output ONLY the translated text with natural tone, preserving punctuation and formatting. Do not add explanations or quotes.";
 
-const LLM_PRESETS = [
-  { name: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini" },
-  { name: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
-  { name: "硅基流动", baseUrl: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-7B-Instruct" },
-  { name: "Ollama", baseUrl: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b" },
+const OPENAI_PROFILES: { id: OpenAiProfileId; label: string }[] = [
+  { id: "openai", label: "OpenAI" },
+  { id: "deepseek", label: "DeepSeek" },
+  { id: "siliconflow", label: "硅基流动" },
+  { id: "bailian", label: "阿里云百炼" },
+  { id: "ollama", label: "Ollama" },
+  { id: "custom", label: "自定义" },
 ];
 
 const SAMPLE_PREVIEW: Record<string, string> = {
@@ -166,6 +170,11 @@ export function SettingsApp() {
   const [tencentIdInput, setTencentIdInput] = useState("");
   const [tencentKeyInput, setTencentKeyInput] = useState("");
   const [openaiKeyInput, setOpenaiKeyInput] = useState("");
+  const [selectedOpenaiProfile, setSelectedOpenaiProfile] = useState<OpenAiProfileId>(
+    () => initialBootstrap?.config.openaiCompat.activeProfile ?? "openai"
+  );
+  const [openaiProfileEdits, setOpenaiProfileEdits] = useState<Partial<OpenAiProfileConfig>>({});
+  const openaiTabRevision = useRef(0);
 
   const [testingProvider, setTestingProvider] = useState<ProviderId | null>(null);
   const [testResults, setTestResults] = useState<
@@ -393,6 +402,7 @@ export function SettingsApp() {
     configRef.current = cfg;
     setConfig(cfg);
     setSelectedProvider(cfg.activeProvider);
+    setSelectedOpenaiProfile(cfg.openaiCompat.activeProfile);
     setSecrets(sec);
     setAutostart(autoEnabled);
     setProcessListDraft(
@@ -427,7 +437,8 @@ export function SettingsApp() {
 
   async function persistConfig(
     nextCfg: AppConfig,
-    toastMsg?: string
+    toastMsg?: string,
+    activateProvider?: ProviderId
   ): Promise<boolean> {
     if (autoSaveTimerRef.current !== null) {
       window.clearTimeout(autoSaveTimerRef.current);
@@ -438,7 +449,7 @@ export function SettingsApp() {
     setConfig(nextCfg);
     pendingSelfSavesRef.current += 1;
     try {
-      const saved = await ipc.saveConfig(nextCfg);
+      const saved = await ipc.saveConfig(nextCfg, activateProvider);
       configRef.current = saved;
       setConfig(saved);
       if (toastMsg) showToast(toastMsg);
@@ -542,9 +553,41 @@ export function SettingsApp() {
     } else if (providerId === "tencent") {
       await commitSecret("tencentSecretId", tencentIdInput, setTencentIdInput);
       await commitSecret("tencentSecretKey", tencentKeyInput, setTencentKeyInput);
-    } else if (providerId === "openAiCompat") {
-      await commitSecret("openAiApiKey", openaiKeyInput, setOpenaiKeyInput);
     }
+  }
+
+  function clearOpenaiProbeResults() {
+    openaiTabRevision.current += 1;
+    setOpenaiModels([]);
+    setFetchingModels(false);
+    setFetchModelsError(null);
+    setModelDropdownOpen(false);
+    setModelFiltering(false);
+    setTestingProvider((prev) => prev === "openAiCompat" ? null : prev);
+    setTestResults((prev) => ({ ...prev, openAiCompat: undefined }));
+  }
+
+  function selectOpenaiProfile(id: OpenAiProfileId) {
+    if (id === selectedOpenaiProfile) return;
+    setSelectedOpenaiProfile(id);
+    setOpenaiProfileEdits({});
+    setOpenaiKeyInput("");
+    clearOpenaiProbeResults();
+  }
+
+  function editOpenaiProfile(patch: Partial<OpenAiProfileConfig>) {
+    setOpenaiProfileEdits((prev) => ({ ...prev, ...patch }));
+  }
+
+  function openaiDraft(current: AppConfig) {
+    return {
+      profileId: selectedOpenaiProfile,
+      profile: {
+        ...current.openaiCompat.profiles[selectedOpenaiProfile],
+        ...openaiProfileEdits,
+      },
+      apiKey: openaiKeyInput.trim() || undefined,
+    };
   }
 
   function parseProcessList(raw: string): string[] {
@@ -586,13 +629,33 @@ export function SettingsApp() {
     if (!current || applyingProvider) return;
     setApplyingProvider(true);
     try {
+      if (providerId === "openAiCompat") {
+        await flushPendingConfigSave();
+        const draft = openaiDraft(current);
+        pendingSelfSavesRef.current += 1;
+        try {
+          const [saved, status] = await ipc.saveOpenaiProfile(draft);
+          configRef.current = saved;
+          setConfig(saved);
+          setSecrets(status);
+          setOpenaiProfileEdits({});
+          setOpenaiKeyInput("");
+          const label = OPENAI_PROFILES.find(({ id }) => id === draft.profileId)?.label;
+          showToast(`已保存并应用「${label}」`);
+        } catch (e) {
+          pendingSelfSavesRef.current = Math.max(0, pendingSelfSavesRef.current - 1);
+          showToast(`保存失败：${String(e)}`);
+        }
+        return;
+      }
       await flushProviderSecrets(providerId);
       await flushPendingConfigSave();
       const label =
         providerMeta.find((p) => p.id === providerId)?.label ?? providerId;
-      await patchAndSaveConfig(
-        { activeProvider: providerId },
-        `已应用「${label}」为当前渠道`
+      await persistConfig(
+        configRef.current ?? current,
+        `已应用「${label}」为当前渠道`,
+        providerId
       );
     } finally {
       setApplyingProvider(false);
@@ -605,39 +668,63 @@ export function SettingsApp() {
     showToast("已清除密钥");
   }
 
+  async function handleDeleteOpenaiKey() {
+    try {
+      await handleDeleteSecret({ openAiApiKey: selectedOpenaiProfile });
+    } catch (e) {
+      showToast(`删除密钥失败：${String(e)}`);
+    }
+  }
+
   async function handleTestConnection(providerId: ProviderId) {
-    if (!configRef.current) return;
+    const current = configRef.current;
+    if (!current) return;
+    const revision = openaiTabRevision.current;
+    const draft = providerId === "openAiCompat" ? openaiDraft(current) : undefined;
+    const isCurrent = () => !draft || revision === openaiTabRevision.current;
     setTestingProvider(providerId);
     try {
-      await flushProviderSecrets(providerId);
-      await flushPendingConfigSave();
+      if (!draft) {
+        await flushProviderSecrets(providerId);
+        await flushPendingConfigSave();
+      }
       const res = await ipc.testProviderConnection(
         providerId,
-        configRef.current
+        draft ? undefined : configRef.current ?? current,
+        draft
       );
-      setTestResults((prev) => ({ ...prev, [providerId]: res }));
+      if (isCurrent()) setTestResults((prev) => ({ ...prev, [providerId]: res }));
+    } catch (e) {
+      if (isCurrent()) {
+        setTestResults((prev) => ({
+          ...prev,
+          [providerId]: { ok: false, latencyMs: 0, sampleOutput: null, error: String(e) },
+        }));
+      }
     } finally {
-      setTestingProvider(null);
+      if (isCurrent()) setTestingProvider((prev) => prev === providerId ? null : prev);
     }
   }
 
   async function handleFetchOpenaiModels() {
     if (!config || fetchingModels) return;
+    const revision = openaiTabRevision.current;
+    const { profileId, profile, apiKey } = openaiDraft(config);
     setFetchingModels(true);
     setFetchModelsError(null);
     try {
       const models = await ipc.listOpenaiModels(
-        config.openaiCompat.baseUrl,
-        openaiKeyInput.trim() || undefined
+        profileId, profile.baseUrl, apiKey
       );
+      if (revision !== openaiTabRevision.current) return;
       setOpenaiModels(models);
       setModelFiltering(false);
       setModelDropdownOpen(true);
       showToast(`已获取 ${models.length} 个模型`);
     } catch (e) {
-      setFetchModelsError(String(e));
+      if (revision === openaiTabRevision.current) setFetchModelsError(String(e));
     } finally {
-      setFetchingModels(false);
+      if (revision === openaiTabRevision.current) setFetchingModels(false);
     }
   }
 
@@ -691,6 +778,13 @@ export function SettingsApp() {
   ];
 
   const activeNavMeta = navItems.find((n) => n.id === tab) ?? navItems[0];
+  const activeOpenaiProfile = config.openaiCompat.activeProfile;
+  const openaiProfile = openaiDraft(config).profile;
+  const openaiIsActive =
+    config.activeProvider === "openAiCompat" && activeOpenaiProfile === selectedOpenaiProfile;
+  const openaiHasEdits = Object.keys(openaiProfileEdits).length > 0 || !!openaiKeyInput.trim();
+  const openaiModel = openaiProfile.model.trim().toLowerCase();
+  const savedOpenaiProfile = config.openaiCompat.profiles[activeOpenaiProfile];
   const providerMeta: {
     id: ProviderId;
     label: string;
@@ -712,11 +806,12 @@ export function SettingsApp() {
     {
       id: "openAiCompat",
       label: "OpenAI 兼容",
-      desc: "DeepSeek / Ollama 流式大模型",
+      desc: OPENAI_PROFILES.find(({ id }) => id === activeOpenaiProfile)?.label ?? "OpenAI",
       configured:
-        secrets.hasOpenaiKey ||
-        config.openaiCompat.baseUrl.includes("127.0.0.1") ||
-        config.openaiCompat.baseUrl.includes("localhost"),
+        !!savedOpenaiProfile.baseUrl.trim() && !!savedOpenaiProfile.model.trim() &&
+        (secrets.openaiKeyProfiles.includes(activeOpenaiProfile) ||
+          savedOpenaiProfile.baseUrl.includes("127.0.0.1") ||
+          savedOpenaiProfile.baseUrl.includes("localhost")),
     },
   ];
   const activeProviderLabel =
@@ -1282,206 +1377,187 @@ export function SettingsApp() {
                 {selectedProvider === "openAiCompat" && (
                   <SectionCard c={c}>
                     <div
-                      className="py-3 flex items-center justify-between gap-4"
+                      role="group"
+                      aria-label="OpenAI 兼容预设"
+                      className="py-3 flex flex-wrap gap-1.5"
                       style={{ borderBottom: `1px solid ${c.border}` }}
                     >
-                      <span className="text-xs font-medium">快捷预设</span>
-                      <div className="flex flex-wrap gap-1.5">
-                        {LLM_PRESETS.map((preset) => (
+                      {OPENAI_PROFILES.map(({ id, label }) => {
+                        const selected = id === selectedOpenaiProfile;
+                        return (
                           <button
-                            key={preset.name}
+                            key={id}
                             type="button"
-                            onClick={() => {
-                              setOpenaiModels([]);
-                              setFetchModelsError(null);
+                            aria-pressed={selected}
+                            disabled={applyingProvider}
+                            onClick={() => selectOpenaiProfile(id)}
+                            className="px-2.5 py-1 rounded-md text-xs cursor-pointer"
+                            style={{
+                              background: selected ? c.accentSoft : c.subtleBg,
+                              border: `1px solid ${selected ? c.btnBg : c.border}`,
+                              color: c.text,
+                            }}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <fieldset key={selectedOpenaiProfile} disabled={applyingProvider}>
+                      <FlatRow
+                        label="Base URL"
+                        hint={selectedOpenaiProfile === "bailian" ? "可使用 Workspace 专属域名" : undefined}
+                        c={c}
+                      >
+                        <input
+                          type="text"
+                          value={openaiProfile.baseUrl}
+                          onChange={(e) => {
+                            clearOpenaiProbeResults();
+                            editOpenaiProfile({ baseUrl: e.target.value });
+                          }}
+                          className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
+                          style={{
+                            background: c.inputBg,
+                            border: `1px solid ${c.border}`,
+                            color: c.text,
+                          }}
+                        />
+                      </FlatRow>
+                      <FlatSecretRow
+                        label="API Key"
+                        hint={
+                          selectedOpenaiProfile === "ollama"
+                            ? "本地 Ollama 可留空"
+                            : secrets.openaiKeyProfiles.includes(selectedOpenaiProfile)
+                              ? undefined
+                              : "待配置"
+                        }
+                        hasSaved={secrets.openaiKeyProfiles.includes(selectedOpenaiProfile)}
+                        value={openaiKeyInput}
+                        placeholder="sk-..."
+                        c={c}
+                        onChange={setOpenaiKeyInput}
+                        onDelete={() => void handleDeleteOpenaiKey()}
+                      />
+                      <FlatRow
+                        label="Model"
+                        hint={
+                          openaiModels.length > 0
+                            ? `已加载 ${openaiModels.length} 个模型，输入关键词可实时搜索`
+                            : "点击右侧获取模型列表，或直接输入模型 ID"
+                        }
+                        c={c}
+                      >
+                        <div className="flex flex-col items-end gap-1">
+                          <ModelCombobox
+                            value={openaiProfile.model}
+                            models={openaiModels}
+                            open={modelDropdownOpen}
+                            filtering={modelFiltering}
+                            fetching={fetchingModels}
+                            c={c}
+                            onOpenChange={(nextOpen) => {
+                              setModelDropdownOpen(nextOpen);
+                              if (!nextOpen) setModelFiltering(false);
+                            }}
+                            onChange={(nextModel) => {
+                              setModelFiltering(true);
+                              if (openaiModels.length > 0) {
+                                setModelDropdownOpen(true);
+                              }
+                              editOpenaiProfile({ model: nextModel });
+                            }}
+                            onSelect={(selectedModel) => {
                               setModelDropdownOpen(false);
                               setModelFiltering(false);
-                              void patchAndSaveConfig({
-                                openaiCompat: {
-                                  ...config.openaiCompat,
-                                  baseUrl: preset.baseUrl,
-                                  model: preset.model,
-                                },
-                              });
+                              editOpenaiProfile({ model: selectedModel });
                             }}
-                            className="px-2.5 py-1 rounded-md text-xs cursor-pointer"
+                            onFetch={() => void handleFetchOpenaiModels()}
+                          />
+                          {fetchModelsError && (
+                            <div
+                              className="text-[11px] max-w-[320px] text-right"
+                              style={{ color: c.errorText }}
+                            >
+                              {fetchModelsError}
+                            </div>
+                          )}
+                        </div>
+                      </FlatRow>
+                      <FlatRow label="流式输出" hint="边生成边上屏" c={c}>
+                        <FlatSwitch
+                          checked={openaiProfile.stream}
+                          c={c}
+                          onToggle={() =>
+                            editOpenaiProfile({ stream: !openaiProfile.stream })
+                          }
+                        />
+                      </FlatRow>
+                      <FlatRow label="Temperature" c={c}>
+                        <input
+                          type="number"
+                          min={0}
+                          max={2}
+                          step={0.1}
+                          value={openaiProfile.temperature}
+                          disabled={openaiModel.startsWith("qwen-mt")}
+                          onChange={(e) =>
+                            editOpenaiProfile({ temperature: Math.min(2, Math.max(0, Number(e.target.value))) })
+                          }
+                          className="w-24 px-2.5 py-1.5 rounded-md text-xs focus:outline-none disabled:opacity-50"
+                          style={{
+                            background: c.inputBg,
+                            border: `1px solid ${c.border}`,
+                            color: c.text,
+                          }}
+                        />
+                      </FlatRow>
+                      <div className="py-3 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="text-xs font-medium">
+                            System Prompt（支持 {"{source}"} / {"{target}"}）
+                          </div>
+                          <button
+                            type="button"
+                            disabled={
+                              openaiProfile.systemPrompt ===
+                              DEFAULT_OPENAI_SYSTEM_PROMPT
+                            }
+                            onClick={() => editOpenaiProfile({ systemPrompt: DEFAULT_OPENAI_SYSTEM_PROMPT })}
+                            className="px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer disabled:opacity-40 disabled:cursor-default transition-opacity"
                             style={{
                               background: c.subtleBg,
                               border: `1px solid ${c.border}`,
                               color: c.text,
                             }}
                           >
-                            {preset.name}
+                            重置默认
                           </button>
-                        ))}
-                      </div>
-                    </div>
-                    <FlatRow label="Base URL" c={c}>
-                      <input
-                        type="text"
-                        value={config.openaiCompat.baseUrl}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setFetchModelsError(null);
-                          updateConfigDraftAndAutoSave((prev) => ({
-                            ...prev,
-                            openaiCompat: {
-                              ...prev.openaiCompat,
-                              baseUrl: val,
-                            },
-                          }));
-                        }}
-                        onBlur={() => void flushPendingConfigSave()}
-                        className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
-                        style={{
-                          background: c.inputBg,
-                          border: `1px solid ${c.border}`,
-                          color: c.text,
-                        }}
-                      />
-                    </FlatRow>
-                    <FlatSecretRow
-                      label="API Key"
-                      hint="本地 Ollama 可留空"
-                      hasSaved={secrets.hasOpenaiKey}
-                      value={openaiKeyInput}
-                      placeholder="sk-..."
-                      c={c}
-                      onChange={setOpenaiKeyInput}
-                      onCommit={() =>
-                        void commitSecret(
-                          "openAiApiKey",
-                          openaiKeyInput,
-                          setOpenaiKeyInput
-                        )
-                      }
-                      onDelete={() => void handleDeleteSecret("openAiApiKey")}
-                    />
-                    <FlatRow
-                      label="Model"
-                      hint={
-                        openaiModels.length > 0
-                          ? `已加载 ${openaiModels.length} 个模型，输入关键词可实时搜索`
-                          : "点击右侧获取模型列表，或直接输入模型 ID"
-                      }
-                      c={c}
-                    >
-                      <div className="flex flex-col items-end gap-1">
-                        <ModelCombobox
-                          value={config.openaiCompat.model}
-                          models={openaiModels}
-                          open={modelDropdownOpen}
-                          filtering={modelFiltering}
-                          fetching={fetchingModels}
-                          c={c}
-                          onOpenChange={(nextOpen) => {
-                            setModelDropdownOpen(nextOpen);
-                            if (!nextOpen) setModelFiltering(false);
-                          }}
-                          onChange={(nextModel) => {
-                            setModelFiltering(true);
-                            if (openaiModels.length > 0) {
-                              setModelDropdownOpen(true);
-                            }
-                            updateConfigDraftAndAutoSave((prev) => ({
-                              ...prev,
-                              openaiCompat: {
-                                ...prev.openaiCompat,
-                                model: nextModel,
-                              },
-                            }));
-                          }}
-                          onSelect={(selectedModel) => {
-                            setModelDropdownOpen(false);
-                            setModelFiltering(false);
-                            void patchAndSaveConfig({
-                              openaiCompat: {
-                                ...config.openaiCompat,
-                                model: selectedModel,
-                              },
-                            });
-                          }}
-                          onBlur={() => void flushPendingConfigSave()}
-                          onFetch={() => void handleFetchOpenaiModels()}
-                        />
-                        {fetchModelsError && (
-                          <div
-                            className="text-[11px] max-w-[320px] text-right"
-                            style={{ color: c.errorText }}
-                          >
-                            {fetchModelsError}
-                          </div>
-                        )}
-                      </div>
-                    </FlatRow>
-                    <FlatRow label="流式输出" hint="边生成边上屏" c={c}>
-                      <FlatSwitch
-                        checked={config.openaiCompat.stream}
-                        c={c}
-                        onToggle={() =>
-                          void patchAndSaveConfig({
-                            openaiCompat: {
-                              ...config.openaiCompat,
-                              stream: !config.openaiCompat.stream,
-                            },
-                          })
-                        }
-                      />
-                    </FlatRow>
-                    <div className="py-3 space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="text-xs font-medium">
-                          System Prompt（支持 {"{source}"} / {"{target}"}）
                         </div>
-                        <button
-                          type="button"
-                          disabled={
-                            config.openaiCompat.systemPrompt ===
-                            DEFAULT_OPENAI_SYSTEM_PROMPT
-                          }
-                          onClick={() => {
-                            void patchAndSaveConfig(
-                              {
-                                openaiCompat: {
-                                  ...config.openaiCompat,
-                                  systemPrompt: DEFAULT_OPENAI_SYSTEM_PROMPT,
-                                },
-                              },
-                              "已恢复默认提示词"
-                            );
-                          }}
-                          className="px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer disabled:opacity-40 disabled:cursor-default transition-opacity"
+                        {openaiModel.startsWith("qwen-mt") && (
+                          <p
+                            className="text-[11px] leading-relaxed"
+                            style={{ color: openaiModel === "qwen-mt-uni" ? c.errorText : c.muted }}
+                          >
+                            {openaiModel === "qwen-mt-uni"
+                              ? "qwen-mt-uni 用于全模态文档翻译。纯文本请选 qwen-mt-flash 或 qwen-mt-lite。"
+                              : "Qwen-MT 通过 translation_options 设置语种，翻译时会忽略 System Prompt。"}
+                          </p>
+                        )}
+                        <textarea
+                          rows={2}
+                          value={openaiProfile.systemPrompt}
+                          onChange={(e) => editOpenaiProfile({ systemPrompt: e.target.value })}
+                          className="w-full px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
                           style={{
-                            background: c.subtleBg,
+                            background: c.inputBg,
                             border: `1px solid ${c.border}`,
                             color: c.text,
                           }}
-                        >
-                          重置默认
-                        </button>
+                        />
                       </div>
-                      <textarea
-                        rows={2}
-                        value={config.openaiCompat.systemPrompt}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          updateConfigDraftAndAutoSave((prev) => ({
-                            ...prev,
-                            openaiCompat: {
-                              ...prev.openaiCompat,
-                              systemPrompt: val,
-                            },
-                          }));
-                        }}
-                        onBlur={() => void flushPendingConfigSave()}
-                        className="w-full px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
-                        style={{
-                          background: c.inputBg,
-                          border: `1px solid ${c.border}`,
-                          color: c.text,
-                        }}
-                      />
-                    </div>
+                    </fieldset>
                   </SectionCard>
                 )}
               </>
@@ -2428,7 +2504,10 @@ export function SettingsApp() {
               <TestRow
                 testing={testingProvider === selectedProvider}
                 applying={applyingProvider}
-                isCurrentActive={config.activeProvider === selectedProvider}
+                isCurrentActive={selectedProvider === "openAiCompat"
+                  ? openaiIsActive && !openaiHasEdits
+                  : config.activeProvider === selectedProvider}
+                applyLabel={selectedProvider === "openAiCompat" ? "保存并应用" : undefined}
                 result={testResults[selectedProvider]}
                 c={c}
                 onTest={() => void handleTestConnection(selectedProvider)}
@@ -2817,7 +2896,6 @@ function ModelCombobox({
   onOpenChange,
   onChange,
   onSelect,
-  onBlur,
   onFetch,
 }: {
   value: string;
@@ -2829,7 +2907,6 @@ function ModelCombobox({
   onOpenChange: (open: boolean) => void;
   onChange: (value: string) => void;
   onSelect: (value: string) => void;
-  onBlur?: () => void;
   onFetch: () => void;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -2897,7 +2974,6 @@ function ModelCombobox({
             }
           }}
           onChange={(e) => onChange(e.target.value)}
-          onBlur={onBlur}
           onKeyDown={handleKeyDown}
           placeholder="例如 gpt-4o-mini"
           className="w-full px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
@@ -3621,6 +3697,7 @@ function TestRow({
   testing,
   applying,
   isCurrentActive,
+  applyLabel = "应用",
   result,
   c,
   onTest,
@@ -3629,6 +3706,7 @@ function TestRow({
   testing: boolean;
   applying: boolean;
   isCurrentActive: boolean;
+  applyLabel?: string;
   result?: TestConnectionResult;
   c: GuiPalette;
   onTest: () => void;
@@ -3670,7 +3748,7 @@ function TestRow({
                   }
             }
           >
-            {isCurrentActive ? "使用中" : applying ? "应用中…" : "应用"}
+            {isCurrentActive ? "使用中" : applying ? "应用中…" : applyLabel}
           </button>
         </div>
       </div>

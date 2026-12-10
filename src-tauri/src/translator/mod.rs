@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{AppConfig, ProviderId, SecretKind, SecretStore};
+use crate::config::{
+    AppConfig, ConfigStore, OpenAiProfileConfig, OpenAiProfileId, ProviderId, SecretKind, SecretStore,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,8 +94,22 @@ impl TranslatorRouter {
     pub fn build_provider(
         &self,
         config: &AppConfig,
+        store: &ConfigStore,
         secrets: &SecretStore,
     ) -> Result<Arc<dyn TranslatorProvider>> {
+        if config.active_provider == ProviderId::OpenAiCompat {
+            return store.with_current(|current| {
+                let expected = &config.openai_compat;
+                let active = &current.openai_compat;
+                if current.active_provider != ProviderId::OpenAiCompat
+                    || active.active_profile != expected.active_profile
+                    || active.revision != expected.revision
+                {
+                    return Err(anyhow!("翻译配置已更新，请重试"));
+                }
+                self.build_provider_for(ProviderId::OpenAiCompat, current, secrets)
+            });
+        }
         self.build_provider_for(config.active_provider, config, secrets)
     }
 
@@ -128,22 +144,30 @@ impl TranslatorRouter {
                     config.tencent.clone(),
                 )))
             }
-            ProviderId::OpenAiCompat => {
-                let api_key = secrets.get(SecretKind::OpenAiApiKey).unwrap_or_default();
-                Ok(Arc::new(openai_compat::OpenAiCompatProvider::new(
-                    self.http.clone(),
-                    api_key,
-                    config.openai_compat.clone(),
-                )))
-            }
+            ProviderId::OpenAiCompat => Ok(self.build_openai_provider(
+                config.openai_compat.active_profile,
+                config.openai_compat.active().clone(),
+                None,
+                secrets,
+            )),
         }
     }
 
-    pub async fn list_openai_models(
+    pub fn build_openai_provider(
         &self,
-        base_url: &str,
-        api_key: &str,
-    ) -> Result<Vec<String>> {
+        id: OpenAiProfileId,
+        profile: OpenAiProfileConfig,
+        draft_key: Option<&str>,
+        secrets: &SecretStore,
+    ) -> Arc<dyn TranslatorProvider> {
+        Arc::new(openai_compat::OpenAiCompatProvider::new(
+            self.http.clone(),
+            openai_api_key(id, draft_key, secrets),
+            profile,
+        ))
+    }
+
+    pub async fn list_openai_models(&self, base_url: &str, api_key: &str) -> Result<Vec<String>> {
         openai_compat::fetch_models(&self.http, base_url, api_key).await
     }
 }
@@ -156,7 +180,9 @@ pub fn is_provider_configured(config: &AppConfig, secrets: &SecretStore) -> bool
         status.has_deepl_key,
         status.has_tencent_id,
         status.has_tencent_key,
-        status.has_openai_key,
+        status
+            .openai_key_profiles
+            .contains(&config.openai_compat.active_profile),
     )
 }
 
@@ -172,8 +198,9 @@ pub fn is_provider_configured_with(
         ProviderId::Deepl => has_deepl,
         ProviderId::Tencent => has_tencent_id && has_tencent_key,
         ProviderId::OpenAiCompat => {
-            let base = config.openai_compat.base_url.trim().to_ascii_lowercase();
-            let model = config.openai_compat.model.trim();
+            let profile = config.openai_compat.active();
+            let base = profile.base_url.trim().to_ascii_lowercase();
+            let model = profile.model.trim();
             if base.is_empty() || model.is_empty() {
                 return false;
             }
@@ -181,6 +208,15 @@ pub fn is_provider_configured_with(
             has_openai || is_local
         }
     }
+}
+
+pub fn openai_api_key(id: OpenAiProfileId, draft: Option<&str>, secrets: &SecretStore) -> String {
+    draft
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned)
+        .or_else(|| secrets.get(SecretKind::OpenAiApiKey(id)))
+        .unwrap_or_default()
 }
 
 fn extract_origin(raw_url: &str) -> Option<String> {
@@ -219,7 +255,7 @@ pub fn warmup_origin_url(config: &AppConfig, secrets: &SecretStore) -> Option<St
             }
         }
         ProviderId::Tencent => Some("https://tmt.tencentcloudapi.com/".to_string()),
-        ProviderId::OpenAiCompat => extract_origin(&config.openai_compat.base_url),
+        ProviderId::OpenAiCompat => extract_origin(&config.openai_compat.active().base_url),
     }
 }
 
@@ -286,7 +322,7 @@ mod tests {
             false
         ));
 
-        cfg.openai_compat.base_url = "http://127.0.0.1:11434/v1".to_string();
+        cfg.openai_compat.active_profile = OpenAiProfileId::Ollama;
         assert!(is_provider_configured_with(
             ProviderId::OpenAiCompat,
             &cfg,
