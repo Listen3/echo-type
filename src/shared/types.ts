@@ -83,6 +83,7 @@ export interface AppConfig {
   toggleShortcut: string;
   selectionTriggerMode: SelectionTriggerMode;
   selectionShortcut: string;
+  screenshotShortcut: string;
   scopeMode: ScopeMode;
   blacklist: string[];
   blacklistDefaultsVersion?: number;

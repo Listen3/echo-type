@@ -4,10 +4,12 @@ fn main() {
         for name in ["macos_native.h", "macos_native.m", "macos_overlay.m"] {
             println!("cargo:rerun-if-changed=src/platform/{name}");
         }
+        println!("cargo:rerun-if-changed=src/screenshot/macos.m");
         cc::Build::new()
             .files([
                 "src/platform/macos_native.m",
                 "src/platform/macos_overlay.m",
+                "src/screenshot/macos.m",
             ])
             .flag("-fobjc-arc")
             .compile("echotype_macos");

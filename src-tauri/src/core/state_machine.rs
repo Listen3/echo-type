@@ -2270,6 +2270,15 @@ impl StateMachine {
         if !cfg.enabled || cfg.selection_trigger_mode == SelectionTriggerMode::Off {
             return;
         }
+        if let Some(window) = self.app.get_webview_window("settings") {
+            if window.is_focused().unwrap_or(false) {
+                // Solo modifiers are handled by the trial input and require no clipboard read.
+                if cfg.selection_trigger_mode == SelectionTriggerMode::Shortcut {
+                    let _ = window.emit("settings:select-trial", ());
+                }
+                return;
+            }
+        }
         {
             let mut data = self.data.lock().await;
             if data.selection_capturing {

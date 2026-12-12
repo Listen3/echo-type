@@ -43,6 +43,15 @@ export const ipc = {
       draftConfig,
       openaiDraft,
     }),
+  translateTrial: (text: string, echo: boolean) =>
+    invoke<string | null>("translate_trial", { text, echo }),
+  startScreenshot: () => invoke<void>("start_screenshot"),
+  screenshotReady: () => invoke<void>("screenshot_ready"),
+  cropScreenshot: (selection: { x: number; y: number; width: number; height: number; viewportWidth: number; viewportHeight: number }) =>
+    invoke<ArrayBuffer>("crop_screenshot", { selection }),
+  dismissScreenshot: () => invoke<void>("dismiss_screenshot"),
+  translateScreenshot: (blocks: string[]) =>
+    invoke<(string | null)[]>("translate_screenshot", { blocks }),
   listOpenaiModels: (profileId: OpenAiProfileId, baseUrl: string, draftApiKey?: string) =>
     invoke<string[]>("list_openai_models", { profileId, baseUrl, draftApiKey }),
   acceptTranslation: () => invoke<void>("accept_translation"),

@@ -397,6 +397,7 @@ pub struct AppConfig {
     mac_command_shortcuts_migrated: bool,
     pub selection_trigger_mode: SelectionTriggerMode,
     pub selection_shortcut: String,
+    pub screenshot_shortcut: String,
     pub scope_mode: ScopeMode,
     pub blacklist: Vec<String>,
     #[serde(default = "legacy_blacklist_defaults_version")]
@@ -431,6 +432,11 @@ impl Default for AppConfig {
             mac_command_shortcuts_migrated: true,
             selection_trigger_mode: SelectionTriggerMode::SingleCtrl,
             selection_shortcut: "Alt+Q".to_string(),
+            screenshot_shortcut: if cfg!(target_os = "macos") {
+                "Cmd+Shift+Y".into()
+            } else {
+                "Ctrl+Shift+Y".into()
+            },
             scope_mode: ScopeMode::Blacklist,
             blacklist: default_blacklist(),
             blacklist_defaults_version: CURRENT_BLACKLIST_DEFAULTS_VERSION,
@@ -484,6 +490,9 @@ impl AppConfig {
     }
 
     pub fn sanitized(mut self) -> Self {
+        if crate::screenshot_shortcut_conflicts(&self) {
+            self.screenshot_shortcut.clear();
+        }
         let self_id = self_app_identifier();
         if !self
             .blacklist
@@ -633,6 +642,16 @@ impl ConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_custom_shortcut_takes_priority_over_the_new_screenshot_default() {
+        let default = AppConfig::default().screenshot_shortcut;
+        let old = serde_json::json!({ "acceptShortcut": default });
+        let upgraded = serde_json::from_value::<AppConfig>(old).unwrap().sanitized();
+        assert_eq!(upgraded.accept_shortcut, default);
+        assert!(upgraded.screenshot_shortcut.is_empty());
+        assert!(crate::validate_shortcuts(&upgraded).is_ok());
+    }
 
     #[test]
     fn migrates_legacy_openai_options_to_the_matching_profile() {

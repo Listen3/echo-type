@@ -906,6 +906,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac",
+ "image",
  "keyring",
  "log",
  "lru",

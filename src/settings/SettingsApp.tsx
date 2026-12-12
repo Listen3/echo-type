@@ -27,6 +27,7 @@ import type {
   UpdateInfo,
   UpdateProgressEvent,
 } from "../shared/types";
+import { TrialCard } from "./TrialCard";
 
 type NavTab = "providers" | "general" | "appearance" | "privacy";
 
@@ -802,8 +803,12 @@ export function SettingsApp() {
       configured: secrets.hasTencentId && secrets.hasTencentKey,
     },
   ];
-  const activeProviderLabel =
-    providerMeta.find((p) => p.id === config.activeProvider)?.label ?? "DeepL";
+  const activeProvider = providerMeta.find((p) => p.id === config.activeProvider);
+  const activeProviderLabel = activeProvider?.label ?? "DeepL";
+  const providerReady = activeProvider?.configured ?? false;
+  const statusLabel = !config.enabled ? "已暂停"
+    : !providerReady ? "待配置"
+    : isMac && permissions && !permissions.accessibilityGranted ? "待授权" : "运行中";
 
   return (
     <div
@@ -871,7 +876,7 @@ export function SettingsApp() {
                   <span
                     className="w-2 h-2 rounded-full"
                     style={{
-                      background: config.enabled ? c.successText : c.muted,
+                      background: statusLabel === "运行中" ? c.successText : c.muted,
                     }}
                   />
                   <span
@@ -882,7 +887,7 @@ export function SettingsApp() {
                   </span>
                 </div>
                 <div className="text-[11px] font-semibold">
-                  {config.enabled ? "运行中" : "已暂停"}
+                  {statusLabel}
                 </div>
               </button>
 
@@ -1157,7 +1162,7 @@ export function SettingsApp() {
                             )}
                             <span className="truncate">{p.label}</span>
                           </span>
-                          {isCurrentActive ? (
+                          {isCurrentActive && p.configured ? (
                             <span
                               className="inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded-full shrink-0"
                               style={{
@@ -1195,6 +1200,12 @@ export function SettingsApp() {
                   })}
                 </div>
 
+                <TrialCard
+                  key={`${config.activeProvider}:${activeOpenaiProfile}:${config.targetLang}:${config.secondaryLang}`}
+                  colors={c}
+                  config={config}
+                  shortcutLabel={shortcutLabel}
+                />
                 {selectedProvider === "deepl" && (
                   <SectionCard c={c}>
                     <FlatSecretRow
@@ -1728,6 +1739,7 @@ export function SettingsApp() {
                       value={config.acceptShortcut}
                       conflictValues={[
                         { label: "全局暂停 / 恢复", value: config.toggleShortcut },
+                        { label: "截图翻译", value: config.screenshotShortcut },
                         ...(config.selectionTriggerMode === "shortcut"
                           ? [{ label: "划词翻译", value: config.selectionShortcut }]
                           : []),
@@ -1748,6 +1760,7 @@ export function SettingsApp() {
                       value={config.toggleShortcut}
                       conflictValues={[
                         { label: "翻译 / 替换", value: config.acceptShortcut },
+                        { label: "截图翻译", value: config.screenshotShortcut },
                         ...(config.selectionTriggerMode === "shortcut"
                           ? [{ label: "划词翻译", value: config.selectionShortcut }]
                           : []),
@@ -1825,6 +1838,7 @@ export function SettingsApp() {
                         conflictValues={[
                           { label: "翻译 / 替换", value: config.acceptShortcut },
                           { label: "全局暂停 / 恢复", value: config.toggleShortcut },
+                          { label: "截图翻译", value: config.screenshotShortcut },
                         ]}
                         c={c}
                         onCommit={async (nextValue) => {
@@ -1835,6 +1849,36 @@ export function SettingsApp() {
                       />
                     </FlatRow>
                   )}
+                  <FlatRow
+                    label="截图翻译"
+                    hint="框选中英文区域，译图原地显示"
+                    c={c}
+                  >
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void ipc.startScreenshot().catch((error) => showToast(String(error)))}
+                        className="px-2 py-1.5 rounded-md text-xs cursor-pointer"
+                        style={{ background: c.subtleBg, border: `1px solid ${c.border}` }}
+                      >
+                        截图
+                      </button>
+                      <ShortcutRecorder
+                        value={config.screenshotShortcut}
+                        conflictValues={[
+                          { label: "翻译 / 替换", value: config.acceptShortcut },
+                          { label: "全局暂停 / 恢复", value: config.toggleShortcut },
+                          ...(config.selectionTriggerMode === "shortcut"
+                            ? [{ label: "划词翻译", value: config.selectionShortcut }]
+                            : []),
+                        ]}
+                        c={c}
+                        onCommit={async (nextValue) => {
+                          await patchAndSaveConfig({ screenshotShortcut: nextValue });
+                        }}
+                      />
+                    </div>
+                  </FlatRow>
                   <FlatRow
                     label="版本与更新"
                     last

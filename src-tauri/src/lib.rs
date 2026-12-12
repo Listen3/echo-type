@@ -1,6 +1,7 @@
 pub mod config;
 pub mod core;
 pub mod platform;
+mod screenshot;
 pub mod translator;
 pub mod updater;
 
@@ -21,10 +22,13 @@ use crate::config::{
     SecretStatus, SecretStore, SelectionTriggerMode, UiTheme,
 };
 use crate::core::{LiveOverlayStyle, RuntimeStatus, StateMachine};
+use crate::core::lang_detect::resolve_lang_pair;
 use crate::platform::{
     create_platform_bridge, InputSignal, OverlayAction, PermissionStatus, PlatformBridge,
 };
-use crate::translator::{openai_api_key, TranslateRequest, TranslatorRouter};
+use crate::translator::{
+    is_provider_configured, openai_api_key, TranslateRequest, TranslatorProvider, TranslatorRouter,
+};
 
 pub struct AppState {
     pub config_store: Arc<ConfigStore>,
@@ -36,6 +40,7 @@ pub struct AppState {
     pub settings_ready: AtomicBool,
     pub pending_open_update_modal: AtomicBool,
     pub cached_update: Arc<tokio::sync::RwLock<Option<updater::UpdateInfo>>>,
+    screenshot: screenshot::ScreenshotState,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -53,6 +58,62 @@ struct OpenAiProfileDraft {
     profile_id: OpenAiProfileId,
     profile: OpenAiProfileConfig,
     api_key: Option<String>,
+}
+
+fn configured_provider(
+    state: &AppState,
+    config: &AppConfig,
+) -> Result<Arc<dyn TranslatorProvider>, String> {
+    if !is_provider_configured(config, &state.secrets) {
+        return Err("请先配置并应用翻译引擎".into());
+    }
+    state
+        .router
+        .build_provider(config, &state.config_store, &state.secrets)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn translate_trial(
+    state: State<'_, AppState>,
+    text: String,
+    echo: bool,
+) -> Result<Option<String>, String> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > 500 {
+        return Err("请输入 1–500 字的试译内容".into());
+    }
+    let config = state.config_store.get();
+    if !config.enabled {
+        return Err("实时监听已暂停，请先恢复".into());
+    }
+    if echo {
+        use crate::core::filter::{evaluate_text, is_unambiguous_pinyin_composition, FilterDecision};
+        if !config.echo_mode
+            || matches!(evaluate_text(text), FilterDecision::Skip(_))
+            || is_unambiguous_pinyin_composition(text)
+        {
+            return Ok(None);
+        }
+    }
+    let provider = configured_provider(&state, &config)?;
+    let pair = resolve_lang_pair(
+        text, &config.source_lang, &config.target_lang, &config.secondary_lang,
+        config.auto_bidirectional,
+    );
+    let request = TranslateRequest {
+        text: text.into(),
+        source_lang: pair.source_lang,
+        target_lang: pair.target_lang,
+    };
+    let text = tokio::time::timeout(
+        Duration::from_secs(20),
+        provider.translate(request, CancellationToken::new()),
+    )
+    .await
+    .map_err(|_| "试译超时，请重试".to_string())?
+    .map_err(|error| error.to_string())?;
+    Ok(Some(text))
 }
 
 #[tauri::command]
@@ -553,6 +614,7 @@ fn validate_shortcuts(config: &AppConfig) -> Result<(), String> {
     let mut entries: Vec<(&str, &str)> = vec![
         ("翻译 / 替换快捷键", config.accept_shortcut.as_str()),
         ("全局暂停 / 恢复快捷键", config.toggle_shortcut.as_str()),
+        ("截图翻译快捷键", config.screenshot_shortcut.as_str()),
     ];
     if config.selection_trigger_mode == SelectionTriggerMode::Shortcut {
         entries.push(("划词翻译快捷键", config.selection_shortcut.as_str()));
@@ -569,6 +631,19 @@ fn validate_shortcuts(config: &AppConfig) -> Result<(), String> {
     Ok(())
 }
 
+fn screenshot_shortcut_conflicts(config: &AppConfig) -> bool {
+    let Ok(screenshot) = config.screenshot_shortcut.parse::<Shortcut>() else { return false; };
+    let selection = if config.selection_trigger_mode == SelectionTriggerMode::Shortcut {
+        config.selection_shortcut.as_str()
+    } else {
+        ""
+    };
+    [config.accept_shortcut.as_str(), config.toggle_shortcut.as_str(), selection]
+        .into_iter()
+        .filter_map(|key| key.parse::<Shortcut>().ok())
+        .any(|key| key == screenshot)
+}
+
 fn register_shortcuts(app: &AppHandle, config: &AppConfig) {
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
@@ -579,6 +654,12 @@ fn register_shortcuts(app: &AppHandle, config: &AppConfig) {
             if event.state() == ShortcutState::Pressed {
                 let handle = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
+                    if let Some(window) = handle.get_webview_window("settings") {
+                        if window.is_focused().unwrap_or(false) {
+                            let _ = window.emit("settings:accept-trial", ());
+                            return;
+                        }
+                    }
                     let st = handle.state::<AppState>();
                     let _ = st.state_machine.handle_accept_shortcut().await;
                 });
@@ -624,6 +705,18 @@ fn register_shortcuts(app: &AppHandle, config: &AppConfig) {
             }
         }
     }
+    if !config.screenshot_shortcut.is_empty() {
+        if let Err(error) = gs.on_shortcut(
+            config.screenshot_shortcut.as_str(),
+            |app, _, event| {
+                if event.state() == ShortcutState::Pressed {
+                    screenshot::launch(app.clone());
+                }
+            },
+        ) {
+            log::warn!("Failed to register screenshot shortcut: {error}");
+        }
+    }
 }
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
@@ -638,6 +731,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .items(&[&lang_en, &lang_zh, &lang_ja, &lang_ko])
         .build()?;
     let settings_item = MenuItemBuilder::with_id("settings", "打开设置").build(app)?;
+    let screenshot_item = MenuItemBuilder::with_id("screenshot", "截图翻译").build(app)?;
     let check_updates_item = MenuItemBuilder::with_id("check_updates", "检查更新").build(app)?;
     let quit_item = MenuItemBuilder::with_id("quit", "退出 EchoType").build(app)?;
 
@@ -647,6 +741,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             &echo_mode_item,
             &lang_menu,
             &settings_item,
+            &screenshot_item,
             &check_updates_item,
         ])
         .separator()
@@ -703,6 +798,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     });
                 }
                 "settings" => show_settings_window(app_handle),
+                "screenshot" => screenshot::launch(app_handle.clone()),
                 "check_updates" => {
                     let st = app_handle.state::<AppState>();
                     if app_handle.get_webview_window("settings").is_some()
@@ -801,6 +897,7 @@ pub fn run() {
                 settings_ready: AtomicBool::new(false),
                 pending_open_update_modal: AtomicBool::new(false),
                 cached_update: Arc::clone(&cached_update),
+                screenshot: screenshot::ScreenshotState::default(),
             });
 
             setup_tray(&handle)?;
@@ -823,6 +920,7 @@ pub fn run() {
             if !is_autostart {
                 show_settings_window(&handle);
             }
+            screenshot::prepare(&handle);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -855,6 +953,12 @@ pub fn run() {
             open_macos_permission_settings,
             get_runtime_status,
             test_provider_connection,
+            translate_trial,
+            screenshot::start_screenshot,
+            screenshot::screenshot_ready,
+            screenshot::crop_screenshot,
+            screenshot::dismiss_screenshot,
+            screenshot::translate_screenshot,
             list_openai_models,
             accept_translation,
             dismiss_overlay,

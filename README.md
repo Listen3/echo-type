@@ -12,6 +12,8 @@ Translate as you type on Windows and macOS. EchoType shows the translation above
 2. Open **Settings → Providers**, choose an engine, enter your API key or local endpoint, and apply the configuration.
 3. Choose a target language. Type in a supported editor or select text and tap **Ctrl** by itself.
 
+Under **Providers**, open the practice field to try Echo Mode, selection translation, and the replace shortcut with your current settings.
+
 Supports **DeepL**, **Tencent Cloud TMT**, and **OpenAI-compatible endpoints** including Alibaba Bailian Qwen-MT and local Ollama.
 
 ## See it in action
@@ -45,9 +47,12 @@ Supports **DeepL**, **Tencent Cloud TMT**, and **OpenAI-compatible endpoints** i
 | --- | --- | --- |
 | Translate or apply the current translation | `Alt+Enter` | `⌘ Enter` |
 | Translate selected text | Tap `Ctrl` | Tap `Ctrl` |
+| Translate a screenshot | `Ctrl+Shift+Y` | `⌘ Shift Y` |
 | Pause or resume EchoType | `Ctrl+Shift+E` | `⌘ Shift T` |
 
 Turn off **Echo Mode** for on-demand translation. The floating bar supports eight themes, and you can click its language badge to switch the target language. App allowlists and blocklists apply to translation while typing. Selection translation works across apps. EchoType skips password fields.
+
+**Translate a screenshot.** Select a region with Chinese or English text. EchoType recognizes text and redraws it in place, estimating its original size, color, and position. The translation engine receives the recognized text. Press any key or click to dismiss the translated image.
 
 ## Build from source
 
