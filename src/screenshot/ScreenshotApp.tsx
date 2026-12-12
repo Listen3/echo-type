@@ -2,10 +2,17 @@ import { useEffect, useRef, useState } from "react";
 import type { PointerEvent } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { ipc } from "../shared/ipc";
-import { decodeScreenshot, renderTranslation, type Rect } from "./render";
+import type { ScreenshotTranslateMode } from "../shared/types";
+import { groupWrappedLines } from "./paragraphs";
+import { createTranslationRenderer, decodeScreenshot, type Rect } from "./render";
 
 type Point = { x: number; y: number };
 type Drag = { start: Point; end: Point };
+
+function formatError(reason: unknown): string {
+  if (reason instanceof Error && reason.message) return reason.message;
+  return String(reason).replace(/^Error:\s*/i, "");
+}
 
 function selection({ start, end }: Drag): Rect {
   return {
@@ -26,7 +33,8 @@ export function ScreenshotApp() {
   const [active, setActive] = useState(false);
   const [drag, setDrag] = useState<Drag | null>(null);
   const [rect, setRect] = useState<Rect | null>(null);
-  const [bitmap, setBitmap] = useState<HTMLCanvasElement | null>(null);
+  const preview = useRef<HTMLCanvasElement>(null);
+  const [partial, setPartial] = useState(false);
   const [overflow, setOverflow] = useState<string[]>([]);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
@@ -36,29 +44,45 @@ export function ScreenshotApp() {
   const selected = useRef(false);
   const canBlur = useRef(false);
   const recognition = useRef<AbortController | null>(null);
+  const modeRef = useRef<ScreenshotTranslateMode>("local");
+  const sessionSeq = useRef(0);
 
   useEffect(() => {
     function dismiss() {
       if (!running.current) return;
+      sessionSeq.current += 1;
       running.current = selected.current = canBlur.current = false;
       start.current = null;
       recognition.current?.abort();
       recognition.current = null;
+      if (preview.current) {
+        preview.current.width = 0;
+        preview.current.height = 0;
+      }
       setActive(false);
       setDrag(null);
       setRect(null);
-      setBitmap(null);
+      setPartial(false);
       setOverflow([]);
       setStatus("");
       setError("");
       setFailed(0);
       void ipc.dismissScreenshot();
     }
-    const subscription = listen("screenshot:begin", () => {
+    const subscription = listen<{ mode?: ScreenshotTranslateMode } | null>("screenshot:begin", (event) => {
+      sessionSeq.current += 1;
+      modeRef.current = event.payload?.mode ?? "local";
       running.current = true;
       setActive(true);
-      // Initialize the local engine while the user is drawing the selection.
-      void import("./ocr").then(({ warmOcr }) => warmOcr()).catch(() => {});
+      if (modeRef.current === "local") {
+        // Initialize the local engine while the user is drawing the selection.
+        void import("./ocr").then(({ warmOcr }) => warmOcr()).catch(() => {});
+      }
+    });
+    const capturedSub = listen("screenshot:captured", () => {
+      if (running.current && selected.current) {
+        canBlur.current = true;
+      }
     });
     void subscription.then(() => ipc.screenshotReady());
     const key = (event: KeyboardEvent) => {
@@ -71,6 +95,7 @@ export function ScreenshotApp() {
     window.addEventListener("blur", blur);
     return () => {
       void subscription.then((stop) => stop());
+      void capturedSub.then((stop) => stop());
       window.removeEventListener("keydown", key, true);
       window.removeEventListener("pointerdown", click, true);
       window.removeEventListener("blur", blur);
@@ -97,31 +122,81 @@ export function ScreenshotApp() {
 
     const { width: viewportWidth, height: viewportHeight } = event.currentTarget.getBoundingClientRect();
     const controller = new AbortController();
+    const seq = sessionSeq.current;
     recognition.current = controller;
     selected.current = true;
     setRect(area);
+
+    if (modeRef.current === "cloud") {
+      setStatus("翻译中");
+      try {
+        const bytes = await ipc.translateScreenshotCloud({ ...area, viewportWidth, viewportHeight });
+        if (controller.signal.aborted || seq !== sessionSeq.current) return;
+        canBlur.current = true;
+        const translated = await decodeScreenshot(bytes);
+        if (controller.signal.aborted || seq !== sessionSeq.current) {
+          translated.width = 0;
+          translated.height = 0;
+          return;
+        }
+        const canvas = preview.current!;
+        canvas.width = translated.width;
+        canvas.height = translated.height;
+        canvas.getContext("2d")!.drawImage(translated, 0, 0);
+        translated.width = 0;
+        translated.height = 0;
+        setStatus("");
+      } catch (reason) {
+        if (controller.signal.aborted || seq !== sessionSeq.current) return;
+        canBlur.current = true;
+        setStatus("");
+        setError(formatError(reason));
+      }
+      return;
+    }
+
     setStatus("识别中");
     try {
       const original = await decodeScreenshot(await ipc.cropScreenshot({ ...area, viewportWidth, viewportHeight }));
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || seq !== sessionSeq.current) {
+        original.width = 0;
+        original.height = 0;
+        return;
+      }
       canBlur.current = true;
-      setBitmap(original);
-      const entries = await (await import("./ocr")).recognizeScreenshot(original, controller.signal);
-      if (controller.signal.aborted) return;
-      if (!entries.length) throw new Error("未识别到文字，请框选更清晰的区域");
+      const canvas = preview.current!;
+      canvas.width = original.width;
+      canvas.height = original.height;
+      canvas.getContext("2d")!.drawImage(original, 0, 0);
+      const lines = await (await import("./ocr")).recognizeScreenshot(original, controller.signal);
+      if (controller.signal.aborted || seq !== sessionSeq.current) return;
+      if (!lines.length) throw new Error("未识别到文字，请框选更清晰的区域");
+      const entries = groupWrappedLines(lines);
       setStatus("翻译中");
-      const result = await ipc.translateScreenshot(entries.map(({ text }) => text));
-      if (controller.signal.aborted) return;
-      const rendered = renderTranslation(original, entries, result);
-      setBitmap(rendered.canvas);
-      setOverflow(rendered.overflow);
+      const renderer = createTranslationRenderer(original, entries);
+      let frame = 0;
+      const result = await ipc.translateScreenshot(entries.map(({ text }) => text), (index, text) => {
+        if (controller.signal.aborted || seq !== sessionSeq.current || entries.length === 1) return;
+        renderer.update(index, text);
+        if (!frame) frame = requestAnimationFrame(() => {
+          frame = 0;
+          if (controller.signal.aborted || seq !== sessionSeq.current) return;
+          renderer.draw(canvas);
+          setPartial(true);
+        });
+      }).finally(() => cancelAnimationFrame(frame));
+      if (controller.signal.aborted || seq !== sessionSeq.current) return;
+      // The final reply also covers messages still in transit on the progress channel.
+      result.forEach((text, index) => { if (text) renderer.update(index, text); });
+      renderer.draw(canvas);
+      setOverflow(renderer.overflow.filter(Boolean));
       setFailed(result.filter((translation) => translation === null).length);
       setStatus("");
     } catch (reason) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || seq !== sessionSeq.current) return;
       canBlur.current = true;
       setStatus("");
-      setError(String(reason));
+      setError(formatError(reason));
     }
   }
 
@@ -159,16 +234,16 @@ export function ScreenshotApp() {
     <main aria-label="原位截图翻译" className="relative h-full w-full overflow-hidden select-none"
       onContextMenu={(event) => event.preventDefault()}>
       <div className="absolute" style={{ left: rect.x, top: rect.y, width: rect.width, height: rect.height }}>
-        {bitmap && <canvas
+        <canvas
           aria-label={status || error ? "截图原图" : "截图原位译图"}
           className="block h-full w-full"
-          width={bitmap.width}
-          height={bitmap.height}
-          ref={(canvas) => { canvas?.getContext("2d")?.drawImage(bitmap, 0, 0); }}
-        />}
+          ref={preview}
+        />
         {status && (
           <div role="status" aria-label={status}
-            className="absolute inset-0 grid place-items-center bg-slate-950/35 text-white">
+            className={partial
+              ? "absolute right-0 top-0 grid size-5 place-items-center rounded-full bg-slate-950/65 text-white"
+              : "absolute inset-0 grid place-items-center bg-slate-950/35 text-white"}>
             <span className="size-4 max-h-full max-w-full animate-spin rounded-full border-2 border-white/40 border-t-white" />
           </div>
         )}

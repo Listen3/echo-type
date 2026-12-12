@@ -1,5 +1,8 @@
 pub mod deepl;
+pub mod image;
 pub mod openai_compat;
+mod protection;
+pub(crate) use protection::{check_translation, needs_translation};
 pub mod tencent;
 
 use anyhow::{anyhow, Result};
@@ -20,7 +23,7 @@ pub enum ProviderKind {
     LlmOpenAiCompat,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TranslateRequest {
     pub text: String,
     pub source_lang: String,
@@ -35,6 +38,24 @@ pub trait TranslatorProvider: Send + Sync {
     fn recommended_debounce_ms(&self) -> u64;
 
     async fn translate(&self, req: TranslateRequest, cancel: CancellationToken) -> Result<String>;
+
+    fn batch_size(&self) -> usize {
+        1
+    }
+
+    fn screenshot_concurrency(&self) -> usize {
+        4
+    }
+
+    // The caller groups only requests with the same language pair.
+    async fn translate_batch(
+        &self,
+        mut requests: Vec<TranslateRequest>,
+        cancel: CancellationToken,
+    ) -> Result<Vec<String>> {
+        anyhow::ensure!(requests.len() == 1, "此翻译渠道仅支持单条请求");
+        Ok(vec![self.translate(requests.remove(0), cancel).await?])
+    }
 
     async fn translate_stream(
         &self,
@@ -167,6 +188,10 @@ impl TranslatorRouter {
         ))
     }
 
+    pub fn http_client(&self) -> reqwest::Client {
+        self.http.clone()
+    }
+
     pub async fn list_openai_models(&self, base_url: &str, api_key: &str) -> Result<Vec<String>> {
         openai_compat::fetch_models(&self.http, base_url, api_key).await
     }
@@ -277,6 +302,39 @@ pub fn lang_display_name(code: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) async fn mock_endpoint(
+        mime: &'static str,
+        reply: String,
+    ) -> (String, tokio::task::JoinHandle<serde_json::Value>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                socket.read_line(&mut header).await.unwrap();
+                if header == "\r\n" || header.is_empty() {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            socket.read_exact(&mut body).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n{reply}",
+                reply.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        });
+        (url, server)
+    }
 
     #[test]
     fn provider_configuration_check_handles_missing_keys_and_local_ollama() {

@@ -3,6 +3,8 @@ pub mod store;
 
 pub use secrets::{SecretKind, SecretStatus, SecretStore};
 pub use store::{
-    AppConfig, ConfigStore, DeepLConfig, GuiTheme, OpenAiCompatConfig, OpenAiProfileConfig,
-    OpenAiProfileId, ProviderId, ScopeMode, SelectionTriggerMode, TencentConfig, UiTheme,
+    AppConfig, BailianImageConfig, ConfigStore, DeepLConfig, GuiTheme, ImageTranslateProviderId,
+    OpenAiCompatConfig, OpenAiProfileConfig, OpenAiProfileId, ProviderId, ScopeMode,
+    ScreenshotTranslateConfig, ScreenshotTranslateMode, SelectionTriggerMode, TencentConfig,
+    UiTheme,
 };

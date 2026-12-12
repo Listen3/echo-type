@@ -1,10 +1,11 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   AppConfig,
   OpenAiProfileDraft,
   OpenAiProfileId,
   ProviderId,
   RuntimeStatus,
+  ScreenshotTranslateConfig,
   SecretKind,
   SecretStatus,
   TestConnectionResult,
@@ -43,15 +44,27 @@ export const ipc = {
       draftConfig,
       openaiDraft,
     }),
-  translateTrial: (text: string, echo: boolean) =>
-    invoke<string | null>("translate_trial", { text, echo }),
+  setTrialInputActive: (active: boolean) =>
+    invoke<void>("set_trial_input_active", { active }),
   startScreenshot: () => invoke<void>("start_screenshot"),
   screenshotReady: () => invoke<void>("screenshot_ready"),
   cropScreenshot: (selection: { x: number; y: number; width: number; height: number; viewportWidth: number; viewportHeight: number }) =>
     invoke<ArrayBuffer>("crop_screenshot", { selection }),
+  translateScreenshotCloud: (selection: { x: number; y: number; width: number; height: number; viewportWidth: number; viewportHeight: number }) =>
+    invoke<ArrayBuffer>("translate_screenshot_cloud", { selection }),
+  testImageTranslationConnection: (draft?: { config: ScreenshotTranslateConfig; apiKey?: string; appId?: string }) =>
+    invoke<TestConnectionResult>("test_image_translation_connection", { draft }),
+  screenshotChineseLines: () =>
+    invoke<{ text: string; x: number; y: number; width: number; height: number }[][]>("screenshot_chinese_lines"),
   dismissScreenshot: () => invoke<void>("dismiss_screenshot"),
-  translateScreenshot: (blocks: string[]) =>
-    invoke<(string | null)[]>("translate_screenshot", { blocks }),
+  translateScreenshot: async (blocks: string[], onBlock: (index: number, text: string) => void) => {
+    const progress = new Channel<[number, string]>(([index, text]) => onBlock(index, text));
+    try {
+      return await invoke<(string | null)[]>("translate_screenshot", { blocks, progress });
+    } finally {
+      progress.onmessage = () => {};
+    }
+  },
   listOpenaiModels: (profileId: OpenAiProfileId, baseUrl: string, draftApiKey?: string) =>
     invoke<string[]>("list_openai_models", { profileId, baseUrl, draftApiKey }),
   acceptTranslation: () => invoke<void>("accept_translation"),

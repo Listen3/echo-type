@@ -105,11 +105,29 @@ impl TranslatorProvider for DeepLProvider {
     }
 
     async fn translate(&self, req: TranslateRequest, cancel: CancellationToken) -> Result<String> {
+        Ok(self.translate_batch(vec![req], cancel).await?.remove(0))
+    }
+
+    fn batch_size(&self) -> usize {
+        // Custom proxies may only implement the single-text subset.
+        if self.config.custom_endpoint.trim().is_empty() {
+            8
+        } else {
+            1
+        }
+    }
+
+    async fn translate_batch(
+        &self,
+        requests: Vec<TranslateRequest>,
+        cancel: CancellationToken,
+    ) -> Result<Vec<String>> {
+        let req = requests.first().context("DeepL 请求为空")?;
         let url = self.endpoint();
         let target = Self::map_target_lang(&req.target_lang);
         let source = Self::map_source_lang(&req.source_lang);
         let body = DeepLRequest {
-            text: vec![req.text.as_str()],
+            text: requests.iter().map(|r| r.text.as_str()).collect(),
             target_lang: target,
             source_lang: source,
         };
@@ -145,11 +163,51 @@ impl TranslatorProvider for DeepLProvider {
 
         let parsed: DeepLResponse =
             serde_json::from_str(&text_body).context("解析 DeepL 响应 JSON 失败")?;
-        parsed
-            .translations
-            .into_iter()
-            .next()
-            .map(|t| t.text)
-            .ok_or_else(|| anyhow!("DeepL 返回译文为空"))
+        anyhow::ensure!(
+            parsed.translations.len() == requests.len(),
+            "DeepL 返回的译文数量不匹配"
+        );
+        Ok(parsed.translations.into_iter().map(|t| t.text).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::translator::tests::mock_endpoint;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn sends_text_array_and_rejects_incomplete_batches() {
+        let requests = ["One", "Two"].map(|text| TranslateRequest {
+            text: text.into(),
+            source_lang: "en".into(),
+            target_lang: "zh".into(),
+        });
+        for complete in [true, false] {
+            let mut answers = vec![json!({"text":"一"})];
+            if complete {
+                answers.push(json!({"text":"二"}));
+            }
+            let reply = json!({"translations":answers}).to_string();
+            let (url, server) = mock_endpoint("application/json", reply).await;
+            let provider = DeepLProvider::new(
+                reqwest::Client::builder().no_proxy().build().unwrap(),
+                "test".into(),
+                DeepLConfig {
+                    custom_endpoint: url,
+                    ..Default::default()
+                },
+            );
+            let result = provider
+                .translate_batch(requests.to_vec(), CancellationToken::new())
+                .await;
+            assert_eq!(server.await.unwrap()["text"], json!(["One", "Two"]));
+            if complete {
+                assert_eq!(result.unwrap(), ["一", "二"]);
+            } else {
+                assert!(result.is_err());
+            }
+        }
     }
 }

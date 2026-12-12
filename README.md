@@ -52,7 +52,10 @@ Supports **DeepL**, **Tencent Cloud TMT**, and **OpenAI-compatible endpoints** i
 
 Turn off **Echo Mode** for on-demand translation. The floating bar supports eight themes, and you can click its language badge to switch the target language. App allowlists and blocklists apply to translation while typing. Selection translation works across apps. EchoType skips password fields.
 
-**Translate a screenshot.** Select a region with Chinese or English text. EchoType recognizes text and redraws it in place, estimating its original size, color, and position. The translation engine receives the recognized text. Press any key or click to dismiss the translated image.
+**Translate a screenshot.** Choose the shortcut and mode in the screenshot translation settings. Select a region to see the translation in place. Press any key or click to dismiss it.
+
+- **Local translation (default)** recognizes and redraws text on your device. Only the recognized text goes to your selected translation engine.
+- **Cloud image translation** uploads an image of the selected region to Alibaba Cloud Model Studio or Youdao, depending on your settings. Keep sensitive information outside the selection.
 
 ## Build from source
 

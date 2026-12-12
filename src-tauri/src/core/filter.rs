@@ -9,9 +9,6 @@ pub enum FilterDecision {
 
 pub fn is_app_allowed_by_scope(app_id: &str, config: &AppConfig) -> bool {
     let app = app_id.trim().to_ascii_lowercase();
-    if is_own_app(&app) {
-        return false;
-    }
     match config.scope_mode {
         ScopeMode::Blacklist => {
             app.is_empty()
@@ -30,7 +27,32 @@ pub fn is_app_allowed_by_scope(app_id: &str, config: &AppConfig) -> bool {
     }
 }
 
+pub fn is_app_allowed_with_trial(app_id: &str, config: &AppConfig, trial_active: bool) -> bool {
+    let app = app_id.trim().to_ascii_lowercase();
+    if is_own_app(&app) {
+        if !trial_active {
+            return false;
+        }
+        return match config.scope_mode {
+            ScopeMode::Blacklist => !config
+                .blacklist
+                .iter()
+                .any(|item| item.trim().eq_ignore_ascii_case(&app)),
+            ScopeMode::Whitelist => true,
+        };
+    }
+    is_app_allowed_by_scope(&app, config)
+}
+
 pub fn evaluate_context(ctx: &FocusedInputContext, config: &AppConfig) -> FilterDecision {
+    evaluate_context_with_trial(ctx, config, false)
+}
+
+pub fn evaluate_context_with_trial(
+    ctx: &FocusedInputContext,
+    config: &AppConfig,
+    trial_active: bool,
+) -> FilterDecision {
     if !config.enabled {
         return FilterDecision::Skip("paused");
     }
@@ -42,11 +64,10 @@ pub fn evaluate_context(ctx: &FocusedInputContext, config: &AppConfig) -> Filter
     }
 
     let app = ctx.app_id.trim().to_ascii_lowercase();
-    if is_own_app(&app) {
-        return FilterDecision::Skip("self_process");
-    }
-
-    if !is_app_allowed_by_scope(&app, config) {
+    if !is_app_allowed_with_trial(&app, config, trial_active) {
+        if is_own_app(&app) && !trial_active {
+            return FilterDecision::Skip("settings_non_trial");
+        }
         return match config.scope_mode {
             ScopeMode::Blacklist => FilterDecision::Skip("blacklisted_app"),
             ScopeMode::Whitelist => FilterDecision::Skip("not_in_whitelist"),
@@ -472,7 +493,11 @@ mod tests {
         );
         assert_eq!(
             evaluate_context(&sample_ctx("echotype.exe", "你好", false), &cfg),
-            FilterDecision::Skip("self_process")
+            FilterDecision::Skip("settings_non_trial")
+        );
+        assert_eq!(
+            evaluate_context_with_trial(&sample_ctx("echotype.exe", "你好", false), &cfg, true),
+            FilterDecision::Allow
         );
         #[cfg(target_os = "macos")]
         let blocked_app = "com.1password.1password";
@@ -587,8 +612,10 @@ mod tests {
     #[test]
     fn scope_helper_blocks_sensitive_apps_and_enforces_whitelist() {
         let mut cfg = AppConfig::default();
-        assert!(!is_app_allowed_by_scope("EchoType.exe", &cfg));
-        assert!(!is_app_allowed_by_scope(crate::platform::BUNDLE_IDENTIFIER, &cfg));
+        assert!(is_app_allowed_by_scope("EchoType.exe", &cfg));
+        assert!(is_app_allowed_by_scope(crate::platform::BUNDLE_IDENTIFIER, &cfg));
+        assert!(!is_app_allowed_with_trial("EchoType.exe", &cfg, false));
+        assert!(is_app_allowed_with_trial("EchoType.exe", &cfg, true));
         #[cfg(target_os = "macos")]
         {
             assert!(!is_app_allowed_by_scope("com.1password.1password", &cfg));
@@ -609,5 +636,11 @@ mod tests {
         cfg.whitelist = vec!["slack.exe".to_string()];
         assert!(!is_app_allowed_by_scope("notepad.exe", &cfg));
         assert!(is_app_allowed_by_scope("Slack.exe", &cfg));
+        // Trial box still works even when whitelist mode is active.
+        assert!(is_app_allowed_with_trial("EchoType.exe", &cfg, true));
+        assert_eq!(
+            evaluate_context_with_trial(&sample_ctx("EchoType.exe", "你好", false), &cfg, true),
+            FilterDecision::Allow
+        );
     }
 }

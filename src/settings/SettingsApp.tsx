@@ -15,10 +15,13 @@ import {
 import type {
   AppConfig,
   GuiTheme,
+  ImageTranslateProviderId,
   OpenAiProfileConfig,
   OpenAiProfileId,
   ProviderId,
   ScopeMode,
+  ScreenshotTranslateConfig,
+  ScreenshotTranslateMode,
   SecretKind,
   SecretStatus,
   SelectionTriggerMode,
@@ -29,7 +32,7 @@ import type {
 } from "../shared/types";
 import { TrialCard } from "./TrialCard";
 
-type NavTab = "providers" | "general" | "appearance" | "privacy";
+type NavTab = "providers" | "screenshot" | "general" | "appearance" | "privacy";
 
 interface SettingsBootstrap {
   config: AppConfig;
@@ -93,6 +96,13 @@ function NavIcon({ id }: { id: NavTab }) {
     return (
       <svg {...props}>
         <path d="M8.5 1.8L4 9h4l-.5 5.2L12 7H8l.5-5.2z" />
+      </svg>
+    );
+  }
+  if (id === "screenshot") {
+    return (
+      <svg {...props}>
+        <path d="M2 6V3a1 1 0 0 1 1-1h3m4 0h3a1 1 0 0 1 1 1v3m0 4v3a1 1 0 0 1-1 1h-3m-4 0H3a1 1 0 0 1-1-1v-3M5 6h6M8 6v5" />
       </svg>
     );
   }
@@ -176,6 +186,13 @@ export function SettingsApp() {
   const [tencentIdInput, setTencentIdInput] = useState("");
   const [tencentKeyInput, setTencentKeyInput] = useState("");
   const [openaiKeyInput, setOpenaiKeyInput] = useState("");
+  const [imageTranslateKeyInput, setImageTranslateKeyInput] = useState("");
+  const [youdaoIdInput, setYoudaoIdInput] = useState("");
+  const [youdaoSecretInput, setYoudaoSecretInput] = useState("");
+  const imageRevision = useRef(0);
+  const [testingImageTranslate, setTestingImageTranslate] = useState(false);
+  const [imageTranslateTestResult, setImageTranslateTestResult] =
+    useState<TestConnectionResult | null>(null);
   const [selectedOpenaiProfile, setSelectedOpenaiProfile] = useState<OpenAiProfileId>(
     () => initialBootstrap?.config.openaiCompat.activeProfile ?? "openai"
   );
@@ -717,6 +734,69 @@ export function SettingsApp() {
     }
   }
 
+  function resetImageTest() {
+    imageRevision.current += 1;
+    setImageTranslateTestResult(null);
+  }
+
+  async function deleteImageSecret(kind: SecretKind) {
+    resetImageTest();
+    try {
+      await handleDeleteSecret(kind);
+    } catch (error) {
+      showToast(`删除凭据失败：${String(error)}`);
+    }
+  }
+
+  function updateScreenshotTranslate(
+    updater: (prev: ScreenshotTranslateConfig) => ScreenshotTranslateConfig,
+    immediate = false
+  ) {
+    resetImageTest();
+    if (immediate) {
+      const current = configRef.current;
+      if (!current) return;
+      void persistConfig({
+        ...current,
+        screenshotTranslate: updater(current.screenshotTranslate),
+      });
+      return;
+    }
+    updateConfigDraftAndAutoSave((prev) => ({
+      ...prev,
+      screenshotTranslate: updater(prev.screenshotTranslate),
+    }));
+  }
+
+  async function handleTestImageTranslate() {
+    const current = configRef.current;
+    if (!current || testingImageTranslate) return;
+    const revision = imageRevision.current;
+    const youdao = current.screenshotTranslate.provider === "youdao";
+    setTestingImageTranslate(true);
+    setImageTranslateTestResult(null);
+    try {
+      await flushPendingConfigSave();
+      if (revision !== imageRevision.current) return;
+      const res = await ipc.testImageTranslationConnection({
+        config: current.screenshotTranslate,
+        apiKey: (youdao ? youdaoSecretInput : imageTranslateKeyInput).trim() || undefined,
+        appId: youdao ? youdaoIdInput.trim() || undefined : undefined,
+      });
+      if (revision === imageRevision.current) setImageTranslateTestResult(res);
+    } catch (e) {
+      if (revision !== imageRevision.current) return;
+      setImageTranslateTestResult({
+        ok: false,
+        latencyMs: 0,
+        sampleOutput: null,
+        error: String(e),
+      });
+    } finally {
+      setTestingImageTranslate(false);
+    }
+  }
+
   if (!config || !secrets) {
     const loadingPalette = resolveGuiSettingsPalette("system", systemDark);
     return (
@@ -761,6 +841,7 @@ export function SettingsApp() {
 
   const navItems: { id: NavTab; label: string }[] = [
     { id: "providers", label: "翻译引擎" },
+    { id: "screenshot", label: "截图翻译" },
     { id: "general", label: "通用与语种" },
     { id: "appearance", label: "外观与主题" },
     { id: "privacy", label: "隐私与范围" },
@@ -1201,7 +1282,6 @@ export function SettingsApp() {
                 </div>
 
                 <TrialCard
-                  key={`${config.activeProvider}:${activeOpenaiProfile}:${config.targetLang}:${config.secondaryLang}`}
                   colors={c}
                   config={config}
                   shortcutLabel={shortcutLabel}
@@ -1551,11 +1631,19 @@ export function SettingsApp() {
                         {openaiModel.startsWith("qwen-mt") && (
                           <p
                             className="text-[11px] leading-relaxed"
-                            style={{ color: openaiModel === "qwen-mt-uni" ? c.errorText : c.muted }}
+                            style={{
+                              color:
+                                openaiModel === "qwen-mt-uni" ||
+                                openaiModel.startsWith("qwen-mt-image")
+                                  ? c.errorText
+                                  : c.muted,
+                            }}
                           >
                             {openaiModel === "qwen-mt-uni"
                               ? "qwen-mt-uni 用于全模态文档翻译。纯文本请选 qwen-mt-flash 或 qwen-mt-lite。"
-                              : "Qwen-MT 通过 translation_options 设置语种，翻译时会忽略 System Prompt。"}
+                              : openaiModel.startsWith("qwen-mt-image")
+                                ? "请在「截图翻译」中配置该图片模型。纯文本请选 qwen-mt-flash 或 qwen-mt-lite。"
+                                : "Qwen-MT 通过 translation_options 设置语种，翻译时会忽略 System Prompt。"}
                           </p>
                         )}
                         <textarea
@@ -1850,36 +1938,6 @@ export function SettingsApp() {
                     </FlatRow>
                   )}
                   <FlatRow
-                    label="截图翻译"
-                    hint="框选中英文区域，译图原地显示"
-                    c={c}
-                  >
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void ipc.startScreenshot().catch((error) => showToast(String(error)))}
-                        className="px-2 py-1.5 rounded-md text-xs cursor-pointer"
-                        style={{ background: c.subtleBg, border: `1px solid ${c.border}` }}
-                      >
-                        截图
-                      </button>
-                      <ShortcutRecorder
-                        value={config.screenshotShortcut}
-                        conflictValues={[
-                          { label: "翻译 / 替换", value: config.acceptShortcut },
-                          { label: "全局暂停 / 恢复", value: config.toggleShortcut },
-                          ...(config.selectionTriggerMode === "shortcut"
-                            ? [{ label: "划词翻译", value: config.selectionShortcut }]
-                            : []),
-                        ]}
-                        c={c}
-                        onCommit={async (nextValue) => {
-                          await patchAndSaveConfig({ screenshotShortcut: nextValue });
-                        }}
-                      />
-                    </div>
-                  </FlatRow>
-                  <FlatRow
                     label="版本与更新"
                     last
                     c={c}
@@ -1923,6 +1981,398 @@ export function SettingsApp() {
                     </div>
                   </FlatRow>
                 </SectionCard>
+
+              </>
+            )}
+
+            {tab === "screenshot" && (
+              <>
+                <SectionCard title="快捷键与模式" c={c}>
+                  <FlatRow
+                    label="截图快捷键"
+                    hint="框选区域后松开鼠标，译图原位显示"
+                    c={c}
+                  >
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void ipc
+                            .startScreenshot()
+                            .catch((error) => showToast(String(error)))
+                        }
+                        className="px-2 py-1.5 rounded-md text-xs cursor-pointer"
+                        style={{
+                          background: c.subtleBg,
+                          border: `1px solid ${c.border}`,
+                        }}
+                      >
+                        截图
+                      </button>
+                      <ShortcutRecorder
+                        value={config.screenshotShortcut}
+                        conflictValues={[
+                          { label: "翻译 / 替换", value: config.acceptShortcut },
+                          { label: "全局暂停 / 恢复", value: config.toggleShortcut },
+                          ...(config.selectionTriggerMode === "shortcut"
+                            ? [{ label: "划词翻译", value: config.selectionShortcut }]
+                            : []),
+                        ]}
+                        c={c}
+                        onCommit={async (nextValue) => {
+                          await patchAndSaveConfig({ screenshotShortcut: nextValue });
+                        }}
+                      />
+                    </div>
+                  </FlatRow>
+
+                  <div
+                    className="py-3 space-y-2"
+                  >
+                    <div className="text-xs font-medium">截图翻译模式</div>
+                    <div className="grid grid-cols-2 gap-2">
+                      {(
+                        [
+                          {
+                            id: "local" as ScreenshotTranslateMode,
+                            title: "本地翻译",
+                            desc: "在本机识别和排版，仅将识别出的文字发送给翻译引擎",
+                          },
+                          {
+                            id: "cloud" as ScreenshotTranslateMode,
+                            title: "云端图片翻译",
+                            desc: "将框选区域上传至所选图片翻译服务，原位直接显示译图",
+                          },
+                        ] as const
+                      ).map((opt) => {
+                        const selected =
+                          config.screenshotTranslate.mode === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            aria-pressed={selected}
+                            onClick={() =>
+                              updateScreenshotTranslate(
+                                (prev) => ({ ...prev, mode: opt.id }),
+                                true
+                              )
+                            }
+                            className="text-left p-2.5 rounded-[8px] cursor-pointer transition-colors space-y-1"
+                            style={{
+                              background: selected ? c.accentSoft : c.subtleBg,
+                              border: `1px solid ${selected ? c.btnBg : c.border}`,
+                            }}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-medium">
+                                {opt.title}
+                              </span>
+                              <span
+                                className="w-3 h-3 rounded-full border inline-flex items-center justify-center shrink-0"
+                                style={{
+                                  borderColor: selected ? c.btnBg : c.muted,
+                                }}
+                              >
+                                {selected && (
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full"
+                                    style={{ background: c.btnBg }}
+                                  />
+                                )}
+                              </span>
+                            </div>
+                            <div
+                              className="text-[11px] leading-snug"
+                              style={{ color: c.muted }}
+                            >
+                              {opt.desc}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                </SectionCard>
+                {config.screenshotTranslate.mode === "cloud" && (
+                  <SectionCard title="云端服务" c={c}>
+                    <FlatRow label="图片翻译服务商" c={c}>
+                      <select
+                        value={config.screenshotTranslate.provider}
+                        onChange={(e) =>
+                          updateScreenshotTranslate(
+                            (prev) => ({
+                              ...prev,
+                              provider: e.target
+                                .value as ImageTranslateProviderId,
+                            }),
+                            true
+                          )
+                        }
+                        className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
+                        style={{
+                          background: c.inputBg,
+                          border: `1px solid ${c.border}`,
+                          color: c.text,
+                        }}
+                      >
+                        <option value="bailian">阿里云百炼</option>
+                        <option value="youdao">有道智云</option>
+                      </select>
+                    </FlatRow>
+                    <FlatRow
+                      label="截图翻译方向"
+                      hint={
+                        config.screenshotTranslate.targetLang !== "auto"
+                          ? "已固定目标语种。选择「跟随当前互译」可自动判断方向。"
+                          : config.autoBidirectional && config.targetLang !== config.secondaryLang
+                            ? `${LANG_ZH_HINT[config.secondaryLang]}与${LANG_ZH_HINT[config.targetLang]}互译，其他语种译为${LANG_ZH_HINT[config.targetLang]}。`
+                            : `当前统一译为${LANG_ZH_HINT[config.targetLang]}。启用「自动双向互译」并选择两个不同语种可自动判断方向。`
+                      }
+                      c={c}
+                    >
+                      <select
+                        value={config.screenshotTranslate.targetLang}
+                        onChange={(e) =>
+                          updateScreenshotTranslate(
+                            (prev) => ({
+                              ...prev,
+                              targetLang: e.target.value,
+                            }),
+                            true
+                          )
+                        }
+                        className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
+                        style={{
+                          background: c.inputBg,
+                          border: `1px solid ${c.border}`,
+                          color: c.text,
+                        }}
+                      >
+                        <option value="auto">跟随当前互译</option>
+                        {Object.entries(LANG_LABELS).map(([code, name]) => (
+                          <option key={code} value={code}>
+                            固定译为 {name} ({code})
+                          </option>
+                        ))}
+                      </select>
+                    </FlatRow>
+                    {config.screenshotTranslate.provider === "youdao" ? (
+                      <>
+                        <FlatRow label="翻译模型" c={c} hint="上下文增强版会结合相邻句子和段落翻译">
+                          <select
+                            value={config.screenshotTranslate.youdao.translateOption}
+                            onChange={(e) => {
+                              const translateOption = Number(e.target.value);
+                              updateScreenshotTranslate((prev) => ({
+                                ...prev, youdao: { translateOption },
+                              }), true);
+                            }}
+                            className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
+                            style={{ background: c.inputBg, border: `1px solid ${c.border}`, color: c.text }}
+                          >
+                            <option value={0}>NMT 标准版</option>
+                            <option value={2}>Lite 轻量版</option>
+                            <option value={4}>Lite 上下文增强版</option>
+                            <option value={1}>Pro 基础版</option>
+                            <option value={3}>Pro 上下文增强版</option>
+                          </select>
+                        </FlatRow>
+                        <FlatSecretRow
+                          label="应用 ID"
+                          hint="请在有道智云控制台为应用绑定图片翻译服务"
+                          hasSaved={secrets.hasYoudaoAppId}
+                          value={youdaoIdInput}
+                          placeholder="输入有道应用 ID（appKey）"
+                          c={c}
+                          onChange={(value) => { resetImageTest(); setYoudaoIdInput(value); }}
+                          onCommit={() => void commitSecret("youdaoAppId", youdaoIdInput, setYoudaoIdInput)}
+                          onDelete={() => void deleteImageSecret("youdaoAppId")}
+                        />
+                        <FlatSecretRow
+                          label="应用密钥"
+                          hasSaved={secrets.imageTranslateKeyProviders.includes("youdao")}
+                          value={youdaoSecretInput}
+                          placeholder="输入有道应用密钥（appSecret）"
+                          c={c}
+                          onChange={(value) => { resetImageTest(); setYoudaoSecretInput(value); }}
+                          onCommit={() => void commitSecret(
+                            { imageTranslateApiKey: "youdao" }, youdaoSecretInput, setYoudaoSecretInput
+                          )}
+                          onDelete={() => void deleteImageSecret({ imageTranslateApiKey: "youdao" })}
+                        />
+                      </>
+                    ) : (
+                      <>
+                        <FlatRow
+                          label="模型"
+                          hint="默认 qwen-mt-image-2.0（支持自动识别源语种）"
+                          c={c}
+                        >
+                          <input
+                            type="text"
+                            value={config.screenshotTranslate.bailian.model}
+                            onChange={(e) => {
+                              const model = e.target.value;
+                              updateScreenshotTranslate((prev) => ({
+                                ...prev,
+                                bailian: { ...prev.bailian, model },
+                              }));
+                            }}
+                            onBlur={() => void flushPendingConfigSave()}
+                            placeholder="qwen-mt-image-2.0"
+                            className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
+                            style={{
+                              background: c.inputBg,
+                              border: `1px solid ${c.border}`,
+                              color: c.text,
+                            }}
+                          />
+                        </FlatRow>
+                        <FlatRow
+                          label="小字增强"
+                          hint="在本机放大纯色背景上的小字，空间不足时只增强对比度"
+                          c={c}
+                        >
+                          <FlatSwitch
+                            checked={config.screenshotTranslate.bailian.enhanceSmallText}
+                            c={c}
+                            onToggle={() => updateScreenshotTranslate((prev) => ({
+                              ...prev,
+                              bailian: { ...prev.bailian, enhanceSmallText: !prev.bailian.enhanceSmallText },
+                            }), true)}
+                          />
+                        </FlatRow>
+                        <FlatRow label="服务地域" c={c}>
+                          <select
+                            value={config.screenshotTranslate.bailian.region}
+                            onChange={(e) =>
+                              updateScreenshotTranslate(
+                                (prev) => ({
+                                  ...prev,
+                                  bailian: {
+                                    ...prev.bailian,
+                                    region: e.target.value,
+                                  },
+                                }),
+                                true
+                              )
+                            }
+                            className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
+                            style={{
+                              background: c.inputBg,
+                              border: `1px solid ${c.border}`,
+                              color: c.text,
+                            }}
+                          >
+                            <option value="cn-beijing">华北2（北京）</option>
+                            <option value="ap-southeast-1">新加坡</option>
+                          </select>
+                        </FlatRow>
+                        <FlatRow
+                          label="Workspace ID"
+                          hint="可选；留空时自动复用百炼文本配置中的专属域名或走默认域名"
+                          c={c}
+                        >
+                          <input
+                            type="text"
+                            value={config.screenshotTranslate.bailian.workspaceId}
+                            onChange={(e) => {
+                              const workspaceId = e.target.value;
+                              updateScreenshotTranslate((prev) => ({
+                                ...prev,
+                                bailian: { ...prev.bailian, workspaceId },
+                              }));
+                            }}
+                            onBlur={() => void flushPendingConfigSave()}
+                            placeholder="可选，如 llm-xxxx"
+                            className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
+                            style={{
+                              background: c.inputBg,
+                              border: `1px solid ${c.border}`,
+                              color: c.text,
+                            }}
+                          />
+                        </FlatRow>
+                        <FlatSecretRow
+                          label="API Key"
+                          hint={
+                            secrets.imageTranslateKeyProviders.includes("bailian")
+                              ? "已独立配置，不影响文本翻译密钥"
+                              : secrets.openaiKeyProfiles.includes("bailian")
+                                ? "已自动复用「阿里云百炼」API Key，输入新值可单独配置"
+                                : "待配置（也可在「翻译引擎 → 阿里云百炼」保存后自动复用）"
+                          }
+                          hasSaved={secrets.imageTranslateKeyProviders.includes(
+                            "bailian"
+                          )}
+                          value={imageTranslateKeyInput}
+                          placeholder="输入百炼图片翻译 API Key"
+                          placeholderWhenUnsaved={
+                            secrets.openaiKeyProfiles.includes("bailian")
+                              ? "已复用百炼 Key（输入新值覆盖）"
+                              : undefined
+                          }
+                          c={c}
+                          onChange={(value) => { resetImageTest(); setImageTranslateKeyInput(value); }}
+                          onCommit={() =>
+                            void commitSecret(
+                              { imageTranslateApiKey: "bailian" },
+                              imageTranslateKeyInput,
+                              setImageTranslateKeyInput
+                            )
+                          }
+                          onDelete={() =>
+                            void deleteImageSecret({
+                              imageTranslateApiKey: "bailian",
+                            })
+                          }
+                        />
+                      </>
+                    )}
+                    <div className="py-3 space-y-2">
+                      <div className="flex items-center justify-between gap-4">
+                        <div
+                          className="text-[11px] leading-relaxed"
+                          style={{ color: c.muted }}
+                        >
+                          {config.screenshotTranslate.provider === "youdao"
+                            ? "仅将选区直接发送至有道智云。中英互译每张 NMT 0.04 元、Lite 0.045 元、Pro 0.05 元。非中文语种之间互译首档每张 0.155 元。"
+                            : "选区会上传至百炼临时存储，有效期 48 小时。北京地域 2.0 模型每张 0.004 元。"}
+                          测试会发送 1 张合成小图，可能计费。
+                        </div>
+                        <button
+                          type="button"
+                          disabled={testingImageTranslate}
+                          onClick={() => void handleTestImageTranslate()}
+                          className="shrink-0 px-3 py-1.5 rounded-md text-xs cursor-pointer disabled:opacity-50"
+                          style={{
+                            background: c.subtleBg,
+                            border: `1px solid ${c.border}`,
+                            color: c.text,
+                          }}
+                        >
+                          {testingImageTranslate ? "测试中…" : "测试翻译"}
+                        </button>
+                      </div>
+                      {imageTranslateTestResult && (
+                        <div
+                          className="text-[11.5px] leading-snug break-words"
+                          style={{
+                            color: imageTranslateTestResult.ok
+                              ? c.successText
+                              : c.errorText,
+                          }}
+                        >
+                          {imageTranslateTestResult.ok
+                            ? `图片翻译测试成功 (${imageTranslateTestResult.latencyMs}ms) · ${imageTranslateTestResult.sampleOutput}`
+                            : `测试失败：${imageTranslateTestResult.error}`}
+                        </div>
+                      )}
+                    </div>
+                  </SectionCard>
+                )}
               </>
             )}
 
@@ -2912,7 +3362,11 @@ function ShortcutRecorder({
 
 function isRecommendedModel(model: string): boolean {
   const lower = model.trim().toLowerCase();
-  return lower.startsWith("qwen-mt") && lower !== "qwen-mt-uni";
+  return (
+    lower.startsWith("qwen-mt") &&
+    lower !== "qwen-mt-uni" &&
+    !lower.startsWith("qwen-mt-image")
+  );
 }
 
 function filterAndRankModels(
@@ -3236,6 +3690,7 @@ function FlatSecretRow({
   hasSaved,
   value,
   placeholder,
+  placeholderWhenUnsaved,
   c,
   onChange,
   onCommit,
@@ -3246,6 +3701,7 @@ function FlatSecretRow({
   hasSaved: boolean;
   value: string;
   placeholder: string;
+  placeholderWhenUnsaved?: string;
   c: GuiPalette;
   onChange: (val: string) => void;
   onCommit?: () => void;
@@ -3282,7 +3738,11 @@ function FlatSecretRow({
               e.currentTarget.blur();
             }
           }}
-          placeholder={hasSaved ? "已配置（输入新值覆盖）" : placeholder}
+          placeholder={
+            hasSaved
+              ? "已配置（输入新值覆盖）"
+              : placeholderWhenUnsaved ?? placeholder
+          }
           className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
           style={{
             background: c.inputBg,

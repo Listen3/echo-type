@@ -107,7 +107,7 @@ static EchoRect selection_bounds(AXUIElementRef element) {
 }
 
 static id focused_element(pid_t pid) {
-    if (pid <= 0 || pid == getpid()) return nil;
+    if (pid <= 0 || (pid == getpid() && [NSThread isMainThread])) return nil;
     AXUIElementRef app = AXUIElementCreateApplication(pid);
     AXUIElementSetMessagingTimeout(app, 0.15f);
     id focused = attribute(app, kAXFocusedUIElementAttribute);
@@ -332,7 +332,7 @@ bool echo_read_input(EchoInput *out, bool copy) {
         if (pid == getpid()) app_id = NSBundle.mainBundle.bundleIdentifier ?: @"echotype";
         AXUIElementRef anchor = ax_element(editor ?: focus);
         out->rect = bounds(anchor);
-        if (out->rect.width == 0 && pid != getpid()) {
+        if (out->rect.width == 0) {
             AXUIElementRef ax_app = AXUIElementCreateApplication(pid);
             AXUIElementSetMessagingTimeout(ax_app, 0.15f);
             id window = attribute(ax_app, kAXFocusedWindowAttribute);
@@ -341,7 +341,7 @@ bool echo_read_input(EchoInput *out, bool copy) {
         }
         NSString *text = nil;
         NSString *placeholder = nil;
-        if (pid != getpid() && !out->secure && !IsSecureEventInputEnabled()) {
+        if (!out->secure && !IsSecureEventInputEnabled()) {
             if (copy) {
                 if (can_use_clipboard(focus, editor)) text = clipboard_edit(pid, focus, nil, true, 0);
                 if (!text.length) return false;
@@ -366,7 +366,7 @@ bool echo_read_selection(EchoInput *out) {
         uint64_t generation = atomic_load_explicit(&input_generation, memory_order_relaxed);
         NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
         pid_t pid = app.processIdentifier;
-        if (pid <= 0 || pid == getpid()) return false;
+        if (pid <= 0) return false;
         id focus = focused_element(pid);
         NSArray *chain = ancestors(focus);
         if (secure_chain(chain)) return false;
@@ -423,7 +423,7 @@ int32_t echo_has_selection(void) {
         if (!AXIsProcessTrusted() || IsSecureEventInputEnabled()) return -1;
         NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
         pid_t pid = app.processIdentifier;
-        if (pid <= 0 || pid == getpid()) return -1;
+        if (pid <= 0) return -1;
         id focus = focused_element(pid);
         NSArray *chain = ancestors(focus);
         if (secure_chain(chain)) return -1;
@@ -466,7 +466,7 @@ bool echo_replace_input(const uint8_t *text, size_t length,
         if (!AXIsProcessTrusted() || IsSecureEventInputEnabled()) return false;
         NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
         pid_t pid = app.processIdentifier;
-        if (pid <= 0 || pid == getpid()) return false;
+        if (pid <= 0) return false;
         NSString *appID = app.bundleIdentifier ?: app.localizedName;
         if (expected_app && ![appID isEqualToString:[NSString stringWithUTF8String:expected_app]]) return false;
         id focus = focused_element(pid);
@@ -596,10 +596,10 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
     if (key_event && key < sizeof(held_keys) / sizeof(held_keys[0])) {
         held_keys[key] = type == kCGEventKeyDown;
     }
-    bool ctrl_other = !ctrl_event || secure || !watch.trusted || watch.pid == getpid()
+    bool ctrl_other = !ctrl_event || secure || !watch.trusted
         || (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift
             | kCGEventFlagMaskSecondaryFn));
-    bool alt_other = !alt_event || secure || !watch.trusted || watch.pid == getpid()
+    bool alt_other = !alt_event || secure || !watch.trusted
         || (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskShift
             | kCGEventFlagMaskSecondaryFn));
     if ((ctrl_event && control && !ctrl_other) || (alt_event && alt && !alt_other)) {
@@ -765,7 +765,7 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
 }
 
 - (void)keyboard:(CGKeyCode)key flags:(CGEventFlags)flags {
-    if (!_trusted || _pid == getpid() || _secure || IsSecureEventInputEnabled()) return;
+    if (!_trusted || _secure || IsSecureEventInputEnabled()) return;
     bool command = (flags & kCGEventFlagMaskCommand) != 0;
     bool modified = (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskControl)) != 0;
     bool enter = key == kVK_Return || key == kVK_ANSI_KeypadEnter;

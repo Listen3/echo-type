@@ -1,5 +1,8 @@
 #import <AppKit/AppKit.h>
+#import <Vision/Vision.h>
 #include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
 
 void echo_screenshot_disable_animation(void *window) {
     NSWindow *overlay = (__bridge NSWindow *)window;
@@ -21,4 +24,35 @@ bool echo_screenshot_position(void *window, int *x, int *y) {
         }
     }
     return false;
+}
+
+void echo_screenshot_free_text(char *ptr) {
+    free(ptr);
+}
+
+char *echo_screenshot_probe_text(const uint8_t *png, size_t len) {
+    if (!png || len == 0) return NULL;
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytesNoCopy:(void *)png length:len freeWhenDone:NO];
+        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithData:data options:@{}];
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] initWithCompletionHandler:^(VNRequest *req, NSError *err) {
+            if (err) return;
+            for (VNRecognizedTextObservation *obs in req.results) {
+                VNRecognizedText *top = [obs topCandidates:1].firstObject;
+                if (top.string.length > 0) {
+                    [lines addObject:top.string];
+                }
+            }
+        }];
+        request.recognitionLevel = VNRequestTextRecognitionLevelFast;
+        request.usesLanguageCorrection = NO;
+        request.recognitionLanguages = @[@"zh-Hans", @"en-US", @"ja-JP", @"ko-KR"];
+        NSError *error = nil;
+        if (![handler performRequests:@[request] error:&error] || error || lines.count == 0) {
+            return NULL;
+        }
+        NSString *joined = [lines componentsJoinedByString:@" "];
+        return joined.UTF8String ? strdup(joined.UTF8String) : NULL;
+    }
 }

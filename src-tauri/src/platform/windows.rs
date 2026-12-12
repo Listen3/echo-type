@@ -538,6 +538,19 @@ unsafe fn key_is_down(key: VIRTUAL_KEY) -> bool {
     GetAsyncKeyState(key.0 as i32) < 0
 }
 
+// Another application can consume a key-up. Don't let an old key-down
+// suppress all future Ctrl/Alt taps until that same key is used again.
+fn other_keys_held() -> bool {
+    HELD_KEYS.with(|keys| {
+        keys.borrow_mut().iter_mut().enumerate().any(|(vk, held)| {
+            if *held {
+                *held = unsafe { key_is_down(VIRTUAL_KEY(vk as u16)) };
+            }
+            *held
+        })
+    })
+}
+
 unsafe fn other_modifiers_down() -> bool {
     [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].into_iter().any(|key| key_is_down(key))
 }
@@ -572,13 +585,11 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             }
             if ctrl_key != 0 {
                 let next = if down { ctrl_held | ctrl_key } else { ctrl_held & !ctrl_key };
-                let other_keys = HELD_KEYS.with(|keys| keys.borrow().iter().any(|pressed| *pressed));
-                update_ctrl_tap(next, other_keys || other_modifiers_down());
+                update_ctrl_tap(next, other_keys_held() || other_modifiers_down());
                 update_alt_tap(alt_held, true);
             } else if alt_key != 0 {
                 let next = if down { alt_held | alt_key } else { alt_held & !alt_key };
-                let other_keys = HELD_KEYS.with(|keys| keys.borrow().iter().any(|pressed| *pressed));
-                update_alt_tap(next, other_keys || other_modifiers_down_for_alt());
+                update_alt_tap(next, other_keys_held() || other_modifiers_down_for_alt());
                 update_ctrl_tap(ctrl_held, true);
             } else {
                 HELD_KEYS.with(|keys| {
@@ -711,8 +722,8 @@ impl PlatformBridge for WindowsBridge {
         let _guard = self.uia_lock.lock().map_err(|_| anyhow!("UIA lock poisoned"))?;
         let (reply_tx, reply_rx) = std_mpsc::channel();
         self.uia_tx
-            .send((UiaQueryKind::Focused, reply_tx))
-            .map_err(|_| anyhow!("UIA worker channel closed"))?;
+            .try_send((UiaQueryKind::Focused, reply_tx))
+            .map_err(|_| anyhow!("UIA worker busy or unavailable"))?;
         reply_rx
             .recv_timeout(Duration::from_millis(350))
             .map_err(|_| anyhow!("UIA query timed out"))?
@@ -730,7 +741,7 @@ impl PlatformBridge for WindowsBridge {
                     Some(win_event_proc),
                     0,
                     0,
-                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    WINEVENT_OUTOFCONTEXT,
                 );
                 let hook_obj_focus = SetWinEventHook(
                     EVENT_OBJECT_FOCUS,
@@ -739,7 +750,7 @@ impl PlatformBridge for WindowsBridge {
                     Some(win_event_proc),
                     0,
                     0,
-                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    WINEVENT_OUTOFCONTEXT,
                 );
                 let hook_val = SetWinEventHook(
                     EVENT_OBJECT_VALUECHANGE,
@@ -902,13 +913,13 @@ impl PlatformBridge for WindowsBridge {
         let (fg_pid, fg_name) = unsafe { foreground_process_info() };
         let current = || INPUT_GENERATION.load(Ordering::Relaxed) == generation
             && unsafe { selection_focus() } == focus;
-        if fg_pid == 0 || fg_pid == std::process::id() || !current() {
+        if fg_pid == 0 || !current() {
             return Ok(None);
         }
 
         if let Ok(_guard) = self.uia_lock.lock() {
             let (reply_tx, reply_rx) = std_mpsc::channel();
-            if self.uia_tx.send((UiaQueryKind::Selection, reply_tx)).is_ok() {
+            if self.uia_tx.try_send((UiaQueryKind::Selection, reply_tx)).is_ok() {
                 if let Ok(Ok(Some(sel_ctx))) = reply_rx.recv_timeout(Duration::from_millis(250)) {
                     if sel_ctx.is_password {
                         return Ok(None);
@@ -968,7 +979,11 @@ impl PlatformBridge for WindowsBridge {
             };
             let mut owner_pid = 0;
             unsafe { GetWindowThreadProcessId(owner, Some(&mut owner_pid)) };
-            if owner_pid != fg_pid {
+            let own_webview_copy = fg_pid == std::process::id()
+                && unsafe { process_name_from_pid(owner_pid) }
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("msedgewebview2.exe"));
+            if owner_pid != fg_pid && !own_webview_copy {
                 return Ok(None);
             }
             captured = clipboard.get_text().ok();
@@ -1016,7 +1031,7 @@ impl PlatformBridge for WindowsBridge {
             return None;
         };
         let (reply_tx, reply_rx) = std_mpsc::channel();
-        if self.uia_tx.send((UiaQueryKind::Selection, reply_tx)).is_err() {
+        if self.uia_tx.try_send((UiaQueryKind::Selection, reply_tx)).is_err() {
             return None;
         }
         match reply_rx.recv_timeout(Duration::from_millis(120)) {
@@ -1201,6 +1216,40 @@ pub fn compute_overlay_geometry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missed_keyup_does_not_block_the_next_ctrl_tap() {
+        // VK 0 is never physically pressed. Seed the stale state a lost key-up leaves.
+        HELD_KEYS.with(|keys| keys.borrow_mut()[0] = true);
+        let mut tap = CtrlTap::default();
+        tap.update(1, other_keys_held(), 100);
+        assert!(matches!(
+            tap.update(0, other_keys_held(), 160),
+            Some(InputSignal::CtrlSoloTap(160))
+        ));
+        HELD_KEYS.with(|keys| assert!(!keys.borrow()[0]));
+    }
+
+    #[test]
+    fn busy_uia_worker_does_not_block_the_input_loop() {
+        let (uia_tx, _rx) = std_mpsc::sync_channel(1);
+        uia_tx
+            .try_send((UiaQueryKind::Focused, std_mpsc::channel().0))
+            .unwrap();
+        let bridge = WindowsBridge {
+            uia_tx,
+            uia_lock: Mutex::new(()),
+            clipboard_lock: Mutex::new(()),
+            overlay_host: NativeOverlayHost::new(),
+        };
+        let (done_tx, done_rx) = std_mpsc::channel();
+        thread::spawn(move || {
+            let unavailable = bridge.get_focused_context().is_err()
+                && bridge.has_active_selection().is_none();
+            let _ = done_tx.send(unavailable);
+        });
+        assert!(done_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+    }
 
     #[test]
     fn overlay_geometry_caps_width_and_flips_on_top_overflow() {

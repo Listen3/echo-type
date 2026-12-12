@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{OpenAiProfileConfig, ProviderId};
+use crate::config::{OpenAiProfileConfig, OpenAiProfileId, ProviderId};
 use crate::translator::{lang_display_name, ProviderKind, TranslateRequest, TranslatorProvider};
 
 pub struct OpenAiCompatProvider {
@@ -106,6 +106,12 @@ impl OpenAiCompatProvider {
                 "qwen-mt-uni 是全模态文档翻译模型，不支持纯文本 /chat/completions 接口。请改用 qwen-mt-flash 或 qwen-mt-lite。"
             );
         }
+        if is_image_translation_model(model) {
+            anyhow::bail!(
+                "{} 是图片翻译模型，不支持纯文本 /chat/completions 接口。请在设置中的「截图翻译」里使用，纯文本请改用 qwen-mt-flash 或 qwen-mt-lite。",
+                model
+            );
+        }
 
         let user = ChatMessage {
             role: "user",
@@ -149,6 +155,10 @@ impl OpenAiCompatProvider {
     }
 }
 
+pub fn is_image_translation_model(model: &str) -> bool {
+    model.trim().to_ascii_lowercase().starts_with("qwen-mt-image")
+}
+
 fn qwen_mt_language(code: &str) -> &str {
     match code.trim().to_ascii_lowercase().as_str() {
         "auto" => "auto",
@@ -180,6 +190,17 @@ impl TranslatorProvider for OpenAiCompatProvider {
 
     fn recommended_debounce_ms(&self) -> u64 {
         420
+    }
+
+    fn screenshot_concurrency(&self) -> usize {
+        // Qwen-MT takes a single source text. Keep each paragraph independently verifiable.
+        if self.config.model.trim().eq_ignore_ascii_case("qwen-mt-flash")
+            && OpenAiProfileId::from_base_url(&self.config.base_url) == OpenAiProfileId::Bailian
+        {
+            8
+        } else {
+            4
+        }
     }
 
     async fn translate(&self, req: TranslateRequest, cancel: CancellationToken) -> Result<String> {
@@ -401,6 +422,17 @@ mod tests {
         )
     }
 
+    #[test]
+    fn extra_screenshot_parallelism_is_limited_to_bailian_flash() {
+        let mut p = provider("qwen-mt-flash");
+        p.config.base_url = "https://dashscope.aliyuncs.com.example.org/v1".into();
+        assert_eq!(p.screenshot_concurrency(), 4);
+        p.config.base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1".into();
+        assert_eq!(p.screenshot_concurrency(), 8);
+        p.config.model = "qwen-turbo".into();
+        assert_eq!(p.screenshot_concurrency(), 4);
+    }
+
     fn translation_request(source: &str, target: &str) -> TranslateRequest {
         TranslateRequest {
             text: "待翻译文本".into(),
@@ -470,53 +502,100 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn qwen_mt_plus_stream_uses_cumulative_chunks() {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::TcpListener;
+    async fn qwen_mt_image_models_are_isolated_from_text_chat_completions() {
+        assert!(is_image_translation_model("qwen-mt-image"));
+        assert!(is_image_translation_model(" qwen-mt-image-2.0 "));
+        assert!(is_image_translation_model("QWEN-MT-IMAGE-2.0"));
+        assert!(!is_image_translation_model("qwen-mt-flash"));
+        assert!(!is_image_translation_model("qwen-mt-plus"));
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut provider = provider("qwen-mt-plus");
-        provider.http = reqwest::Client::builder().no_proxy().build().unwrap();
-        provider.config.base_url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut socket = BufReader::new(socket);
-            let mut length = 0;
-            loop {
-                let mut header = String::new();
-                socket.read_line(&mut header).await.unwrap();
-                if header == "\r\n" || header.is_empty() {
-                    break;
-                }
-                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse().unwrap();
-                }
+        for model in ["qwen-mt-image", "  QWEN-MT-IMAGE-2.0 "] {
+            let provider = provider(model);
+            let request = translation_request("auto", "en");
+            let errors = [
+                provider
+                    .translate(request.clone(), CancellationToken::new())
+                    .await
+                    .unwrap_err(),
+                provider
+                    .translate_stream(request, Box::new(|_| {}), CancellationToken::new())
+                    .await
+                    .unwrap_err(),
+            ];
+            for error in errors {
+                let message = error.to_string();
+                assert!(message.contains("图片翻译模型"));
+                assert!(message.contains("/chat/completions"));
+                assert!(message.contains("截图翻译"));
+                assert!(message.contains("qwen-mt-flash"));
             }
-            socket.read_exact(&mut vec![0; length]).await.unwrap();
-            let events = concat!(
-                "data: {\"choices\":[{\"delta\":{\"content\":\"你\"}}]}\n\n",
-                "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
-                "data: [DONE]\n\n",
-            );
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{events}",
-                events.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-        });
+        }
+    }
+
+    async fn mock_stream(
+        model: &str,
+        chunks: &[&str],
+        source: &str,
+    ) -> (String, Vec<String>, serde_json::Value) {
+        use std::sync::{Arc, Mutex};
+        let mut events = String::new();
+        for chunk in chunks {
+            let data = json!({"choices":[{"delta":{"content":chunk}}]});
+            events.push_str(&format!("data: {data}\n\n"));
+        }
+        events.push_str("data: [DONE]\n\n");
+        let (url, server) = crate::translator::tests::mock_endpoint("text/event-stream", events).await;
+        let mut provider = provider(model);
+        provider.http = reqwest::Client::builder().no_proxy().build().unwrap();
+        provider.config.base_url = url;
+        let provider: &dyn TranslatorProvider = &provider;
+        let mut request = translation_request("en", "zh");
+        request.text = source.into();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let received = seen.clone();
         let translation = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            provider.translate_stream(
-                translation_request("en", "zh"),
-                Box::new(|_| {}),
+            provider.translate_checked(
+                request,
+                Some(Box::new(move |chunk| received.lock().unwrap().push(chunk))),
                 CancellationToken::new(),
             ),
         )
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(translation, "你好");
-        server.await.unwrap();
+        let displayed = seen.lock().unwrap().clone();
+        (translation, displayed, server.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn qwen_mt_plus_stream_uses_cumulative_chunks() {
+        let (text, seen, _) = mock_stream("qwen-mt-plus", &["你", "你好"], "Hello").await;
+        assert_eq!(text, "你好");
+        assert_eq!(seen, ["你", "你好"]);
+    }
+
+    #[tokio::test]
+    async fn checked_stream_preserves_native_chat_and_mt_requests() {
+        for (model, tail) in [
+            ("custom-chat", ".99 美元"),
+            ("qwen-mt-flash", ".99 美元"),
+            ("qwen-mt-plus", "支付 19.99 美元"),
+        ] {
+            let (text, seen, body) = mock_stream(model, &["支付 19", tail], "Pay $19.99").await;
+            assert_eq!(text, "支付 $19.99");
+            assert_eq!(seen, ["支付 $19.99"]);
+            assert_eq!(body["stream"], true);
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages.last().unwrap(), &json!({"role":"user", "content":"Pay $19.99"}));
+            if model == "custom-chat" {
+                assert_eq!(messages[0]["role"], "system");
+                assert!(body.get("translation_options").is_none());
+            } else {
+                assert_eq!(messages.len(), 1);
+                assert_eq!(body["translation_options"]["target_lang"], "Chinese");
+            }
+        }
     }
 
     #[test]

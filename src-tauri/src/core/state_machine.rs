@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::async_runtime::JoinHandle;
@@ -11,7 +12,7 @@ use crate::config::{
 };
 use crate::core::cache::{CacheKey, TranslationCache};
 use crate::core::filter::{
-    count_han_chars, evaluate_context, is_app_allowed_by_scope,
+    count_han_chars, evaluate_context_with_trial, is_app_allowed_with_trial,
     is_unambiguous_pinyin_composition, looks_like_placeholder_hint, looks_like_standalone_pinyin,
     slice_for_translation, FilterDecision, SlicedText,
 };
@@ -295,6 +296,7 @@ pub struct StateMachine {
     session_cache: Arc<TranslationCache>,
     bridge: Arc<Box<dyn PlatformBridge>>,
     data: Arc<Mutex<MachineData>>,
+    trial_input_active: AtomicBool,
 }
 
 impl StateMachine {
@@ -314,7 +316,24 @@ impl StateMachine {
             session_cache: Arc::new(TranslationCache::new(50)),
             bridge,
             data: Arc::new(Mutex::new(MachineData::default())),
+            trial_input_active: AtomicBool::new(false),
         })
+    }
+
+    pub async fn set_trial_input_active(self: &Arc<Self>, active: bool) {
+        self.trial_input_active.store(active, Ordering::Release);
+        if !active {
+            let should_dismiss = {
+                let data = self.data.lock().await;
+                data.overlay_visible
+                    && !data.is_preview_mode
+                    && !data.is_selection_mode
+                    && is_own_app(&data.last_observed_app)
+            };
+            if should_dismiss {
+                self.dismiss().await;
+            }
+        }
     }
 
     pub fn start(
@@ -1045,7 +1064,12 @@ impl StateMachine {
             if !opts.force_immediate && data.overlay_visible && !data.is_preview_mode
                 && !data.is_selection_mode && ctx.is_editable && !ctx.is_password
                 && ctx.capability == ReadCapability::FullText && ctx.app_id == data.last_observed_app
-                && config.enabled && is_app_allowed_by_scope(&ctx.app_id, &config)
+                && config.enabled
+                && is_app_allowed_with_trial(
+                    &ctx.app_id,
+                    &config,
+                    self.trial_input_active.load(Ordering::Acquire),
+                )
             {
                 let text = ctx.text.trim();
                 let cleared = text.is_empty() || looks_like_placeholder_hint(text)
@@ -1156,7 +1180,11 @@ impl StateMachine {
 
         let is_deletion = text_shrunk || opts.from_delete;
 
-        match evaluate_context(&ctx, &config) {
+        match evaluate_context_with_trial(
+            &ctx,
+            &config,
+            self.trial_input_active.load(Ordering::Acquire),
+        ) {
             FilterDecision::Skip(reason) => {
                 if reason == "too_short" && ctx.text.trim().chars().count() == 1 {
                     self.router.warmup_connection_async(&config, &self.secrets);
@@ -1813,7 +1841,11 @@ impl StateMachine {
             Some(ctx) => {
                 if self.should_ignore_context(&ctx).await
                     || ctx.is_password
-                    || !is_app_allowed_by_scope(&ctx.app_id, &cfg)
+                    || !is_app_allowed_with_trial(
+                        &ctx.app_id,
+                        &cfg,
+                        self.trial_input_active.load(Ordering::Acquire),
+                    )
                 {
                     return Ok(());
                 }
@@ -2258,7 +2290,11 @@ impl StateMachine {
             .flatten();
 
         if let Some(ctx) = ctx_opt {
-            if !is_app_allowed_by_scope(&ctx.app_id, &cfg) {
+            if !is_app_allowed_with_trial(
+                &ctx.app_id,
+                &cfg,
+                self.trial_input_active.load(Ordering::Acquire),
+            ) {
                 return;
             }
             self.schedule_from_context(ctx, ScheduleOpts::immediate()).await;
@@ -2269,15 +2305,6 @@ impl StateMachine {
         let cfg = self.config_store.get();
         if !cfg.enabled || cfg.selection_trigger_mode == SelectionTriggerMode::Off {
             return;
-        }
-        if let Some(window) = self.app.get_webview_window("settings") {
-            if window.is_focused().unwrap_or(false) {
-                // Solo modifiers are handled by the trial input and require no clipboard read.
-                if cfg.selection_trigger_mode == SelectionTriggerMode::Shortcut {
-                    let _ = window.emit("settings:select-trial", ());
-                }
-                return;
-            }
         }
         {
             let mut data = self.data.lock().await;
@@ -2298,7 +2325,7 @@ impl StateMachine {
         let Some(ctx) = captured else {
             return;
         };
-        if ctx.is_password || is_own_app(&ctx.app_id) {
+        if ctx.is_password {
             return;
         }
         if ctx.text.trim().is_empty() {

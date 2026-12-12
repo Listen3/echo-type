@@ -25,7 +25,28 @@ export type SecretKind =
   | "deeplApiKey"
   | "tencentSecretId"
   | "tencentSecretKey"
-  | { openAiApiKey: OpenAiProfileId };
+  | "youdaoAppId"
+  | { openAiApiKey: OpenAiProfileId }
+  | { imageTranslateApiKey: ImageTranslateProviderId };
+
+export type ScreenshotTranslateMode = "local" | "cloud";
+
+export type ImageTranslateProviderId = "bailian" | "youdao";
+
+export interface BailianImageConfig {
+  model: string;
+  region: string;
+  workspaceId: string;
+  enhanceSmallText: boolean;
+}
+
+export interface ScreenshotTranslateConfig {
+  mode: ScreenshotTranslateMode;
+  provider: ImageTranslateProviderId;
+  targetLang: string;
+  bailian: BailianImageConfig;
+  youdao: { translateOption: number };
+}
 
 export interface DeepLConfig {
   useFreeApi: boolean;
@@ -92,13 +113,16 @@ export interface AppConfig {
   deepl: DeepLConfig;
   tencent: TencentConfig;
   openaiCompat: OpenAiCompatConfig;
+  screenshotTranslate: ScreenshotTranslateConfig;
 }
 
 export interface SecretStatus {
   hasDeeplKey: boolean;
   hasTencentId: boolean;
   hasTencentKey: boolean;
+  hasYoudaoAppId: boolean;
   openaiKeyProfiles: OpenAiProfileId[];
+  imageTranslateKeyProviders: ImageTranslateProviderId[];
 }
 
 export type OverlayStatus = "translating" | "ready" | "error";

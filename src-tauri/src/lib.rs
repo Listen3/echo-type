@@ -18,11 +18,11 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{
-    AppConfig, ConfigStore, GuiTheme, OpenAiProfileConfig, OpenAiProfileId, ProviderId, SecretKind,
-    SecretStatus, SecretStore, SelectionTriggerMode, UiTheme,
+    AppConfig, ConfigStore, GuiTheme, OpenAiProfileConfig,
+    OpenAiProfileId, ProviderId, ScreenshotTranslateConfig, SecretKind, SecretStatus, SecretStore,
+    SelectionTriggerMode, UiTheme,
 };
 use crate::core::{LiveOverlayStyle, RuntimeStatus, StateMachine};
-use crate::core::lang_detect::resolve_lang_pair;
 use crate::platform::{
     create_platform_bridge, InputSignal, OverlayAction, PermissionStatus, PlatformBridge,
 };
@@ -60,6 +60,14 @@ struct OpenAiProfileDraft {
     api_key: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageTranslateDraft {
+    config: ScreenshotTranslateConfig,
+    api_key: Option<String>,
+    app_id: Option<String>,
+}
+
 fn configured_provider(
     state: &AppState,
     config: &AppConfig,
@@ -74,46 +82,9 @@ fn configured_provider(
 }
 
 #[tauri::command]
-async fn translate_trial(
-    state: State<'_, AppState>,
-    text: String,
-    echo: bool,
-) -> Result<Option<String>, String> {
-    let text = text.trim();
-    if text.is_empty() || text.chars().count() > 500 {
-        return Err("请输入 1–500 字的试译内容".into());
-    }
-    let config = state.config_store.get();
-    if !config.enabled {
-        return Err("实时监听已暂停，请先恢复".into());
-    }
-    if echo {
-        use crate::core::filter::{evaluate_text, is_unambiguous_pinyin_composition, FilterDecision};
-        if !config.echo_mode
-            || matches!(evaluate_text(text), FilterDecision::Skip(_))
-            || is_unambiguous_pinyin_composition(text)
-        {
-            return Ok(None);
-        }
-    }
-    let provider = configured_provider(&state, &config)?;
-    let pair = resolve_lang_pair(
-        text, &config.source_lang, &config.target_lang, &config.secondary_lang,
-        config.auto_bidirectional,
-    );
-    let request = TranslateRequest {
-        text: text.into(),
-        source_lang: pair.source_lang,
-        target_lang: pair.target_lang,
-    };
-    let text = tokio::time::timeout(
-        Duration::from_secs(20),
-        provider.translate(request, CancellationToken::new()),
-    )
-    .await
-    .map_err(|_| "试译超时，请重试".to_string())?
-    .map_err(|error| error.to_string())?;
-    Ok(Some(text))
+async fn set_trial_input_active(state: State<'_, AppState>, active: bool) -> Result<(), String> {
+    state.state_machine.set_trial_input_active(active).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -298,6 +269,65 @@ async fn test_provider_connection(
             latency_ms,
             sample_output: None,
             error: Some(e.to_string()),
+        }),
+    }
+}
+
+#[tauri::command]
+async fn test_image_translation_connection(
+    state: State<'_, AppState>,
+    draft: Option<ImageTranslateDraft>,
+) -> Result<TestConnectionResult, String> {
+    use crate::translator::image::{build_synthetic_test_image, ImageTranslateRequest};
+
+    let mut cfg = state.config_store.get();
+    let (key, id) = if let Some(draft) = draft {
+        cfg.screenshot_translate = draft.config;
+        (draft.api_key, draft.app_id)
+    } else {
+        (None, None)
+    };
+    let provider = screenshot::image_provider(&state, &cfg, key.as_deref(), id.as_deref())?;
+    let img_cfg = &cfg.screenshot_translate;
+    let target_lang = if img_cfg.target_lang.trim().eq_ignore_ascii_case("en")
+        || img_cfg.target_lang.trim().eq_ignore_ascii_case("auto")
+        || img_cfg.target_lang.trim().is_empty()
+    {
+        "zh".to_string()
+    } else {
+        img_cfg.target_lang.clone()
+    };
+    let req = ImageTranslateRequest {
+        image: build_synthetic_test_image(),
+        source_lang: "en".to_string(),
+        target_lang,
+    };
+    let started = Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(30),
+        provider.translate_image(req, CancellationToken::new()),
+    )
+    .await;
+    let latency_ms = started.elapsed().as_millis();
+
+    match res {
+        Ok(Ok(out)) => Ok(TestConnectionResult {
+            ok: true,
+            latency_ms,
+            sample_output: Some(format!("译图返回正常（{} KB）", (out.bytes.len() + 512) / 1024)),
+            error: None,
+        }),
+        Ok(Err(e)) => Ok(TestConnectionResult {
+            ok: false,
+            latency_ms,
+            sample_output: None,
+            error: Some(e.to_string()),
+        }),
+        Err(_) => Ok(TestConnectionResult {
+            ok: false,
+            latency_ms,
+            sample_output: None,
+            error: Some("测试请求超时，请检查网络或配置".into()),
         }),
     }
 }
@@ -654,12 +684,6 @@ fn register_shortcuts(app: &AppHandle, config: &AppConfig) {
             if event.state() == ShortcutState::Pressed {
                 let handle = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Some(window) = handle.get_webview_window("settings") {
-                        if window.is_focused().unwrap_or(false) {
-                            let _ = window.emit("settings:accept-trial", ());
-                            return;
-                        }
-                    }
                     let st = handle.state::<AppState>();
                     let _ = st.state_machine.handle_accept_shortcut().await;
                 });
@@ -936,7 +960,9 @@ pub fn run() {
                         register_shortcuts(&handle, &cfg);
                     }
                     tauri::async_runtime::spawn(async move {
-                        handle.state::<AppState>().state_machine.dismiss_if_preview().await;
+                        let sm = &handle.state::<AppState>().state_machine;
+                        sm.set_trial_input_active(false).await;
+                        sm.dismiss_if_preview().await;
                     });
                 }
             }
@@ -955,12 +981,15 @@ pub fn run() {
             open_macos_permission_settings,
             get_runtime_status,
             test_provider_connection,
-            translate_trial,
+            set_trial_input_active,
             screenshot::start_screenshot,
             screenshot::screenshot_ready,
             screenshot::crop_screenshot,
+            screenshot::screenshot_chinese_lines,
             screenshot::dismiss_screenshot,
             screenshot::translate_screenshot,
+            screenshot::translate_screenshot_cloud,
+            test_image_translation_connection,
             list_openai_models,
             accept_translation,
             dismiss_overlay,
@@ -1055,6 +1084,8 @@ mod tests {
                 has_tencent_id: false,
                 has_tencent_key: false,
                 openai_key_profiles: [OpenAiProfileId::OpenAi].into(),
+                image_translate_key_providers: Default::default(),
+                has_youdao_app_id: false,
             },
             autostart: false,
             is_dark: true,

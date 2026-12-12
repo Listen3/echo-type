@@ -101,8 +101,72 @@ impl Default for TencentConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ScreenshotTranslateMode {
+    #[default]
+    Local,
+    Cloud,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ImageTranslateProviderId {
+    #[default]
+    Bailian,
+    Youdao,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BailianImageConfig {
+    pub model: String,
+    pub region: String,
+    pub workspace_id: String,
+    pub enhance_small_text: bool,
+}
+
+impl Default for BailianImageConfig {
+    fn default() -> Self {
+        Self {
+            model: "qwen-mt-image-2.0".to_string(),
+            region: "cn-beijing".to_string(),
+            workspace_id: String::new(),
+            enhance_small_text: true,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct YoudaoImageConfig {
+    pub translate_option: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ScreenshotTranslateConfig {
+    pub mode: ScreenshotTranslateMode,
+    pub provider: ImageTranslateProviderId,
+    pub target_lang: String,
+    pub bailian: BailianImageConfig,
+    pub youdao: YoudaoImageConfig,
+}
+
+impl Default for ScreenshotTranslateConfig {
+    fn default() -> Self {
+        Self {
+            mode: ScreenshotTranslateMode::Local,
+            provider: ImageTranslateProviderId::Bailian,
+            target_lang: "auto".to_string(),
+            bailian: BailianImageConfig::default(),
+            youdao: YoudaoImageConfig::default(),
+        }
+    }
+}
+
 pub const DEFAULT_OPENAI_SYSTEM_PROMPT: &str = "You are a precise real-time translator. Translate the user's input from {source} to {target}. Output ONLY the translated text with natural tone, preserving punctuation and formatting. Do not add explanations or quotes.";
-pub const CURRENT_BLACKLIST_DEFAULTS_VERSION: u32 = 1;
+pub const CURRENT_BLACKLIST_DEFAULTS_VERSION: u32 = 2;
 
 fn legacy_blacklist_defaults_version() -> u32 {
     0
@@ -145,7 +209,6 @@ pub fn default_blacklist() -> Vec<String> {
         "com.sublimetext.4",
         "com.sublimetext.3",
         "dev.zed.Zed",
-        crate::platform::BUNDLE_IDENTIFIER,
     ];
     #[cfg(not(target_os = "macos"))]
     let items: &[&str] = &[
@@ -183,20 +246,8 @@ pub fn default_blacklist() -> Vec<String> {
         "zed.exe",
         "neovide.exe",
         "gvim.exe",
-        "echotype.exe",
     ];
     items.iter().map(|s| (*s).to_string()).collect()
-}
-
-fn self_app_identifier() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        crate::platform::BUNDLE_IDENTIFIER
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        "echotype.exe"
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -264,7 +315,7 @@ impl OpenAiProfileId {
         }
     }
 
-    fn from_legacy_url(base_url: &str) -> Self {
+    pub(crate) fn from_base_url(base_url: &str) -> Self {
         let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
             return Self::Custom;
         };
@@ -342,7 +393,7 @@ impl From<OpenAiCompatInput> for OpenAiCompatConfig {
                 config
             }
             OpenAiCompatInput::Legacy(profile) => {
-                let id = OpenAiProfileId::from_legacy_url(&profile.base_url);
+                let id = OpenAiProfileId::from_base_url(&profile.base_url);
                 let mut config = Self {
                     active_profile: id,
                     legacy_key_profile: Some(id),
@@ -358,6 +409,10 @@ impl From<OpenAiCompatInput> for OpenAiCompatConfig {
 impl OpenAiCompatConfig {
     pub fn active(&self) -> &OpenAiProfileConfig {
         &self.profiles[&self.active_profile]
+    }
+
+    pub fn profile(&self, id: OpenAiProfileId) -> &OpenAiProfileConfig {
+        &self.profiles[&id]
     }
 
     pub fn apply_profile(&mut self, id: OpenAiProfileId, profile: OpenAiProfileConfig) {
@@ -407,6 +462,7 @@ pub struct AppConfig {
     pub deepl: DeepLConfig,
     pub tencent: TencentConfig,
     pub openai_compat: OpenAiCompatConfig,
+    pub screenshot_translate: ScreenshotTranslateConfig,
 }
 
 impl Default for AppConfig {
@@ -445,6 +501,7 @@ impl Default for AppConfig {
             deepl: DeepLConfig::default(),
             tencent: TencentConfig::default(),
             openai_compat: OpenAiCompatConfig::default(),
+            screenshot_translate: ScreenshotTranslateConfig::default(),
         }
     }
 }
@@ -476,14 +533,20 @@ impl AppConfig {
         if self.blacklist_defaults_version >= CURRENT_BLACKLIST_DEFAULTS_VERSION {
             return false;
         }
-        for entry in default_blacklist() {
-            if !self
-                .blacklist
-                .iter()
-                .any(|existing| existing.trim().eq_ignore_ascii_case(&entry))
-            {
-                self.blacklist.push(entry);
+        if self.blacklist_defaults_version < 1 {
+            for entry in default_blacklist() {
+                if !self
+                    .blacklist
+                    .iter()
+                    .any(|existing| existing.trim().eq_ignore_ascii_case(&entry))
+                {
+                    self.blacklist.push(entry);
+                }
             }
+        }
+        if self.blacklist_defaults_version < 2 {
+            self.blacklist
+                .retain(|existing| !crate::platform::is_own_app(existing));
         }
         self.blacklist_defaults_version = CURRENT_BLACKLIST_DEFAULTS_VERSION;
         true
@@ -492,14 +555,6 @@ impl AppConfig {
     pub fn sanitized(mut self) -> Self {
         if crate::screenshot_shortcut_conflicts(&self) {
             self.screenshot_shortcut.clear();
-        }
-        let self_id = self_app_identifier();
-        if !self
-            .blacklist
-            .iter()
-            .any(|p| p.trim().eq_ignore_ascii_case(self_id))
-        {
-            self.blacklist.push(self_id.to_string());
         }
         self.max_text_len = self.max_text_len.clamp(50, 1000);
         self.overlay_opacity = self.overlay_opacity.clamp(25, 100);
@@ -513,6 +568,21 @@ impl AppConfig {
                 profile.system_prompt = DEFAULT_OPENAI_SYSTEM_PROMPT.to_string();
             }
         }
+        let img = &mut self.screenshot_translate;
+        img.target_lang = img.target_lang.trim().to_string();
+        if img.target_lang.is_empty() {
+            img.target_lang = "auto".to_string();
+        }
+        img.bailian.model = img.bailian.model.trim().to_string();
+        if img.bailian.model.is_empty() {
+            img.bailian.model = "qwen-mt-image-2.0".to_string();
+        }
+        img.bailian.region = if img.bailian.region.trim() == "ap-southeast-1" {
+            "ap-southeast-1".to_string()
+        } else {
+            "cn-beijing".to_string()
+        };
+        img.bailian.workspace_id = img.bailian.workspace_id.trim().to_string();
         self
     }
 }
@@ -853,10 +923,84 @@ mod tests {
         assert!(from_legacy.blacklist.iter().any(|x| x.eq_ignore_ascii_case("custom.exe")));
         assert!(from_legacy.blacklist.iter().any(|x| x.eq_ignore_ascii_case(expected_ide)));
         assert!(from_legacy.blacklist.iter().any(|x| x.eq_ignore_ascii_case(expected_vscode)));
+        assert!(!default_blacklist().iter().any(|x| crate::platform::is_own_app(x)));
+
+        let mut v1_with_self: AppConfig = serde_json::from_str(
+            r#"{"blacklistDefaultsVersion":1,"blacklist":["echotype.exe","io.github.listen3.echotype","code.exe"]}"#,
+        )
+        .unwrap();
+        assert!(v1_with_self.apply_default_blacklist_migration());
+        assert_eq!(v1_with_self.blacklist_defaults_version, CURRENT_BLACKLIST_DEFAULTS_VERSION);
+        let v1_sanitized = v1_with_self.sanitized();
+        assert!(!v1_sanitized.blacklist.iter().any(|x| crate::platform::is_own_app(x)));
+        assert!(v1_sanitized.blacklist.iter().any(|x| x == "code.exe"));
 
         // After migration version is bumped, manual removals persist across future checks
         from_legacy.blacklist.retain(|x| !x.eq_ignore_ascii_case(expected_vscode));
         assert!(!from_legacy.apply_default_blacklist_migration());
         assert!(!from_legacy.blacklist.iter().any(|x| x.eq_ignore_ascii_case(expected_vscode)));
+    }
+
+    #[test]
+    fn switching_image_providers_preserves_their_options() {
+        let mut cfg: AppConfig = serde_json::from_str(r#"{
+            "screenshotTranslate": {"mode":"cloud","provider":"bailian","bailian":{"workspaceId":"llm-test"}}
+        }"#).unwrap();
+        let shot = &mut cfg.screenshot_translate;
+        assert_eq!(shot.youdao.translate_option, 0);
+        assert!(shot.bailian.enhance_small_text);
+        shot.bailian.enhance_small_text = false;
+        shot.provider = ImageTranslateProviderId::Youdao;
+        shot.youdao.translate_option = 4;
+        let saved = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(saved["screenshotTranslate"]["provider"], "youdao");
+        assert_eq!(saved["screenshotTranslate"]["youdao"]["translateOption"], 4);
+        let mut next: AppConfig = serde_json::from_value(saved).unwrap();
+        next.screenshot_translate.provider = ImageTranslateProviderId::Bailian;
+        assert_eq!(next.screenshot_translate.bailian.workspace_id, "llm-test");
+        assert!(!next.screenshot_translate.bailian.enhance_small_text);
+        assert_eq!(next.screenshot_translate.youdao.translate_option, 4);
+    }
+
+    #[test]
+    fn legacy_config_defaults_screenshot_translation_to_local_and_round_trips_cloud_mode() {
+        let legacy: AppConfig = serde_json::from_str(
+            r#"{"activeProvider":"tencent","tencent":{"region":"ap-shanghai","projectId":7}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.screenshot_translate.mode, ScreenshotTranslateMode::Local);
+        assert_eq!(
+            legacy.screenshot_translate.provider,
+            ImageTranslateProviderId::Bailian
+        );
+        assert_eq!(legacy.screenshot_translate.target_lang, "auto");
+        assert_eq!(
+            legacy.screenshot_translate.bailian.model,
+            "qwen-mt-image-2.0"
+        );
+        assert_eq!(legacy.screenshot_translate.bailian.region, "cn-beijing");
+
+        let mut cloud = legacy.clone();
+        cloud.screenshot_translate.mode = ScreenshotTranslateMode::Cloud;
+        cloud.screenshot_translate.target_lang = " en ".into();
+        cloud.screenshot_translate.bailian.model = "  ".into();
+        cloud.screenshot_translate.bailian.region = "ap-southeast-1".into();
+        cloud.screenshot_translate.bailian.workspace_id = " llm-abc123 ".into();
+        let sanitized = cloud.sanitized();
+        assert_eq!(sanitized.screenshot_translate.mode, ScreenshotTranslateMode::Cloud);
+        assert_eq!(sanitized.screenshot_translate.target_lang, "en");
+        assert_eq!(
+            sanitized.screenshot_translate.bailian.model,
+            "qwen-mt-image-2.0"
+        );
+        assert_eq!(sanitized.screenshot_translate.bailian.region, "ap-southeast-1");
+        assert_eq!(sanitized.screenshot_translate.bailian.workspace_id, "llm-abc123");
+        assert_eq!(sanitized.active_provider, ProviderId::Tencent);
+        assert_eq!(sanitized.tencent.region, "ap-shanghai");
+        assert_eq!(sanitized.tencent.project_id, 7);
+
+        let json = serde_json::to_string(&sanitized).unwrap();
+        let reloaded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(reloaded.screenshot_translate, sanitized.screenshot_translate);
     }
 }

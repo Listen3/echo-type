@@ -1,12 +1,13 @@
 import { createWorker, OEM, PSM, type Page, type Symbol as OcrSymbol, type Worker } from "tesseract.js";
 import workerPath from "tesseract.js/dist/worker.min.js?url";
-import corePath from "tesseract.js-core/tesseract-core-lstm.wasm.js?url";
+import { ipc } from "../shared/ipc";
 import { makeCanvas, type Glyph, type Rect, type TextBlock } from "./render";
 
 type Candidate = TextBlock & { confidence: number };
 type OcrWord = Glyph & { confidence: number; glyphs: Glyph[]; inkHeight: number };
 const iconSymbol = /[\p{So}\p{Sm}\p{Sk}]/u;
 const han = /\p{Script=Han}/u;
+const punctuation = /^[、，。！？：；…“”‘’（）《》「」『』【】]+$/u;
 let engine: Promise<Worker> | undefined;
 let queue: Promise<unknown> = Promise.resolve();
 let idleTimer: number | undefined;
@@ -25,10 +26,11 @@ function releaseWhenIdle() {
 
 function getWorker() {
   return engine ??= new Promise<Worker>((resolve, reject) => {
+    const assets = new URL("./ocr/", window.location.href).href;
     void createWorker("eng+chi_sim", OEM.LSTM_ONLY, {
-      corePath,
+      corePath: assets,
       workerPath,
-      langPath: new URL("./ocr/", window.location.href).href,
+      langPath: assets,
       cacheMethod: "none",
       errorHandler: (error: unknown) => reject(new Error(String(error))),
     }).then(resolve, reject);
@@ -39,17 +41,18 @@ function getWorker() {
 }
 
 export function warmOcr() {
+  // On Windows the built-in engine may handle the entire crop.
+  if (/Windows/.test(navigator.userAgent)) return;
   void getWorker().catch(() => {});
   releaseWhenIdle();
 }
 
 function isTextWord({ text, confidence }: OcrWord) {
-  return confidence >= 35 && !iconSymbol.test(text) && !/^[xXvV|<>]{1,3}$/.test(text) &&
+  if (confidence < 35) return false;
+  // '+' and '=' are also common in shortcuts, email addresses and query strings.
+  if (/^(?:v\d+(?:\.\d+)+|(?:ctrl|alt|shift|cmd|option|command|control|win)\+\w+|https?:\/\/\S+|\S+@\S+\.\w+)/i.test(text)) return true;
+  return !iconSymbol.test(text) && !/^[xXvV|<>]{1,3}$/.test(text) &&
     ((text.match(/\p{L}/gu)?.length ?? 0) >= 2 || han.test(text));
-}
-
-function closeTo(left: OcrWord, right: OcrWord) {
-  return right.rect.x - left.rect.x - left.rect.width <= Math.max(3, Math.min(left.rect.height, right.rect.height) * 0.85);
 }
 
 function wordSymbols(symbols: OcrSymbol[]) {
@@ -74,16 +77,73 @@ function joinsLabel(previous: OcrWord, word: OcrWord) {
   const smaller = Math.min(previous.inkHeight, word.inkHeight);
   const bigger = Math.max(previous.inkHeight, word.inkHeight);
   const gap = word.rect.x - previous.rect.x - previous.rect.width;
-  return gap <= Math.max(4, smaller * 1.25) &&
-    (bigger <= smaller * 1.45 || gap <= Math.max(4, smaller * 0.6));
+  if (han.test(previous.text) && han.test(word.text)) return gap <= bigger * 0.85;
+  if (/\w\+\w/.test(previous.text) || /\w\+\w/.test(word.text)) return gap <= Math.max(bigger, smaller * 1.25);
+  // A word like "we" can be only two-thirds as tall as "will" in the same font.
+  // Keep normal spaces within an OCR line, but split widely spaced UI labels.
+  if (punctuation.test(previous.text) || punctuation.test(word.text)) {
+    return gap <= Math.max(4, bigger * 0.75);
+  }
+  const a = previous.rect.height, b = word.rect.height;
+  if (bigger > smaller * 1.7 && Math.max(a, b) > Math.min(a, b) * 1.45) {
+    return gap <= Math.max(4, smaller * 0.6);
+  }
+  const spacing = bigger <= smaller * 1.45 ? 1.25 : 1.05;
+  // A monospace space spans a full character plus the margins of both glyphs.
+  const charWidth = Math.min(previous.rect.width / previous.text.length, word.rect.width / word.text.length);
+  return gap <= Math.max(4, smaller * spacing, charWidth * 1.55);
 }
 
-function extractBlocks(data: Page, scale: number, padding: number): Candidate[] {
+function textBlock(group: OcrWord[]): Candidate {
+  const text = group.map(word => word.text).join(" ")
+    .replace(/([\p{Script=Han}」』】）》”’])\s+(?=[\p{Script=Han}「『【（《“‘])/gu, "$1")
+    .replace(/\s+([、，。！？：；…”’）》」』】])/gu, "$1")
+    .replace(/([、，。！？：；…“‘（《「『【])\s+/gu, "$1");
+  const words = group.map(word => word.rect);
+  const x = Math.min(...words.map(r => r.x)), y = Math.min(...words.map(r => r.y));
+  return {
+    text, words, glyphs: group.flatMap(word => word.glyphs),
+    confidence: group.reduce((sum, word) => sum + word.confidence, 0) / group.length,
+    rect: { x, y, width: Math.max(...words.map(r => r.x + r.width)) - x,
+      height: Math.max(...words.map(r => r.y + r.height)) - y },
+  };
+}
+
+// Use native word bounds on Chinese documents. Latin pages, small labels and
+// mixed-language UIs keep the existing Tesseract path.
+async function chineseDocument() {
+  const lines = await ipc.screenshotChineseLines().catch(() => null);
+  if (!lines?.length) return [];
+  const blocks: Candidate[] = [];
+  for (const line of lines) {
+    let group: OcrWord[] = [];
+    for (const { text, ...rect } of line) {
+      if (!group.length && /^[·•▪●]$/.test(text)) continue;
+      const word = {
+        text: text.replace(/^A[1I]t(?=\+)/i, "Alt"), rect, inkHeight: rect.height,
+        confidence: 100, glyphs: [{ text, rect }],
+      };
+      const previous = group[group.length - 1];
+      if (previous && !joinsLabel(previous, word)) {
+        blocks.push(textBlock(group));
+        group = [];
+      }
+      group.push(word);
+    }
+    if (group.length) blocks.push(textBlock(group));
+  }
+  const prose = blocks.filter(b => /\p{L}/u.test(b.text));
+  if (prose.length < 2 || prose.some(b => !han.test(b.text) || b.rect.height < 12 ||
+      /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(b.text))) return [];
+  return prose;
+}
+
+function extractBlocks(data: Page, scale: number, padding: number, offsetX = 0, offsetY = 0): Candidate[] {
     function fromBox({ x0, y0, x1, y1 }: OcrSymbol["bbox"]): Rect {
-      const x = Math.floor((x0 - padding) / scale);
-      const y = Math.floor((y0 - padding) / scale);
-      return { x, y, width: Math.ceil((x1 - padding) / scale) - x,
-        height: Math.ceil((y1 - padding) / scale) - y };
+      const x = Math.floor((x0 - padding + offsetX) / scale);
+      const y = Math.floor((y0 - padding + offsetY) / scale);
+      return { x, y, width: Math.ceil((x1 - padding + offsetX) / scale) - x,
+        height: Math.ceil((y1 - padding + offsetY) / scale) - y };
     }
     const blocks: Candidate[] = [];
     for (const block of data.blocks ?? []) {
@@ -115,27 +175,34 @@ function extractBlocks(data: Page, scale: number, padding: number): Candidate[] 
             });
           // A large gap usually separates controls or table columns.
           const groups: typeof words[] = [];
+          const numeric = (word?: OcrWord) => word && /^[(（]?\d[\d.,:%/]*[);；）,.]?$/.test(word.text);
           for (const [index, word] of words.entries()) {
             const previousWord = words[index - 1];
             const nextWord = words[index + 1];
-            const tiedToText = (previousWord && isTextWord(previousWord) && closeTo(previousWord, word)) ||
-              (nextWord && isTextWord(nextWord) && closeTo(word, nextWord));
+            const nearPrevious = previousWord && joinsLabel(previousWord, word);
+            const nearNext = nextWord && joinsLabel(word, nextWord);
+            const tiedToText = (nearPrevious && isTextWord(previousWord)) || (nearNext && isTextWord(nextWord));
             const inHanPhrase = han.test(word.text) && !iconSymbol.test(word.text) &&
-              ((previousWord && han.test(previousWord.text) && closeTo(previousWord, word)) ||
-                (nextWord && han.test(nextWord.text) && closeTo(word, nextWord)));
+              ((nearPrevious && han.test(previousWord.text)) || (nearNext && han.test(nextWord.text)));
             const inPhrase = tiedToText && line.confidence >= 45 && /^\p{L}{4,}$/u.test(word.text);
-            const keep = isTextWord(word) || inHanPhrase || inPhrase || (tiedToText && word.confidence >= 55 &&
-              /^(?:[AIai][,.!?]?|[\d.,:%/+-]+)$/u.test(word.text));
+            // Preserve a numbered suffix, "24 x 7" and inline breadcrumb separators.
+            // A standalone arrow or close icon must not start or end a label.
+            const product = nearPrevious && nearNext && /^[x×]$/i.test(word.text)
+              && numeric(previousWord) && numeric(nextWord);
+            const breadcrumb = nearPrevious && nearNext && word.text === ">"
+              && isTextWord(previousWord) && isTextWord(nextWord);
+            const inline = (tiedToText && punctuation.test(word.text)) || (word.confidence >= 55 && (
+              product || breadcrumb || (numeric(word) && (nearPrevious || nearNext)) ||
+              (tiedToText && /^(?:[AIai][,.!?]?|[\d.,:%/+$€£¥￥-]+)$/u.test(word.text))
+            ));
+            const keep = isTextWord(word) || inHanPhrase || inPhrase || inline;
             if (!keep) {
               // End the group at a rejected token so its bounds never join two labels.
               if (groups[groups.length - 1]?.length) groups.push([]);
               continue;
             }
             const group = groups[groups.length - 1];
-            const previous = group?.[group.length - 1];
-            if (group && !previous) {
-              group.push(word);
-            } else if (group && previous && joinsLabel(previous, word)) {
+            if (group && (!group.length || nearPrevious)) {
               group.push(word);
             } else {
               groups.push([word]);
@@ -143,21 +210,8 @@ function extractBlocks(data: Page, scale: number, padding: number): Candidate[] 
           }
           for (const group of groups) {
             if (!group.length) continue;
-            const text = group.map((word) => word.text).join(" ")
-              .replace(/(\p{Script=Han})\s+(?=\p{Script=Han})/gu, "$1");
-            if (!/\p{L}/u.test(text)) continue;
-            const rects = group.map((word) => word.rect);
-            const x = Math.min(...rects.map((rect) => rect.x));
-            const y = Math.min(...rects.map((rect) => rect.y));
-            blocks.push({
-              text, words: rects, glyphs: group.flatMap((word) => word.glyphs),
-              confidence: group.reduce((sum, word) => sum + word.confidence, 0) / group.length,
-              rect: {
-                x, y,
-                width: Math.max(...rects.map((rect) => rect.x + rect.width)) - x,
-                height: Math.max(...rects.map((rect) => rect.y + rect.height)) - y,
-              },
-            });
+            const candidate = textBlock(group);
+            if (/\p{L}/u.test(candidate.text)) blocks.push(candidate);
           }
         }
       }
@@ -175,6 +229,7 @@ function sameLine(a: Rect, b: Rect) {
 function normalizeRows(image: ImageData) {
   const { data, width, height } = image;
   let lightRows = 0, darkRows = 0;
+  let lines = 0, lastInk = -10;
   const dark = new Uint8Array(height);
   const stride = Math.max(1, Math.floor(width / 64));
   for (let y = 0; y < height; y++) {
@@ -184,12 +239,31 @@ function normalizeRows(image: ImageData) {
       if (data[i] * 54 + data[i + 1] * 183 + data[i + 2] * 19 < 128 * 256) count++;
     }
     const fraction = count / Math.ceil(width / stride);
+    // On a plain page, count bands of text separated by blank rows.
+    const ink = darkRows > lightRows ? 1 - fraction : fraction;
+    if (ink >= 0.05 && ink <= 0.5) {
+      if (y - lastInk > 4) lines++;
+      lastInk = y;
+    }
     if (fraction >= 0.75) darkRows++;
     if (fraction <= 0.25) lightRows++;
     dark[y] = fraction > 0.5 ? 1 : 0;
   }
+  // A dark page with light text is much cheaper to recognize as dark ink on paper.
+  // A tight crop around bold lettering leaves fewer solid background rows.
+  const darkRatio = height < 300 ? 0.4 : 0.65;
+  if (darkRows >= height * darkRatio && lightRows <= height * 0.03) {
+    for (let i = 0; i < data.length; i += 4) {
+      data[i] = 255 - data[i];
+      data[i + 1] = 255 - data[i + 1];
+      data[i + 2] = 255 - data[i + 2];
+    }
+    return { mode: "inverted", lines };
+  }
   // Keep the original colors on side-by-side panels, where a row has no dominant polarity.
-  if (Math.min(lightRows, darkRows) < height * 0.1 || lightRows + darkRows < height * 0.83) return false;
+  if (Math.min(lightRows, darkRows) < height * 0.1 || lightRows + darkRows < height * 0.83) {
+    return { mode: "original", lines };
+  }
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const i = (y * width + x) * 4;
@@ -198,7 +272,37 @@ function normalizeRows(image: ImageData) {
       data[i] = data[i + 1] = data[i + 2] = value;
     }
   }
-  return true;
+  return { mode: "bands", lines };
+}
+
+// Look for solid dark/colored backgrounds, not individual dark strokes on paper.
+// Restrict the extra light-text pass to their bounding box with some context.
+function lightTextRegion(image: ImageData, scale: number, threshold: number) {
+  const { width, height, data } = image;
+  const step = Math.max(2, Math.round(3 * scale));
+  let left = width, right = 0, top = height, bottom = 0;
+  const dark = (x: number, y: number) => {
+    for (let row = y - step; row <= y + step; row += Math.max(1, step >> 1)) {
+      for (let col = x - step; col <= x + step; col += Math.max(1, step >> 1)) {
+        const i = (row * width + col) * 4;
+        if (data[i] * 54 + data[i + 1] * 183 + data[i + 2] * 19 >= threshold * 256) return false;
+      }
+    }
+    return true;
+  };
+  for (let y = step; y < height - step; y += step) {
+    for (let x = step; x < width - step; x += step) {
+      if (!dark(x, y)) continue;
+      left = Math.min(left, x);
+      right = Math.max(right, x);
+      top = Math.min(top, y);
+      bottom = Math.max(bottom, y);
+    }
+  }
+  if (!right) return null;
+  const margin = Math.ceil(18 * scale);
+  const x = Math.max(0, left - margin), y = Math.max(0, top - margin);
+  return { x, y, width: Math.min(width, right + margin) - x, height: Math.min(height, bottom + margin) - y };
 }
 
 function highlightLightText(image: ImageData, scale: number) {
@@ -270,11 +374,32 @@ function highlightLightText(image: ImageData, scale: number) {
   }
 }
 
+// Use the height of ink bands for short crops: extra blank margins should not
+// change the recognition scale. Small type benefits from more enlargement.
+function recognitionScale(image: HTMLCanvasElement) {
+  const { width, height } = image;
+  const limit = 3200 / Math.max(width, height);
+  if (height >= 150 || limit <= 2) return Math.min(2, limit);
+  const { data } = image.getContext("2d")!.getImageData(0, 0, width, height);
+  let rows = 0;
+  const luma = (i: number) => data[i] * 54 + data[i + 1] * 183 + data[i + 2] * 19;
+  for (let y = 0; y < height; y++) {
+    let edges = 0;
+    for (let x = 1; x < width; x++) {
+      const i = (y * width + x) * 4;
+      if (Math.abs(luma(i) - luma(i - 4)) > 36 * 256) edges++;
+    }
+    rows = edges >= 6 ? rows + 1 : 0;
+    if (rows >= 18) return 2;
+  }
+  return Math.min(3, limit);
+}
+
 async function recognize(image: HTMLCanvasElement, signal?: AbortSignal): Promise<TextBlock[]> {
   signal?.throwIfAborted();
   const worker = await getWorker();
   signal?.throwIfAborted();
-  const scale = Math.min(image.height < 150 ? 3 : 2, 3200 / Math.max(image.width, image.height));
+  const scale = recognitionScale(image);
   const width = Math.max(1, Math.round(image.width * scale));
   const height = Math.max(1, Math.round(image.height * scale));
   const padding = 12;
@@ -295,24 +420,39 @@ async function recognize(image: HTMLCanvasElement, signal?: AbortSignal): Promis
 async function readBlocks(worker: Worker, image: HTMLCanvasElement, canvas: HTMLCanvasElement,
   context: CanvasRenderingContext2D, scale: number, padding: number, signal?: AbortSignal) {
   const width = canvas.width - padding * 2, height = canvas.height - padding * 2;
-  const mode = image.height < 72 && image.width > image.height * 3 ? PSM.SINGLE_LINE : PSM.SPARSE_TEXT;
-  await worker.setParameters({ tessedit_pageseg_mode: mode });
-  const read = async () => extractBlocks((await worker.recognize(canvas, {}, { blocks: true })).data, scale, padding);
   let light = context.getImageData(padding, padding, width, height);
-  const normalized = normalizeRows(light);
-  if (normalized) context.putImageData(light, padding, padding);
+  const { mode, lines } = normalizeRows(light);
+  if (mode !== "original") context.putImageData(light, padding, padding);
+  let region = mode === "bands" ? null : lightTextRegion(light, scale, mode === "inverted" ? 128 : 205);
+  // Sparse mode is better for scattered UI labels but can omit sentence punctuation.
+  const single = image.height < 72 && image.width > image.height * 3;
+  const page = mode !== "bands" && !region && lines >= 4;
+  await worker.setParameters({ tessedit_pageseg_mode: single ? PSM.SINGLE_LINE : page ? PSM.AUTO : PSM.SPARSE_TEXT });
+  const read = async (x = 0, y = 0) =>
+    extractBlocks((await worker.recognize(canvas, {}, { blocks: true })).data, scale, padding, x, y);
   const direct = await read();
   signal?.throwIfAborted();
 
-  // Use a second polarity for light labels, including small white text on colored controls.
-  if (normalized) {
+  const byPosition = (a: Candidate, b: Candidate) => a.rect.y - b.rect.y || a.rect.x - b.rect.x;
+  // Mixed bands can contain buttons of either polarity. Check their original pixels.
+  const confident = direct.length > 0 && direct.every(block => block.confidence >= 60);
+  if (mode === "bands" || (mode === "inverted" && !confident)) {
     context.drawImage(image, padding, padding, width, height);
     light = context.getImageData(padding, padding, width, height);
+    region = lightTextRegion(light, scale, 205);
   }
-  highlightLightText(light, scale);
+  if (!region && confident) return direct.sort(byPosition);
+
+  const area = region ?? { x: 0, y: 0, width, height };
+  const patch = area.width === width && area.height === height
+    ? light : context.getImageData(padding + area.x, padding + area.y, area.width, area.height);
+  highlightLightText(patch, scale);
+  canvas.width = area.width + padding * 2;
+  canvas.height = area.height + padding * 2;
+  context.fillStyle = "#fff";
   context.fillRect(0, 0, canvas.width, canvas.height);
-  context.putImageData(light, padding, padding);
-  const alternatives = await read();
+  context.putImageData(patch, padding, padding);
+  const alternatives = await read(area.x, area.y);
   for (const candidate of alternatives) {
     const matching = direct.filter((item) => sameLine(item.rect, candidate.rect));
     if (matching.length === 0) {
@@ -326,10 +466,16 @@ async function readBlocks(worker: Worker, image: HTMLCanvasElement, canvas: HTML
       }
     }
   }
-  return direct.sort((a, b) => a.rect.y - b.rect.y || a.rect.x - b.rect.x);
+  return direct.sort(byPosition);
 }
 
-export function recognizeScreenshot(image: HTMLCanvasElement, signal?: AbortSignal): Promise<TextBlock[]> {
+export async function recognizeScreenshot(image: HTMLCanvasElement, signal?: AbortSignal): Promise<TextBlock[]> {
+  signal?.throwIfAborted();
+  if (image.height >= 120 && /Windows/.test(navigator.userAgent)) {
+    const native = await chineseDocument();
+    signal?.throwIfAborted();
+    if (native.length) return native;
+  }
   window.clearTimeout(idleTimer);
   pending++;
   const result = queue.then(() => recognize(image, signal)).finally(() => {

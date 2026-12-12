@@ -1,4 +1,4 @@
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void, CStr};
 
 use anyhow::{ensure, Context, Result};
 use tauri::WebviewWindow;
@@ -6,6 +6,22 @@ use tauri::WebviewWindow;
 extern "C" {
     fn echo_screenshot_disable_animation(window: *mut c_void);
     fn echo_screenshot_position(window: *mut c_void, x: *mut i32, y: *mut i32) -> bool;
+    fn echo_screenshot_probe_text(png: *const u8, len: usize) -> *mut c_char;
+    fn echo_screenshot_free_text(ptr: *mut c_char);
+}
+
+pub fn probe_text_png(png_bytes: &[u8]) -> Option<String> {
+    if png_bytes.is_empty() {
+        return None;
+    }
+    let ptr = unsafe { echo_screenshot_probe_text(png_bytes.as_ptr(), png_bytes.len()) };
+    if ptr.is_null() {
+        return None;
+    }
+    let text = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    unsafe { echo_screenshot_free_text(ptr) };
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 pub fn disable_window_animation(window: &WebviewWindow) -> Result<()> {

@@ -10,6 +10,16 @@ pub struct ResolvedLangPair {
 /// Short CJK phrases (e.g. "你好") are handled reliably via Unicode block heuristics
 /// before falling back to `whatlang`.
 pub fn detect_language(text: &str) -> Option<String> {
+    detect_language_inner(text, false)
+}
+
+// The image provider can identify languages outside the text engine's list.
+// Don't turn a confident third-language result into an English reverse translation.
+pub fn detect_image_language(text: &str) -> Option<String> {
+    detect_language_inner(text, true)
+}
+
+fn detect_language_inner(text: &str, image: bool) -> Option<String> {
     let mut han_count = 0usize;
     let mut kana_count = 0usize;
     let mut hangul_count = 0usize;
@@ -39,6 +49,20 @@ pub fn detect_language(text: &str) -> Option<String> {
     }
 
     if let Some(info) = whatlang::detect(text) {
+        // Short Latin phrases can be dominated by shared vocabulary ("subscription").
+        // Only break a weak prediction with standalone English function words.
+        if info.confidence() < 0.75
+            && matches!(info.lang(), Lang::Fra | Lang::Deu | Lang::Spa)
+            && text.split(|ch: char| !ch.is_alphabetic()).any(|word| {
+                matches!(
+                    word.to_ascii_lowercase().as_str(),
+                    "the" | "you" | "your" | "our" | "their" | "this" | "these" | "that"
+                        | "those" | "with" | "from" | "please"
+                )
+            })
+        {
+            return Some("en".into());
+        }
         let code = match info.lang() {
             Lang::Cmn => "zh",
             Lang::Eng => "en",
@@ -47,13 +71,11 @@ pub fn detect_language(text: &str) -> Option<String> {
             Lang::Fra => "fr",
             Lang::Deu => "de",
             Lang::Spa => "es",
-            _ => {
-                if latin_count > 0 {
-                    "en"
-                } else {
-                    return None;
-                }
-            }
+            // The Chinese OCR engine can turn a foreign script into Latin
+            // fragments with digits inside words. Don't assume those are English.
+            _ if image && (info.confidence() >= 0.5 || digit_inside_word(text)) => return None,
+            _ if latin_count > 0 => "en",
+            _ => return None,
         };
         return Some(code.to_string());
     }
@@ -63,6 +85,12 @@ pub fn detect_language(text: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn digit_inside_word(text: &str) -> bool {
+    text.as_bytes().windows(3).any(|w| {
+        w[0].is_ascii_alphabetic() && w[1].is_ascii_digit() && w[2].is_ascii_alphabetic()
+    })
 }
 
 pub fn resolve_lang_pair(
@@ -93,7 +121,7 @@ pub fn resolve_lang_pair(
     }
 }
 
-fn langs_equivalent(a: &str, b: &str) -> bool {
+pub(crate) fn langs_equivalent(a: &str, b: &str) -> bool {
     let norm = |s: &str| match s.to_lowercase().as_str() {
         "zh" | "zh-cn" | "zh-hans" | "zh-tw" | "zh-hant" => "zh".to_string(),
         "en" | "en-us" | "en-gb" => "en".to_string(),
@@ -112,6 +140,18 @@ mod tests {
         assert_eq!(detect_language("こんにちは").as_deref(), Some("ja"));
         assert_eq!(detect_language("안녕하세요").as_deref(), Some("ko"));
         assert_eq!(detect_language("Hello world, how are you?").as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn short_english_prices_flip_direction_without_overriding_other_languages() {
+        let price = "Your subscription costs $19.99 per month.";
+        let pair = resolve_lang_pair(price, "auto", "en", "zh", true);
+        assert_eq!((pair.source_lang.as_str(), pair.target_lang.as_str()), ("en", "zh"));
+        assert_eq!(resolve_lang_pair(price, "fr", "en", "zh", true).source_lang, "fr");
+        assert_eq!(resolve_lang_pair(price, "auto", "en", "zh", false).target_lang, "en");
+        assert_eq!(detect_language("Bonjour le monde").as_deref(), Some("fr"));
+        assert_eq!(detect_language("El precio es de 19.99 al mes.").as_deref(), Some("es"));
+        assert_eq!(detect_language("Das ist ein kurzer Satz").as_deref(), Some("de"));
     }
 
     #[test]
