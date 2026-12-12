@@ -130,7 +130,9 @@ function restoreBackground(source: ImageData, context: CanvasRenderingContext2D,
       for (let x = 0; x < width; x++) {
         const dx = Math.max(box.x - left - x, left + x - box.x - box.width + 1, 0);
         if (dx > radius) continue;
-        if ((dx || dy) && difference(pixel(source, left + x, top + y), background) > (dx ? 42 : 68)) continue;
+        const color = pixel(source, left + x, top + y);
+        const fringe = dx <= 1 && dy <= 1 && difference(color, ink) <= difference(ink, background);
+        if ((dx || dy) && !fringe && difference(color, background) > (dx ? 42 : 68)) continue;
         output.data.set(background, (y * width + x) * 4);
       }
     }
@@ -321,7 +323,40 @@ function chooseFont(context: CanvasRenderingContext2D, image: ImageData, block: 
     const center = percentile(measurements.map(({ rect }) => rect.y + rect.height / 2), 0.5);
     best = { family, size: scale * 32, center, error };
   }
+  // On small labels, rounding a five-pixel glyph changes the estimate by a full font size.
+  // Stabilize it with the width of the entire string, which is less sensitive to that rounding.
+  if (inkHeight <= 14 && glyphs.length >= 4) {
+    context.font = `${weight} 32px ${best.family}`;
+    const widthSize = 32 * block.rect.width / context.measureText(block.text).width;
+    best.size = Math.max(best.size, Math.min(widthSize, block.rect.height * 1.2));
+  }
   return { ...best, inkHeight };
+}
+
+function centeredControl(image: ImageData, rect: Rect, background: RGB) {
+  const { x, y, width, height } = rect;
+  const middle = y + Math.floor(height / 2);
+  const limit = Math.min(80, height * 4);
+  function edge(start: number, direction: number) {
+    for (let offset = 2; offset <= limit; offset++) {
+      const column = start + offset * direction;
+      if (column < 0 || column >= image.width) break;
+      if (difference(pixel(image, column, middle), background) > 36) return offset;
+    }
+    return 0;
+  }
+  const left = edge(x, -1);
+  const right = edge(x + width - 1, 1);
+  if (Math.min(left, right) < 4 || Math.abs(left - right) > Math.max(3, height * 0.3)) return false;
+  const outer = pixel(image, x - left, middle);
+  if (difference(outer, pixel(image, x + width - 1 + right, middle)) > 24) return false;
+  const center = x + Math.floor(width / 2);
+  for (let offset = 2; offset <= height * 1.6; offset++) {
+    if (y - offset < 0 || y + height + offset > image.height) break;
+    if (difference(outer, pixel(image, center, y - offset)) <= 24 &&
+        difference(outer, pixel(image, center, y + height - 1 + offset)) <= 24) return true;
+  }
+  return false;
 }
 
 export function renderTranslation(original: HTMLCanvasElement, blocks: TextBlock[], translations: (string | null)[]) {
@@ -355,15 +390,14 @@ export function renderTranslation(original: HTMLCanvasElement, blocks: TextBlock
       : source.height;
     while (bottom < limit && isBlank(source, style.background, x, bottom, available, 1)) bottom++;
     const layout = fitText(context, replacement, font, style.weight, available, bottom - y);
-    for (const word of block.words) {
-      const glyphs = block.glyphs.filter(({ rect }) => rect.x >= word.x && rect.x < word.x + word.width);
-      restoreBackground(source, context, word, glyphs, style);
-    }
+    // Sampling between words can pick up adjacent strokes and smear them across the background.
+    restoreBackground(source, context, block.rect, block.glyphs, style);
     if (!layout) {
       overflow.push(replacement);
       return null;
     }
-    return { ...layout, ink: style.ink, x, y, width: available, center: font.center, bottom };
+    const centered = layout.lines.length === 1 && centeredControl(source, block.rect, style.background);
+    return { ...layout, ink: style.ink, x, y, width: available, center: font.center, bottom, centered, originalWidth: width };
   });
   for (const layout of layouts) {
     if (!layout) continue;
@@ -375,7 +409,10 @@ export function renderTranslation(original: HTMLCanvasElement, blocks: TextBlock
     context.clip();
     context.font = font;
     context.fillStyle = `rgb(${ink.join(" ")})`;
-    lines.forEach((line, index) => context.fillText(line, x, top + ascent + index * lineHeight));
+    lines.forEach((line, index) => {
+      const inset = layout.centered ? Math.max(0, (layout.originalWidth - context.measureText(line).width) / 2) : 0;
+      context.fillText(line, x + Math.round(inset), Math.round(top + ascent + index * lineHeight));
+    });
     context.restore();
   }
   return { canvas, overflow };
@@ -397,7 +434,7 @@ function fitText(context: CanvasRenderingContext2D, text: string,
   context.font = fontAt(size);
   const target = context.measureText(text);
   const targetHeight = target.actualBoundingBoxAscent + target.actualBoundingBoxDescent;
-  const preferred = Math.max(1, size * Math.min(1, (inkHeight + 1) / Math.max(1, targetHeight)));
+  const preferred = Math.max(1, size * Math.min(1, (inkHeight + (inkHeight <= 12 ? 2 : 1)) / Math.max(1, targetHeight)));
   const minimum = Math.min(preferred, Math.max(7, preferred * 0.75));
   for (let px = preferred; px >= minimum - 0.01; px = px === minimum ? 0 : Math.max(minimum, px - 1)) {
     const font = fontAt(px);

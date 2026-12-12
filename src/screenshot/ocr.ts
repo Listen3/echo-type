@@ -9,6 +9,19 @@ const iconSymbol = /[\p{So}\p{Sm}\p{Sk}]/u;
 const han = /\p{Script=Han}/u;
 let engine: Promise<Worker> | undefined;
 let queue: Promise<unknown> = Promise.resolve();
+let idleTimer: number | undefined;
+let pending = 0;
+
+// The result may stay visible for a long time. It only needs the finished bitmap.
+function releaseWhenIdle() {
+  window.clearTimeout(idleTimer);
+  if (pending || !engine) return;
+  idleTimer = window.setTimeout(() => {
+    const previous = engine;
+    engine = undefined;
+    void previous?.then((worker) => worker.terminate()).catch(() => {});
+  }, 60_000);
+}
 
 function getWorker() {
   return engine ??= new Promise<Worker>((resolve, reject) => {
@@ -27,6 +40,7 @@ function getWorker() {
 
 export function warmOcr() {
   void getWorker().catch(() => {});
+  releaseWhenIdle();
 }
 
 function isTextWord({ text, confidence }: OcrWord) {
@@ -61,7 +75,7 @@ function joinsLabel(previous: OcrWord, word: OcrWord) {
   const bigger = Math.max(previous.inkHeight, word.inkHeight);
   const gap = word.rect.x - previous.rect.x - previous.rect.width;
   return gap <= Math.max(4, smaller * 1.25) &&
-    (bigger <= smaller * 1.45 || gap <= Math.max(2, smaller * 0.5));
+    (bigger <= smaller * 1.45 || gap <= Math.max(4, smaller * 0.6));
 }
 
 function extractBlocks(data: Page, scale: number, padding: number): Candidate[] {
@@ -76,6 +90,8 @@ function extractBlocks(data: Page, scale: number, padding: number): Candidate[] 
       for (const paragraph of block.paragraphs) {
         for (const line of paragraph.lines) {
           if (line.confidence < 40) continue;
+          // Standalone keyboard shortcuts are labels to preserve, including their separators.
+          if (/^(?:(?:Ctrl|Alt|Shift|Cmd|Option|Command|Control)\s*\+\s*)+\w+$/i.test(line.text.trim())) continue;
           const words: OcrWord[] = line.words
             .filter(({ text }) => text.trim())
             .map(({ text, bbox, confidence, symbols }) => {
@@ -107,7 +123,8 @@ function extractBlocks(data: Page, scale: number, padding: number): Candidate[] 
             const inHanPhrase = han.test(word.text) && !iconSymbol.test(word.text) &&
               ((previousWord && han.test(previousWord.text) && closeTo(previousWord, word)) ||
                 (nextWord && han.test(nextWord.text) && closeTo(word, nextWord)));
-            const keep = isTextWord(word) || inHanPhrase || (tiedToText && word.confidence >= 55 &&
+            const inPhrase = tiedToText && line.confidence >= 45 && /^\p{L}{4,}$/u.test(word.text);
+            const keep = isTextWord(word) || inHanPhrase || inPhrase || (tiedToText && word.confidence >= 55 &&
               /^(?:[AIai][,.!?]?|[\d.,:%/+-]+)$/u.test(word.text));
             if (!keep) {
               // End the group at a rejected token so its bounds never join two labels.
@@ -152,6 +169,36 @@ function sameLine(a: Rect, b: Rect) {
   const width = Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x));
   const height = Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
   return width > Math.min(a.width, b.width) * 0.55 && height > Math.min(a.height, b.height) * 0.55;
+}
+
+// Normalize broad dark/light bands without turning every letter into a hard binary edge.
+function normalizeRows(image: ImageData) {
+  const { data, width, height } = image;
+  let lightRows = 0, darkRows = 0;
+  const dark = new Uint8Array(height);
+  const stride = Math.max(1, Math.floor(width / 64));
+  for (let y = 0; y < height; y++) {
+    let count = 0;
+    for (let x = 0; x < width; x += stride) {
+      const i = (y * width + x) * 4;
+      if (data[i] * 54 + data[i + 1] * 183 + data[i + 2] * 19 < 128 * 256) count++;
+    }
+    const fraction = count / Math.ceil(width / stride);
+    if (fraction >= 0.75) darkRows++;
+    if (fraction <= 0.25) lightRows++;
+    dark[y] = fraction > 0.5 ? 1 : 0;
+  }
+  // Keep the original colors on side-by-side panels, where a row has no dominant polarity.
+  if (Math.min(lightRows, darkRows) < height * 0.1 || lightRows + darkRows < height * 0.83) return false;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4;
+      const light = (data[i] * 54 + data[i + 1] * 183 + data[i + 2] * 19) >> 8;
+      const value = ((dark[y] ? 255 - light : light) - 128) * 1.45 + 128;
+      data[i] = data[i + 1] = data[i + 2] = value;
+    }
+  }
+  return true;
 }
 
 function highlightLightText(image: ImageData, scale: number) {
@@ -223,7 +270,10 @@ function highlightLightText(image: ImageData, scale: number) {
   }
 }
 
-async function recognize(image: HTMLCanvasElement): Promise<TextBlock[]> {
+async function recognize(image: HTMLCanvasElement, signal?: AbortSignal): Promise<TextBlock[]> {
+  signal?.throwIfAborted();
+  const worker = await getWorker();
+  signal?.throwIfAborted();
   const scale = Math.min(image.height < 150 ? 3 : 2, 3200 / Math.max(image.width, image.height));
   const width = Math.max(1, Math.round(image.width * scale));
   const height = Math.max(1, Math.round(image.height * scale));
@@ -235,14 +285,30 @@ async function recognize(image: HTMLCanvasElement): Promise<TextBlock[]> {
   context.fillStyle = "#fff";
   context.fillRect(0, 0, canvas.width, canvas.height);
   context.drawImage(image, padding, padding, width, height);
-  const worker = await getWorker();
+  try {
+    return await readBlocks(worker, image, canvas, context, scale, padding, signal);
+  } finally {
+    canvas.width = 0;
+  }
+}
+
+async function readBlocks(worker: Worker, image: HTMLCanvasElement, canvas: HTMLCanvasElement,
+  context: CanvasRenderingContext2D, scale: number, padding: number, signal?: AbortSignal) {
+  const width = canvas.width - padding * 2, height = canvas.height - padding * 2;
   const mode = image.height < 72 && image.width > image.height * 3 ? PSM.SINGLE_LINE : PSM.SPARSE_TEXT;
   await worker.setParameters({ tessedit_pageseg_mode: mode });
   const read = async () => extractBlocks((await worker.recognize(canvas, {}, { blocks: true })).data, scale, padding);
+  let light = context.getImageData(padding, padding, width, height);
+  const normalized = normalizeRows(light);
+  if (normalized) context.putImageData(light, padding, padding);
   const direct = await read();
+  signal?.throwIfAborted();
 
   // Use a second polarity for light labels, including small white text on colored controls.
-  const light = context.getImageData(padding, padding, width, height);
+  if (normalized) {
+    context.drawImage(image, padding, padding, width, height);
+    light = context.getImageData(padding, padding, width, height);
+  }
   highlightLightText(light, scale);
   context.fillRect(0, 0, canvas.width, canvas.height);
   context.putImageData(light, padding, padding);
@@ -250,10 +316,12 @@ async function recognize(image: HTMLCanvasElement): Promise<TextBlock[]> {
   for (const candidate of alternatives) {
     const matching = direct.filter((item) => sameLine(item.rect, candidate.rect));
     if (matching.length === 0) {
-      if (candidate.confidence >= 50) direct.push(candidate);
+      if (candidate.confidence >= 65) direct.push(candidate);
     } else if (matching.length === 1) {
       const first = matching[0];
-      if (candidate.confidence > first.confidence + 8 && candidate.rect.width >= first.rect.width * 0.75) {
+      const extraQuote = /^['‘’“”"]/.test(first.text) && first.text.slice(1) === candidate.text &&
+        candidate.confidence >= first.confidence - 5;
+      if (extraQuote || (candidate.confidence > first.confidence + 8 && candidate.rect.width >= first.rect.width * 0.75)) {
         direct[direct.indexOf(first)] = candidate;
       }
     }
@@ -261,8 +329,13 @@ async function recognize(image: HTMLCanvasElement): Promise<TextBlock[]> {
   return direct.sort((a, b) => a.rect.y - b.rect.y || a.rect.x - b.rect.x);
 }
 
-export function recognizeScreenshot(image: HTMLCanvasElement): Promise<TextBlock[]> {
-  const result = queue.then(() => recognize(image));
+export function recognizeScreenshot(image: HTMLCanvasElement, signal?: AbortSignal): Promise<TextBlock[]> {
+  window.clearTimeout(idleTimer);
+  pending++;
+  const result = queue.then(() => recognize(image, signal)).finally(() => {
+    pending--;
+    releaseWhenIdle();
+  });
   queue = result.catch(() => {});
   return result;
 }

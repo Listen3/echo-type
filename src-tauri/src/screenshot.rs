@@ -1,14 +1,11 @@
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Mutex,
-};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use futures_util::{stream, StreamExt};
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::core::lang_detect::{detect_language, resolve_lang_pair};
@@ -16,6 +13,7 @@ use crate::translator::TranslateRequest;
 use crate::{configured_provider, AppState};
 
 const WINDOW: &str = "screenshot";
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[cfg(windows)]
 #[path = "screenshot/windows.rs"]
@@ -27,9 +25,8 @@ mod macos;
 
 #[derive(Default)]
 pub struct ScreenshotState {
-    starting: tokio::sync::Mutex<()>,
-    ready: AtomicBool,
-    ready_changed: Notify,
+    lifecycle: tokio::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    ready: watch::Sender<bool>,
     session: Mutex<Option<CancellationToken>>,
     #[cfg(windows)]
     screen: Mutex<Option<image::RgbaImage>>,
@@ -53,24 +50,26 @@ impl ScreenshotState {
         #[cfg(windows)]
         self.screen.lock().expect("screenshot lock").take();
     }
+
+    pub fn destroyed(&self) {
+        self.reset();
+        self.ready.send_replace(false);
+    }
 }
 
-pub fn prepare(app: &AppHandle) {
-    if !cfg!(any(windows, target_os = "macos")) {
-        return;
+async fn screenshot_window(app: &AppHandle) -> Result<WebviewWindow> {
+    if let Some(window) = app.get_webview_window(WINDOW) {
+        return Ok(window);
     }
+    let (send, receive) = tokio::sync::oneshot::channel();
     let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Err(error) = prepare_window(&handle) {
-            log::warn!("Screenshot window failed to initialize: {error}");
-        }
-    });
+    app.run_on_main_thread(move || {
+        let _ = send.send(build_window(&handle));
+    })?;
+    receive.await?
 }
 
-fn prepare_window(app: &AppHandle) -> Result<()> {
-    if app.get_webview_window(WINDOW).is_some() {
-        return Ok(());
-    }
+fn build_window(app: &AppHandle) -> Result<WebviewWindow> {
     let window = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("screenshot.html".into()))
         .title("EchoType · 截图翻译")
         .inner_size(320.0, 180.0)
@@ -89,7 +88,29 @@ fn prepare_window(app: &AppHandle) -> Result<()> {
     windows::disable_window_animation(&window)?;
     #[cfg(target_os = "macos")]
     macos::disable_window_animation(&window)?;
-    Ok(())
+    Ok(window)
+}
+
+// Closing the hidden WebView also releases its WASM heap, worker and rendering surfaces.
+fn release_after_idle(app: AppHandle) -> tauri::async_runtime::JoinHandle<()> {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(IDLE_TIMEOUT).await;
+        let state = app.state::<AppState>();
+        let shot = &state.screenshot;
+        let mut lifecycle = shot.lifecycle.lock().await;
+        if lifecycle.take().is_none() || shot.session().is_ok() {
+            return;
+        }
+        if let Some(window) = app.get_webview_window(WINDOW) {
+            let mut ready = shot.ready.subscribe();
+            if let Err(error) = window.destroy() {
+                log::warn!("Failed to release screenshot window: {error}");
+                return;
+            }
+            // Keep a simultaneous shortcut from targeting a window that is still closing.
+            let _ = tokio::time::timeout(Duration::from_secs(5), ready.wait_for(|v| !*v)).await;
+        }
+    })
 }
 
 pub fn launch(app: AppHandle) {
@@ -112,37 +133,43 @@ async fn open(app: &AppHandle) -> Result<()> {
     );
     let state = app.state::<AppState>();
     let shot = &state.screenshot;
-    let Ok(_starting) = shot.starting.try_lock() else {
-        return Ok(());
-    };
+    let mut lifecycle = shot.lifecycle.lock().await;
     if shot.session().is_ok() {
         return Ok(());
     }
-    let window = app
-        .get_webview_window(WINDOW)
-        .context("截图选区尚未初始化")?;
-    if !shot.ready.load(Ordering::Acquire) {
-        tokio::time::timeout(Duration::from_secs(5), shot.ready_changed.notified())
-            .await
-            .context("截图选区加载超时")?;
+    if let Some(timer) = lifecycle.take() {
+        timer.abort();
     }
-    state.state_machine.dismiss().await;
+    let result = begin_selection(app, &state).await;
+    if result.is_err() {
+        shot.reset();
+        *lifecycle = Some(release_after_idle(app.clone()));
+    }
+    result
+}
 
+async fn begin_selection(app: &AppHandle, state: &AppState) -> Result<()> {
+    let shot = &state.screenshot;
+    state.state_machine.dismiss().await;
     #[cfg(windows)]
-    {
+    let (position, size, capture) = {
         let cursor = app.cursor_position()?;
         let monitor = app
             .monitor_from_point(cursor.x, cursor.y)?
             .context("找不到鼠标所在的屏幕")?;
         let position = *monitor.position();
         let size = *monitor.size();
+        let capture = tokio::task::spawn_blocking(move || {
+            windows::capture(position.x, position.y, size.width, size.height)
+        });
+        (position, size, capture)
+    };
+    let window = screenshot_window(app).await?;
+    #[cfg(windows)]
+    {
         window.set_position(position)?;
         window.set_size(size)?;
-        // Keep the desktop pixels before the dimming layer is visible. Only the crop is encoded.
-        let image = tokio::task::spawn_blocking(move || {
-            windows::capture(position.x, position.y, size.width, size.height)
-        })
-        .await??;
+        let image = capture.await??;
         *shot.screen.lock().expect("screenshot lock") = Some(image);
     }
     #[cfg(target_os = "macos")]
@@ -151,13 +178,16 @@ async fn open(app: &AppHandle) -> Result<()> {
         *shot.origin.lock().expect("screenshot lock") = origin;
     }
 
+    let mut ready = shot.ready.subscribe();
+    tokio::time::timeout(Duration::from_secs(5), ready.wait_for(|v| *v))
+        .await
+        .context("截图选区加载超时")??;
     *shot.session.lock().expect("screenshot lock") = Some(CancellationToken::new());
     if let Err(error) = window
         .emit_to(WINDOW, "screenshot:begin", ())
         .and_then(|_| window.show())
         .and_then(|_| window.set_focus())
     {
-        shot.reset();
         let _ = window.hide();
         return Err(error.into());
     }
@@ -175,8 +205,7 @@ fn check_window(window: &WebviewWindow) -> Result<(), String> {
 #[tauri::command]
 pub fn screenshot_ready(window: WebviewWindow, state: State<'_, AppState>) -> Result<(), String> {
     check_window(&window)?;
-    state.screenshot.ready.store(true, Ordering::Release);
-    state.screenshot.ready_changed.notify_one();
+    state.screenshot.ready.send_replace(true);
     Ok(())
 }
 
@@ -186,8 +215,12 @@ pub async fn dismiss_screenshot(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     check_window(&window)?;
-    let _starting = state.screenshot.starting.lock().await;
+    let mut lifecycle = state.screenshot.lifecycle.lock().await;
+    if state.screenshot.session().is_err() {
+        return Ok(());
+    }
     state.screenshot.reset();
+    *lifecycle = Some(release_after_idle(window.app_handle().clone()));
     window.hide().map_err(|error| error.to_string())
 }
 
@@ -269,7 +302,7 @@ pub async fn crop_screenshot(
         );
         window.hide().map_err(|error| error.to_string())?;
         let screenshot = macos::capture(origin.0 + x as i32, origin.1 + y as i32, w, h).await;
-        let _starting = state.screenshot.starting.lock().await;
+        let _lifecycle = state.screenshot.lifecycle.lock().await;
         if cancel.is_cancelled() {
             return Err("截图已取消".into());
         }

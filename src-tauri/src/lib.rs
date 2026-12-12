@@ -920,10 +920,12 @@ pub fn run() {
             if !is_autostart {
                 show_settings_window(&handle);
             }
-            screenshot::prepare(&handle);
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "screenshot" && matches!(event, WindowEvent::Destroyed) {
+                window.state::<AppState>().screenshot.destroyed();
+            }
             if window.label() == "settings" {
                 if let WindowEvent::Destroyed = event {
                     let handle = window.app_handle().clone();

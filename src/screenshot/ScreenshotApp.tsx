@@ -35,14 +35,15 @@ export function ScreenshotApp() {
   const start = useRef<Point | null>(null);
   const selected = useRef(false);
   const canBlur = useRef(false);
-  const version = useRef(0);
+  const recognition = useRef<AbortController | null>(null);
 
   useEffect(() => {
     function dismiss() {
       if (!running.current) return;
       running.current = selected.current = canBlur.current = false;
       start.current = null;
-      version.current += 1;
+      recognition.current?.abort();
+      recognition.current = null;
       setActive(false);
       setDrag(null);
       setRect(null);
@@ -95,28 +96,29 @@ export function ScreenshotApp() {
     if (area.width < 8 || area.height < 8) return;
 
     const { width: viewportWidth, height: viewportHeight } = event.currentTarget.getBoundingClientRect();
-    const request = version.current;
+    const controller = new AbortController();
+    recognition.current = controller;
     selected.current = true;
     setRect(area);
     setStatus("识别中");
     try {
       const original = await decodeScreenshot(await ipc.cropScreenshot({ ...area, viewportWidth, viewportHeight }));
-      if (request !== version.current) return;
+      if (controller.signal.aborted) return;
       canBlur.current = true;
       setBitmap(original);
-      const entries = await (await import("./ocr")).recognizeScreenshot(original);
-      if (request !== version.current) return;
+      const entries = await (await import("./ocr")).recognizeScreenshot(original, controller.signal);
+      if (controller.signal.aborted) return;
       if (!entries.length) throw new Error("未识别到文字，请框选更清晰的区域");
       setStatus("翻译中");
       const result = await ipc.translateScreenshot(entries.map(({ text }) => text));
-      if (request !== version.current) return;
+      if (controller.signal.aborted) return;
       const rendered = renderTranslation(original, entries, result);
       setBitmap(rendered.canvas);
       setOverflow(rendered.overflow);
       setFailed(result.filter((translation) => translation === null).length);
       setStatus("");
     } catch (reason) {
-      if (request !== version.current) return;
+      if (controller.signal.aborted) return;
       canBlur.current = true;
       setStatus("");
       setError(String(reason));
