@@ -14,6 +14,7 @@ use super::{
 thread_local! {
     static CTRL_TAP: RefCell<CtrlTap> = RefCell::default();
     static ALT_TAP: RefCell<CtrlTap> = RefCell::default();
+    static COMMAND_TAP: RefCell<CtrlTap> = RefCell::default();
 }
 
 static SIGNALS: OnceLock<Sender<InputSignal>> = OnceLock::new();
@@ -111,6 +112,10 @@ extern "C" fn control_changed(kind: u8, held: u8, other_input: bool, timestamp_m
         1 => ALT_TAP.with(|tap| {
             tap.borrow_mut()
                 .update_for(TapKind::Alt, held, other_input, timestamp_ms)
+        }),
+        2 => COMMAND_TAP.with(|tap| {
+            tap.borrow_mut()
+                .update_for(TapKind::Command, held, other_input, timestamp_ms)
         }),
         _ => None,
     };

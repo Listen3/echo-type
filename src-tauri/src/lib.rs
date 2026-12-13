@@ -88,6 +88,17 @@ async fn set_trial_input_active(state: State<'_, AppState>, active: bool) -> Res
 }
 
 #[tauri::command]
+async fn trial_input_changed(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    if window.label() == "settings" {
+        state.state_machine.trial_input_changed().await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn get_config(state: State<'_, AppState>) -> AppConfig {
     state.config_store.get()
 }
@@ -982,6 +993,7 @@ pub fn run() {
             get_runtime_status,
             test_provider_connection,
             set_trial_input_active,
+            trial_input_changed,
             screenshot::screen_capture_permission,
             screenshot::start_screenshot,
             screenshot::screenshot_ready,

@@ -187,6 +187,7 @@ export function SettingsApp() {
   const [tencentKeyInput, setTencentKeyInput] = useState("");
   const [openaiKeyInput, setOpenaiKeyInput] = useState("");
   const [imageTranslateKeyInput, setImageTranslateKeyInput] = useState("");
+  const [workspaceDraft, setWorkspaceDraft] = useState<string | null>(null);
   const [youdaoIdInput, setYoudaoIdInput] = useState("");
   const [youdaoSecretInput, setYoudaoSecretInput] = useState("");
   const imageRevision = useRef(0);
@@ -768,6 +769,22 @@ export function SettingsApp() {
     }));
   }
 
+  async function saveWorkspace() {
+    const current = configRef.current;
+    if (!current || workspaceDraft === null) return;
+    const shot = current.screenshotTranslate;
+    const workspaceId = workspaceDraft.trim();
+    if (workspaceId === shot.bailian.workspaceId || await persistConfig({
+      ...current,
+      screenshotTranslate: {
+        ...shot,
+        bailian: { ...shot.bailian, workspaceId },
+      },
+    })) {
+      setWorkspaceDraft((value) => value === workspaceDraft ? null : value);
+    }
+  }
+
   async function handleTestImageTranslate() {
     const current = configRef.current;
     if (!current || testingImageTranslate) return;
@@ -778,8 +795,13 @@ export function SettingsApp() {
     try {
       await flushPendingConfigSave();
       if (revision !== imageRevision.current) return;
+      // Test the visible draft even if saving it failed. Rust validates before sending.
+      const shot = current.screenshotTranslate;
       const res = await ipc.testImageTranslationConnection({
-        config: current.screenshotTranslate,
+        config: youdao || workspaceDraft === null ? shot : {
+          ...shot,
+          bailian: { ...shot.bailian, workspaceId: workspaceDraft },
+        },
         apiKey: (youdao ? youdaoSecretInput : imageTranslateKeyInput).trim() || undefined,
         appId: youdao ? youdaoIdInput.trim() || undefined : undefined,
       });
@@ -1863,15 +1885,6 @@ export function SettingsApp() {
                   </FlatRow>
                   <FlatRow
                     label="划词翻译触发方式"
-                    hint={
-                      config.selectionTriggerMode === "doubleCtrl"
-                        ? "连续按两次 Ctrl 触发"
-                        : config.selectionTriggerMode === "singleAlt"
-                          ? (isMac ? "单独按下并松开 Option 时触发" : "单独按下并松开 Alt 时触发")
-                          : config.selectionTriggerMode === "shortcut" || config.selectionTriggerMode === "off"
-                            ? undefined
-                            : "单独按下并松开 Ctrl 时触发"
-                    }
                     c={c}
                   >
                     <div
@@ -1889,6 +1902,7 @@ export function SettingsApp() {
                             id: "singleAlt" as SelectionTriggerMode,
                             label: isMac ? "单按 Option" : "单按 Alt",
                           },
+                          ...(isMac ? [{ id: "singleCommand" as const, label: "单按 Command" }] : []),
                           { id: "shortcut" as SelectionTriggerMode, label: "组合键" },
                           { id: "off" as SelectionTriggerMode, label: "关闭" },
                         ] as const
@@ -1898,12 +1912,13 @@ export function SettingsApp() {
                           <button
                             key={opt.id}
                             type="button"
+                            aria-pressed={act}
                             onClick={() =>
                               void patchAndSaveConfig({
                                 selectionTriggerMode: opt.id,
                               })
                             }
-                            className="px-2 py-1 rounded text-[11px] cursor-pointer transition-colors"
+                            className="px-2 max-[800px]:px-1 py-1 rounded text-[11px] cursor-pointer transition-colors"
                             style={{
                               background: act ? c.activeNavBg : "transparent",
                               color: act ? c.activeNavText : c.muted,
@@ -2273,20 +2288,20 @@ export function SettingsApp() {
                         </FlatRow>
                         <FlatRow
                           label="Workspace ID"
-                          hint="可选；留空时自动复用百炼文本配置中的专属域名或走默认域名"
+                          hint={workspaceDraft === null ? "可填 ID 或百炼官方 HTTPS 地址" : "未保存，支持 ID 或百炼官方 HTTPS 地址"}
                           c={c}
                         >
                           <input
                             type="text"
-                            value={config.screenshotTranslate.bailian.workspaceId}
+                            value={workspaceDraft ?? config.screenshotTranslate.bailian.workspaceId}
                             onChange={(e) => {
-                              const workspaceId = e.target.value;
-                              updateScreenshotTranslate((prev) => ({
-                                ...prev,
-                                bailian: { ...prev.bailian, workspaceId },
-                              }));
+                              resetImageTest();
+                              setWorkspaceDraft(e.target.value);
                             }}
-                            onBlur={() => void flushPendingConfigSave()}
+                            onBlur={() => void saveWorkspace()}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.nativeEvent.isComposing) e.currentTarget.blur();
+                            }}
                             placeholder="可选，如 llm-xxxx"
                             className="w-60 px-2.5 py-1.5 rounded-md text-xs focus:outline-none"
                             style={{
@@ -3655,11 +3670,11 @@ function SectionCard({
 }
 
 function ScreenRecordingPermission({ c, onError }: { c: GuiPalette; onError: (message: string) => void }) {
-  const [granted, setGranted] = useState<boolean | null>(null);
+  const [granted, setGranted] = useState<boolean | "error" | null>(null);
 
   useEffect(() => {
     const refresh = () => {
-      void ipc.screenCapturePermission().then(setGranted).catch(() => setGranted(null));
+      void ipc.screenCapturePermission().then(setGranted).catch(() => setGranted("error"));
     };
     refresh();
     window.addEventListener("focus", refresh);
@@ -3669,19 +3684,21 @@ function ScreenRecordingPermission({ c, onError }: { c: GuiPalette; onError: (me
   return (
     <FlatRow
       label="屏幕录制权限"
-      hint={granted ? undefined : "请在「录屏与系统录音」中允许 EchoType 截取屏幕。若已开启仍未生效，请退出并重新打开 EchoType。"}
+      hint={granted === false ? "用于读取并翻译你框选的区域。" : undefined}
       c={c}
     >
-      {granted ? (
+      {granted === null ? (
+        <span className="text-xs shrink-0" style={{ color: c.muted }}>正在检查…</span>
+      ) : granted === true ? (
         <span className="text-xs shrink-0" style={{ color: c.successText }}>已授权</span>
       ) : (
         <button
           type="button"
           className="shrink-0 px-2.5 py-1.5 rounded-md text-xs cursor-pointer"
           style={{ background: c.btnBg, color: c.btnText }}
-          onClick={() => void ipc.screenCapturePermission(true).then(setGranted).catch((err) => onError(String(err)))}
+          onClick={() => void ipc.screenCapturePermission(granted === false).then(setGranted).catch((err) => onError(String(err)))}
         >
-          前往授权
+          {granted === "error" ? "重新检查" : "前往授权"}
         </button>
       )}
     </FlatRow>

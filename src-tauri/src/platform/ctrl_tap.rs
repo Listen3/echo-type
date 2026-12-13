@@ -6,6 +6,8 @@ const MAX_TAP_MS: u64 = 350;
 pub(super) enum TapKind {
     Ctrl,
     Alt,
+    #[cfg(target_os = "macos")]
+    Command,
 }
 
 #[derive(Default)]
@@ -52,6 +54,8 @@ impl CtrlTap {
                 return Some(match kind {
                     TapKind::Ctrl => InputSignal::CtrlSoloTap(timestamp_ms),
                     TapKind::Alt => InputSignal::AltSoloTap,
+                    #[cfg(target_os = "macos")]
+                    TapKind::Command => InputSignal::CommandSoloTap,
                 });
             }
             return self.interrupt(kind);
@@ -119,6 +123,29 @@ mod tests {
         ));
         tap.update(1, false, 200);
         assert!(tap.update(0, false, 551).is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn command_only_fires_on_a_clean_release() {
+        for side in [1, 2] {
+            let mut tap = CtrlTap::default();
+            let mut event = |held, other, time| tap.update_for(TapKind::Command, held, other, time);
+            assert!(event(side, false, 100).is_none());
+            assert!(matches!(event(0, false, 180), Some(InputSignal::CommandSoloTap)));
+            assert!(event(0, false, 181).is_none());
+            // Another key, mouse click or scroll during the hold cancels this tap.
+            assert!(event(side, false, 200).is_none());
+            assert!(event(side, true, 210).is_none());
+            assert!(event(0, false, 250).is_none());
+            assert!(event(side, true, 300).is_none());
+            assert!(event(0, false, 330).is_none());
+            assert!(event(side, false, 400).is_none());
+            assert!(event(3, false, 420).is_none());
+            assert!(event(0, false, 430).is_none());
+            assert!(event(side, false, 500).is_none());
+            assert!(event(0, false, 900).is_none());
+        }
     }
 
     #[test]

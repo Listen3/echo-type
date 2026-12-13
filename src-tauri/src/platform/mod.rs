@@ -89,6 +89,8 @@ pub enum InputSignal {
     CtrlSoloTap(u64),
     CtrlTapInterrupted,
     AltSoloTap,
+    #[cfg(target_os = "macos")]
+    CommandSoloTap,
     OutsideClick,
 }
 

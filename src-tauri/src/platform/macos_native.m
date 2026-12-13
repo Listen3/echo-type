@@ -558,15 +558,9 @@ static void ax_notification(AXObserverRef observer, AXUIElementRef element, CFSt
     }
 }
 
-static uint8_t control_mask(CGEventFlags flags) {
-    if (!(flags & kCGEventFlagMaskControl)) return 0;
-    uint8_t sides = ((flags & NX_DEVICELCTLKEYMASK) ? 1 : 0) | ((flags & NX_DEVICERCTLKEYMASK) ? 2 : 0);
-    return sides ?: 1;
-}
-
-static uint8_t alt_mask(CGEventFlags flags) {
-    if (!(flags & kCGEventFlagMaskAlternate)) return 0;
-    uint8_t sides = ((flags & NX_DEVICELALTKEYMASK) ? 1 : 0) | ((flags & NX_DEVICERALTKEYMASK) ? 2 : 0);
+static uint8_t modifier_mask(CGEventFlags flags, CGEventFlags modifier, CGEventFlags left, CGEventFlags right) {
+    if (!(flags & modifier)) return 0;
+    uint8_t sides = ((flags & left) ? 1 : 0) | ((flags & right) ? 2 : 0);
     return sides ?: 1;
 }
 
@@ -576,6 +570,7 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         watch.control(0, 0, true, 0);
         watch.control(1, 0, true, 0);
+        watch.control(2, 0, true, 0);
         memset(held_keys, 0, sizeof(held_keys));
         atomic_fetch_add_explicit(&input_generation, 1, memory_order_relaxed);
         if (watch.tap) CGEventTapEnable(watch.tap, true);
@@ -588,21 +583,21 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
     CGKeyCode key = key_event || type == kCGEventFlagsChanged
         ? (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) : 0;
     CGEventFlags flags = CGEventGetFlags(event);
-    uint8_t control = control_mask(flags);
-    uint8_t alt = alt_mask(flags);
+    uint8_t control = modifier_mask(flags, kCGEventFlagMaskControl, NX_DEVICELCTLKEYMASK, NX_DEVICERCTLKEYMASK);
+    uint8_t alt = modifier_mask(flags, kCGEventFlagMaskAlternate, NX_DEVICELALTKEYMASK, NX_DEVICERALTKEYMASK);
+    uint8_t command = modifier_mask(flags, kCGEventFlagMaskCommand, NX_DEVICELCMDKEYMASK, NX_DEVICERCMDKEYMASK);
     bool ctrl_event = type == kCGEventFlagsChanged && (key == kVK_Control || key == kVK_RightControl);
     bool alt_event = type == kCGEventFlagsChanged && (key == kVK_Option || key == kVK_RightOption);
+    bool cmd_event = type == kCGEventFlagsChanged && (key == kVK_Command || key == kVK_RightCommand);
     bool secure = IsSecureEventInputEnabled();
     if (key_event && key < sizeof(held_keys) / sizeof(held_keys[0])) {
         held_keys[key] = type == kCGEventKeyDown;
     }
-    bool ctrl_other = !ctrl_event || secure || !watch.trusted
-        || (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift
-            | kCGEventFlagMaskSecondaryFn));
-    bool alt_other = !alt_event || secure || !watch.trusted
-        || (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskShift
-            | kCGEventFlagMaskSecondaryFn));
-    if ((ctrl_event && control && !ctrl_other) || (alt_event && alt && !alt_other)) {
+    bool blocked = secure || !watch.trusted || (flags & (kCGEventFlagMaskShift | kCGEventFlagMaskSecondaryFn));
+    bool ctrl_other = blocked || !ctrl_event || command || alt;
+    bool alt_other = blocked || !alt_event || command || control;
+    bool cmd_other = blocked || !cmd_event || control || alt;
+    if ((control && !ctrl_other) || (alt && !alt_other) || (command && !cmd_other)) {
         bool any_pressed = false;
         for (size_t i = 0; i < sizeof(held_keys) / sizeof(held_keys[0]) && !any_pressed; ++i) {
             any_pressed = held_keys[i];
@@ -613,15 +608,17 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
         if (any_pressed) {
             ctrl_other = true;
             alt_other = true;
+            cmd_other = true;
         }
     }
     if (type == kCGEventKeyDown || mouse_press || type == kCGEventScrollWheel
-        || (ctrl_event && control) || (alt_event && alt)) {
+        || (ctrl_event && control) || (alt_event && alt) || (cmd_event && command)) {
         atomic_fetch_add_explicit(&input_generation, 1, memory_order_relaxed);
     }
     uint64_t ts_ms = CGEventGetTimestamp(event) / NSEC_PER_MSEC;
     watch.control(0, control, ctrl_other, ts_ms);
     watch.control(1, alt, alt_other, ts_ms);
+    watch.control(2, command, cmd_other, ts_ms);
 
     if (mouse_press) {
         CGPoint loc = CGEventGetLocation(event);
@@ -668,6 +665,7 @@ static CGEventRef key_event(CGEventTapProxy proxy, CGEventType type, CGEventRef 
     }
     _control(0, 0, true, 0);
     _control(1, 0, true, 0);
+    _control(2, 0, true, 0);
     atomic_fetch_add_explicit(&input_generation, 1, memory_order_relaxed);
     [self endComposition];
     if (_observer) {

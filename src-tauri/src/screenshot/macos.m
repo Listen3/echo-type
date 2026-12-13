@@ -2,6 +2,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Vision/Vision.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -19,6 +20,35 @@ bool echo_screenshot_access(bool request) {
     }
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:pane]];
     return false;
+}
+
+void echo_screenshot_explain_permission(void) {
+    // Coalesce repeated shortcuts before queuing work on AppKit's main thread.
+    static atomic_bool pending = false;
+    if (atomic_exchange(&pending, true)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!CGPreflightScreenCaptureAccess()) {
+            NSAlert *alert = [NSAlert new];
+            alert.alertStyle = NSAlertStyleInformational;
+            alert.messageText = @"截图翻译需要屏幕录制权限";
+            alert.informativeText = @"EchoType 需要读取你框选的区域，才能识别并翻译其中的文字。";
+            [alert addButtonWithTitle:@"前往授权"];
+            [alert addButtonWithTitle:@"取消"].keyEquivalent = @"\e";
+
+            NSRunningApplication *previous = NSWorkspace.sharedWorkspace.frontmostApplication;
+            if (@available(macOS 14.0, *)) {
+                [NSApp activate];
+            } else {
+                [NSApp activateIgnoringOtherApps:YES];
+            }
+            if ([alert runModal] == NSAlertFirstButtonReturn) {
+                echo_screenshot_access(true);
+            } else if (NSApp.isActive && previous && !previous.isActive) {
+                [previous activateWithOptions:0];
+            }
+        }
+        atomic_store(&pending, false);
+    });
 }
 
 void echo_screenshot_disable_animation(void *window) {

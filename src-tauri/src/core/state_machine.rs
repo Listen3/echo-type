@@ -336,6 +336,19 @@ impl StateMachine {
         }
     }
 
+    // macOS skips AX notifications from our own WebView. The trial field can
+    // still change without a keyboard event, for example via the Paste menu.
+    pub async fn trial_input_changed(self: &Arc<Self>) {
+        if !self.trial_input_active.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(ctx) = self.query_context_async().await {
+            if is_own_app(&ctx.app_id) && self.trial_input_active.load(Ordering::Acquire) {
+                self.schedule_from_context(ctx, ScheduleOpts::normal()).await;
+            }
+        }
+    }
+
     pub fn start(
         self: &Arc<Self>,
         mut rx: mpsc::Receiver<InputSignal>,
@@ -512,6 +525,7 @@ impl StateMachine {
                         self.data.lock().await.register_ctrl_tap(timestamp_ms)
                     }
                     SelectionTriggerMode::SingleAlt
+                    | SelectionTriggerMode::SingleCommand
                     | SelectionTriggerMode::Shortcut
                     | SelectionTriggerMode::Off => false,
                 };
@@ -522,6 +536,13 @@ impl StateMachine {
             InputSignal::AltSoloTap => {
                 let cfg = self.config_store.get();
                 if cfg.enabled && cfg.selection_trigger_mode == SelectionTriggerMode::SingleAlt {
+                    self.trigger_selection_translate().await;
+                }
+            }
+            #[cfg(target_os = "macos")]
+            InputSignal::CommandSoloTap => {
+                let cfg = self.config_store.get();
+                if cfg.enabled && cfg.selection_trigger_mode == SelectionTriggerMode::SingleCommand {
                     self.trigger_selection_translate().await;
                 }
             }

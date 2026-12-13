@@ -8,6 +8,7 @@ export type SelectionTriggerMode =
   | "singleCtrl"
   | "doubleCtrl"
   | "singleAlt"
+  | "singleCommand"
   | "shortcut"
   | "off";
 

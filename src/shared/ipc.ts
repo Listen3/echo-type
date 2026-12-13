@@ -48,6 +48,7 @@ export const ipc = {
     }),
   setTrialInputActive: (active: boolean) =>
     invoke<void>("set_trial_input_active", { active }),
+  trialInputChanged: () => invoke<void>("trial_input_changed"),
   startScreenshot: () => invoke<void>("start_screenshot"),
   screenshotReady: () => invoke<void>("screenshot_ready"),
   cropScreenshot: (selection: { x: number; y: number; width: number; height: number; viewportWidth: number; viewportHeight: number }) =>

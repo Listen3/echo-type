@@ -13,9 +13,8 @@ export function TrialCard({ colors: c, config, shortcutLabel }: TrialProps) {
   const [open, setOpen] = useState(false);
 
   useEffect(() => {
-    if (!open) {
-      void ipc.setTrialInputActive(false);
-    }
+    // Cleaning up the closed state would undo the new textarea's autoFocus.
+    if (!open) return;
     return () => {
       void ipc.setTrialInputActive(false);
     };
@@ -28,6 +27,7 @@ export function TrialCard({ colors: c, config, shortcutLabel }: TrialProps) {
     singleCtrl: "单按 Ctrl",
     doubleCtrl: "双击 Ctrl",
     singleAlt: `单按 ${shortcutLabel("Alt")}`,
+    singleCommand: "单按 Command",
     shortcut: config.selectionShortcut
       ? formatShortcut(config.selectionShortcut)
       : "",
@@ -41,7 +41,7 @@ export function TrialCard({ colors: c, config, shortcutLabel }: TrialProps) {
     config.acceptShortcut
       ? `${formatShortcut(config.acceptShortcut)} 翻译 / 替换`
       : "",
-    selectionKeys ? `选中文字后用 ${selectionKeys} 划词翻译` : "",
+    selectionKeys ? `${selectionKeys} 翻译选中文字` : "",
   ].filter(Boolean);
 
   return (
@@ -73,6 +73,11 @@ export function TrialCard({ colors: c, config, shortcutLabel }: TrialProps) {
             placeholder="在这里像日常一样打字、划词或按快捷键替换原文"
             onFocus={() => void ipc.setTrialInputActive(true)}
             onBlur={() => void ipc.setTrialInputActive(false)}
+            onInput={(event) => {
+              if (/Mac/.test(navigator.platform) && !(event.nativeEvent as InputEvent).isComposing) {
+                void ipc.trialInputChanged();
+              }
+            }}
             className="w-full rounded-md px-2.5 py-1.5 text-xs focus:outline-none"
             style={{
               background: c.inputBg,

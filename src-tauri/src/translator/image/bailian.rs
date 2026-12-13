@@ -50,58 +50,99 @@ pub fn resolve_bailian_image_api_key(
     None
 }
 
-pub fn resolve_bailian_endpoints(
+const INVALID_WORKSPACE: &str = "请填写有效的 Workspace ID 或百炼官方 HTTPS 地址";
+const BEIJING: &str = "dashscope.aliyuncs.com";
+const SINGAPORE: &str = "dashscope-intl.aliyuncs.com";
+
+fn valid_workspace_id(id: &str) -> bool {
+    let Some(suffix) = id.strip_prefix("llm-").or_else(|| id.strip_prefix("ws-")) else {
+        return false;
+    };
+    id.len() <= 63
+        && !suffix.is_empty()
+        && !suffix.starts_with('-')
+        && !suffix.ends_with('-')
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+// Keep only the validated host. Never interpolate the original URL into a request.
+fn official_host(raw: &str) -> Result<String> {
+    ensure!(
+        raw.is_ascii()
+            && !raw.contains(['\\', '?', '#'])
+            && !raw
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control()),
+        INVALID_WORKSPACE
+    );
+    let url = reqwest::Url::parse(raw).map_err(|_| anyhow!(INVALID_WORKSPACE))?;
+    let host = url.host_str().ok_or_else(|| anyhow!(INVALID_WORKSPACE))?;
+    let authority = raw
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+        .and_then(|(_, rest)| rest.split('/').next());
+    ensure!(
+        url.scheme() == "https"
+            && url.port().is_none()
+            && authority.is_some_and(|s| s
+                .strip_suffix(":443")
+                .unwrap_or(s)
+                .eq_ignore_ascii_case(host)),
+        INVALID_WORKSPACE
+    );
+    let workspace = host
+        .strip_suffix(".cn-beijing.maas.aliyuncs.com")
+        .or_else(|| host.strip_suffix(".ap-southeast-1.maas.aliyuncs.com"));
+    ensure!(
+        matches!(host, BEIJING | SINGAPORE) || workspace.is_some_and(valid_workspace_id),
+        INVALID_WORKSPACE
+    );
+    Ok(host.to_owned())
+}
+
+pub(crate) fn resolve_bailian_endpoints(
     cfg: &BailianImageConfig,
     bailian_text_base_url: &str,
-) -> (String, String) {
-    let region = if cfg.region.trim() == "ap-southeast-1" {
-        "ap-southeast-1"
-    } else {
-        "cn-beijing"
+) -> Result<(String, String)> {
+    let (region, default_host) = match cfg.region.trim() {
+        "ap-southeast-1" => ("ap-southeast-1", SINGAPORE),
+        _ => ("cn-beijing", BEIJING),
     };
-    let uploads_url = if region == "ap-southeast-1" {
-        "https://dashscope-intl.aliyuncs.com/api/v1/uploads".to_string()
-    } else {
-        "https://dashscope.aliyuncs.com/api/v1/uploads".to_string()
-    };
-
-    const SYNTHESIS_PATH: &str = "/api/v1/services/aigc/image2image/image-synthesis";
     let ws = cfg.workspace_id.trim();
-    let synthesis_url = if !ws.is_empty() {
-        if ws.starts_with("http://") || ws.starts_with("https://") {
-            if let Ok(url) = reqwest::Url::parse(ws) {
-                let origin = url.origin().ascii_serialization();
-                if origin != "null" {
-                    format!("{}{}", origin, SYNTHESIS_PATH)
-                } else {
-                    format!("https://dashscope.aliyuncs.com{}", SYNTHESIS_PATH)
-                }
-            } else {
-                format!("https://dashscope.aliyuncs.com{}", SYNTHESIS_PATH)
-            }
+    let host = if ws.is_empty() {
+        let base = bailian_text_base_url.trim();
+        // A custom text proxy must never be used as an image endpoint.
+        if reqwest::Url::parse(base).ok().is_some_and(|url| {
+            url.host_str()
+                .is_some_and(|host| host.ends_with(".maas.aliyuncs.com"))
+        }) {
+            official_host(base)?
         } else {
-            format!("https://{}.{}.maas.aliyuncs.com{}", ws, region, SYNTHESIS_PATH)
+            default_host.to_owned()
         }
-    } else if let Ok(url) = reqwest::Url::parse(bailian_text_base_url.trim()) {
-        if let Some(host) = url.host_str() {
-            if host.ends_with(".maas.aliyuncs.com") {
-                format!("{}{}", url.origin().ascii_serialization(), SYNTHESIS_PATH)
-            } else if region == "ap-southeast-1" {
-                format!("https://dashscope-intl.aliyuncs.com{}", SYNTHESIS_PATH)
-            } else {
-                format!("https://dashscope.aliyuncs.com{}", SYNTHESIS_PATH)
-            }
-        } else {
-            format!("https://dashscope.aliyuncs.com{}", SYNTHESIS_PATH)
-        }
-    } else if region == "ap-southeast-1" {
-        format!("https://dashscope-intl.aliyuncs.com{}", SYNTHESIS_PATH)
+    } else if valid_workspace_id(ws) {
+        format!("{ws}.{region}.maas.aliyuncs.com")
     } else {
-        format!("https://dashscope.aliyuncs.com{}", SYNTHESIS_PATH)
+        official_host(ws)?
     };
-
-    (uploads_url, synthesis_url)
+    Ok((
+        format!("https://{default_host}/api/v1/uploads"),
+        format!("https://{host}/api/v1/services/aigc/image2image/image-synthesis"),
+    ))
 }
+
+// Only the two authenticated API calls use this client. Object storage and
+// image downloads use the normal client and never receive the Bearer token.
+static AUTH_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    let builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(8));
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+    builder.build().expect("failed to build Bailian API client")
+});
 
 fn normalize_image_lang(code: &str, default: &str) -> String {
     let trimmed = code.trim();
@@ -252,23 +293,23 @@ impl BailianImageProvider {
         api_key: String,
         config: &BailianImageConfig,
         bailian_text_base_url: &str,
-    ) -> Self {
+    ) -> Result<Self> {
         let (uploads_url, synthesis_url) =
-            resolve_bailian_endpoints(config, bailian_text_base_url);
+            resolve_bailian_endpoints(config, bailian_text_base_url)?;
         let model = config.model.trim();
         let model = if model.is_empty() {
             "qwen-mt-image-2.0".to_string()
         } else {
             model.to_string()
         };
-        Self {
+        Ok(Self {
             http,
             api_key: api_key.trim().to_string(),
             model,
             uploads_url,
             synthesis_url,
             enhance_small_text: config.enhance_small_text,
-        }
+        })
     }
 
     #[cfg(test)]
@@ -290,8 +331,7 @@ impl BailianImageProvider {
     }
 
     async fn get_upload_policy(&self, cancel: &CancellationToken) -> Result<PolicyData> {
-        let fut = self
-            .http
+        let fut = AUTH_HTTP
             .get(&self.uploads_url)
             .query(&[("action", "getPolicy"), ("model", self.model.as_str())])
             .header("Authorization", format!("Bearer {}", self.api_key))
@@ -508,8 +548,7 @@ impl BailianImageProvider {
             },
         };
 
-        let fut = self
-            .http
+        let fut = AUTH_HTTP
             .post(&self.synthesis_url)
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
@@ -684,7 +723,8 @@ mod tests {
     fn resolve_endpoints_handles_workspace_reuse_and_regions() {
         let mut cfg = BailianImageConfig::default();
         let (up, syn) =
-            resolve_bailian_endpoints(&cfg, "https://dashscope.aliyuncs.com/compatible-mode/v1");
+            resolve_bailian_endpoints(&cfg, "https://dashscope.aliyuncs.com/compatible-mode/v1")
+                .unwrap();
         assert_eq!(up, "https://dashscope.aliyuncs.com/api/v1/uploads");
         assert_eq!(
             syn,
@@ -695,7 +735,8 @@ mod tests {
         let (_, syn_reused) = resolve_bailian_endpoints(
             &cfg,
             "https://llm-ws99.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
-        );
+        )
+        .unwrap();
         assert_eq!(
             syn_reused,
             "https://llm-ws99.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/image2image/image-synthesis"
@@ -706,21 +747,102 @@ mod tests {
         let (_, syn_explicit) = resolve_bailian_endpoints(
             &cfg,
             "https://llm-ws99.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
-        );
+        )
+        .unwrap();
         assert_eq!(
             syn_explicit,
             "https://llm-custom.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/image2image/image-synthesis"
         );
 
-        // Full URL in workspace_id preserves scheme/host
+        // Only the validated host is reused from a full URL.
         cfg.workspace_id = "https://llm-full.ap-southeast-1.maas.aliyuncs.com/extra".into();
         cfg.region = "ap-southeast-1".into();
-        let (up_sg, syn_sg) = resolve_bailian_endpoints(&cfg, "");
+        let (up_sg, syn_sg) = resolve_bailian_endpoints(&cfg, "").unwrap();
         assert_eq!(up_sg, "https://dashscope-intl.aliyuncs.com/api/v1/uploads");
         assert_eq!(
             syn_sg,
             "https://llm-full.ap-southeast-1.maas.aliyuncs.com/api/v1/services/aigc/image2image/image-synthesis"
         );
+    }
+
+    #[test]
+    fn accepts_official_https_addresses_and_workspace_ids() {
+        for (value, host) in [
+            (" ws-123 ", "ws-123.cn-beijing.maas.aliyuncs.com"),
+            (
+                "https://DASHSCOPE.aliyuncs.com:443/compatible-mode/v1",
+                BEIJING,
+            ),
+            ("https://dashscope-intl.aliyuncs.com/", SINGAPORE),
+        ] {
+            let cfg = BailianImageConfig {
+                workspace_id: value.into(),
+                ..Default::default()
+            };
+            let (_, url) = resolve_bailian_endpoints(&cfg, "").unwrap();
+            assert_eq!(
+                url,
+                format!("https://{host}/api/v1/services/aigc/image2image/image-synthesis")
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_workspaces_before_creating_a_provider() {
+        for value in [
+            "llm-",
+            "llm-a-",
+            "ws-a.example.org/",
+            "llm-x@other.invalid",
+            "llm-x#y",
+            "https://example.org",
+            "http://dashscope.aliyuncs.com",
+            "https://dashscope.aliyuncs.com.evil.invalid",
+            "https://user@dashscope.aliyuncs.com",
+            "https://dashscope.aliyuncs.com:8443",
+            "https://dashscope.aliyuncs.com?token=secret",
+            "https://dashscope.aliyuncs.com#x",
+            "https://dashscope.\naliyuncs.com",
+            "https://%64ashscope.aliyuncs.com",
+            "https://llm-x.extra.cn-beijing.maas.aliyuncs.com",
+            "https://llm-x.unknown.maas.aliyuncs.com",
+            "https://example.cn-beijing.maas.aliyuncs.com",
+        ] {
+            let cfg = BailianImageConfig {
+                workspace_id: value.into(),
+                ..Default::default()
+            };
+            let result = BailianImageProvider::new(AUTH_HTTP.clone(), "fake".into(), &cfg, "");
+            assert_eq!(result.err().unwrap().to_string(), INVALID_WORKSPACE);
+        }
+    }
+
+    #[test]
+    fn validates_reused_text_workspace_and_ignores_custom_text_proxies() {
+        let cfg = BailianImageConfig::default();
+        for url in [
+            "http://llm-x.cn-beijing.maas.aliyuncs.com",
+            "https://llm-x.cn-beijing.maas.aliyuncs.com:8443",
+            "https://user@llm-x.cn-beijing.maas.aliyuncs.com",
+        ] {
+            assert!(resolve_bailian_endpoints(&cfg, url).is_err());
+        }
+        let (_, url) = resolve_bailian_endpoints(&cfg, "https://proxy.example.org").unwrap();
+        assert!(url.starts_with("https://dashscope.aliyuncs.com/"));
+    }
+
+    #[tokio::test]
+    async fn authenticated_requests_do_not_follow_redirects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            sock.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let response = AUTH_HTTP.get(url).bearer_auth("fake").send().await.unwrap();
+        assert_eq!(response.status(), 307);
+        server.await.unwrap();
     }
 
     #[test]

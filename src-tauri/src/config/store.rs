@@ -38,6 +38,7 @@ pub enum SelectionTriggerMode {
     SingleCtrl,
     DoubleCtrl,
     SingleAlt,
+    SingleCommand,
     Shortcut,
     Off,
 }
@@ -553,6 +554,11 @@ impl AppConfig {
     }
 
     pub fn sanitized(mut self) -> Self {
+        // A configuration copied from macOS must still offer a usable trigger.
+        #[cfg(not(target_os = "macos"))]
+        if self.selection_trigger_mode == SelectionTriggerMode::SingleCommand {
+            self.selection_trigger_mode = SelectionTriggerMode::default();
+        }
         if crate::screenshot_shortcut_conflicts(&self) {
             self.screenshot_shortcut.clear();
         }
@@ -703,6 +709,16 @@ impl ConfigStore {
 
     fn persist(&self, current: &mut AppConfig, next: AppConfig) -> Result<AppConfig> {
         let next = next.sanitized();
+        // An invalid legacy workspace must not block switching away from Bailian
+        // or saving unrelated settings. The provider also validates on every use.
+        let old = &current.screenshot_translate;
+        let shot = &next.screenshot_translate;
+        if shot.bailian.workspace_id != old.bailian.workspace_id {
+            crate::translator::image::bailian::resolve_bailian_endpoints(
+                &shot.bailian,
+                &next.openai_compat.profile(OpenAiProfileId::Bailian).base_url,
+            )?;
+        }
         write_config(&self.path, &next)?;
         *current = next.clone();
         Ok(next)
@@ -712,6 +728,28 @@ impl ConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_workspace_does_not_replace_saved_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let store = ConfigStore::load(path.clone()).unwrap();
+        store
+            .update(|cfg| {
+                cfg.screenshot_translate.bailian.workspace_id = "llm-valid".into();
+            })
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+        let result = store.update(|cfg| {
+            cfg.screenshot_translate.bailian.workspace_id = "https://example.org".into();
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            store.get().screenshot_translate.bailian.workspace_id,
+            "llm-valid"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
 
     #[test]
     fn old_custom_shortcut_takes_priority_over_the_new_screenshot_default() {
@@ -906,6 +944,14 @@ mod tests {
 
         let with_alt: AppConfig = serde_json::from_str(r#"{"selectionTriggerMode":"singleAlt"}"#).unwrap();
         assert_eq!(with_alt.selection_trigger_mode, SelectionTriggerMode::SingleAlt);
+
+        let command: AppConfig =
+            serde_json::from_str(r#"{"selectionTriggerMode":"singleCommand"}"#).unwrap();
+        assert_eq!(serde_json::to_value(&command).unwrap()["selectionTriggerMode"], "singleCommand");
+        #[cfg(target_os = "macos")]
+        assert_eq!(command.sanitized().selection_trigger_mode, SelectionTriggerMode::SingleCommand);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(command.sanitized().selection_trigger_mode, SelectionTriggerMode::SingleCtrl);
 
         let mut from_legacy: AppConfig =
             serde_json::from_str(r#"{"fallbackCaptureShortcut":"Alt+T","echoMode":false,"blacklist":["custom.exe"]}"#).unwrap();

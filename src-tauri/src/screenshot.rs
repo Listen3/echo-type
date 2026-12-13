@@ -196,10 +196,9 @@ async fn open(app: &AppHandle) -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     if !macos::screen_capture_access(false) {
-        // Permission dialogs change focus. Wait for a new capture gesture after granting.
-        app.run_on_main_thread(|| {
-            macos::screen_capture_access(true);
-        })?;
+        // A capture gesture isn't consent to request access. Never resume a stale
+        // selection after the user returns from System Settings.
+        macos::explain_screen_capture_permission();
         return Ok(());
     }
     if let Some(timer) = lifecycle.take() {
@@ -213,15 +212,21 @@ async fn open(app: &AppHandle) -> Result<()> {
     result
 }
 
-fn build_bailian_provider(state: &AppState, cfg: &AppConfig, draft_key: Option<&str>) -> Option<BailianImageProvider> {
-    let (api_key, _) = resolve_bailian_image_api_key(draft_key, &state.secrets)?;
+fn build_bailian_provider(
+    state: &AppState,
+    cfg: &AppConfig,
+    draft_key: Option<&str>,
+) -> Result<BailianImageProvider, String> {
+    let (api_key, _) = resolve_bailian_image_api_key(draft_key, &state.secrets)
+        .ok_or_else(|| "请先配置阿里云百炼 API Key".to_string())?;
     let bailian_text_url = &cfg.openai_compat.profile(OpenAiProfileId::Bailian).base_url;
-    Some(BailianImageProvider::new(
+    BailianImageProvider::new(
         state.router.http_client(),
         api_key,
         &cfg.screenshot_translate.bailian,
         bailian_text_url,
-    ))
+    )
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn image_provider(
@@ -233,8 +238,7 @@ pub(crate) fn image_provider(
     let settings = &cfg.screenshot_translate;
     match settings.provider {
         ImageTranslateProviderId::Bailian => {
-            let provider = build_bailian_provider(state, cfg, draft_key)
-                .ok_or_else(|| "请先配置阿里云百炼 API Key".to_string())?;
+            let provider = build_bailian_provider(state, cfg, draft_key)?;
             Ok(Box::new(provider))
         }
         ImageTranslateProviderId::Youdao => {
@@ -261,7 +265,8 @@ async fn begin_selection(app: &AppHandle, state: &AppState) -> Result<()> {
     if mode == ScreenshotTranslateMode::Cloud
         && cfg.screenshot_translate.provider == ImageTranslateProviderId::Bailian
     {
-        if let Some(provider) = build_bailian_provider(state, &cfg, None) {
+        // Report configuration errors in the selection UI, not during optional warmup.
+        if let Ok(provider) = build_bailian_provider(state, &cfg, None) {
             tauri::async_runtime::spawn(async move {
                 let _ = provider.warmup_policy().await;
             });
