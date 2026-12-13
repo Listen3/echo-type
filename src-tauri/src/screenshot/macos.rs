@@ -6,7 +6,7 @@ use tauri::WebviewWindow;
 extern "C" {
     fn echo_screenshot_access(request: bool) -> bool;
     fn echo_screenshot_explain_permission();
-    fn echo_screenshot_disable_animation(window: *mut c_void);
+    fn echo_screenshot_set_visible(webview: *mut c_void, visible: bool) -> bool;
     fn echo_screenshot_position(window: *mut c_void, x: *mut i32, y: *mut i32) -> bool;
     fn echo_screenshot_probe_text(png: *const u8, len: usize) -> *mut c_char;
     fn echo_screenshot_free_text(ptr: *mut c_char);
@@ -34,8 +34,14 @@ pub fn probe_text_png(png_bytes: &[u8]) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-pub fn disable_window_animation(window: &WebviewWindow) -> Result<()> {
-    unsafe { echo_screenshot_disable_animation(window.ns_window()?) };
+pub async fn set_visible(window: &WebviewWindow, visible: bool) -> Result<()> {
+    // Wait for AppKit to finish ordering out the panel before screencapture runs.
+    let (send, receive) = tokio::sync::oneshot::channel();
+    window.with_webview(move |webview| {
+        let ok = unsafe { echo_screenshot_set_visible(webview.inner(), visible) };
+        let _ = send.send(ok);
+    })?;
+    ensure!(receive.await?, "无法切换截图窗口");
     Ok(())
 }
 

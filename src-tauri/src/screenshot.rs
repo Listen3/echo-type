@@ -130,9 +130,22 @@ fn build_window(app: &AppHandle) -> Result<WebviewWindow> {
     let window = window.build()?;
     #[cfg(windows)]
     windows::disable_window_animation(&window)?;
-    #[cfg(target_os = "macos")]
-    macos::disable_window_animation(&window)?;
     Ok(window)
+}
+
+async fn set_selection_visible(window: &WebviewWindow, visible: bool) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    return macos::set_visible(window, visible).await;
+    #[cfg(not(target_os = "macos"))]
+    {
+        if visible {
+            window.show()?;
+            window.set_focus()?;
+        } else {
+            window.hide()?;
+        }
+        Ok(())
+    }
 }
 
 // Closing the hidden WebView also releases its WASM heap, worker and rendering surfaces.
@@ -308,13 +321,10 @@ async fn begin_selection(app: &AppHandle, state: &AppState) -> Result<()> {
         cancel: CancellationToken::new(),
         cloud_provider: (mode == ScreenshotTranslateMode::Cloud).then_some(cfg.screenshot_translate.provider),
     });
-    if let Err(error) = window
-        .emit_to(WINDOW, "screenshot:begin", BeginPayload { mode })
-        .and_then(|_| window.show())
-        .and_then(|_| window.set_focus())
-    {
-        let _ = window.hide();
-        return Err(error.into());
+    window.emit_to(WINDOW, "screenshot:begin", BeginPayload { mode })?;
+    if let Err(error) = set_selection_visible(&window, true).await {
+        let _ = set_selection_visible(&window, false).await;
+        return Err(error);
     }
     Ok(())
 }
@@ -346,7 +356,7 @@ pub async fn dismiss_screenshot(
     }
     state.screenshot.reset();
     *lifecycle = Some(release_after_idle(window.app_handle().clone()));
-    window.hide().map_err(|error| error.to_string())
+    set_selection_visible(&window, false).await.map_err(|error| error.to_string())
 }
 
 #[derive(Deserialize)]
@@ -432,16 +442,13 @@ pub async fn crop_screenshot(
             selection.viewport_width.round() as u32,
             selection.viewport_height.round() as u32,
         );
-        window.hide().map_err(|error| error.to_string())?;
+        macos::set_visible(&window, false).await.map_err(|error| error.to_string())?;
         let screenshot = macos::capture(origin.0 + x as i32, origin.1 + y as i32, w, h).await;
         let _lifecycle = state.screenshot.lifecycle.lock().await;
         if cancel.is_cancelled() {
             return Err("截图已取消".into());
         }
-        window
-            .show()
-            .and_then(|_| window.set_focus())
-            .map_err(|error| error.to_string())?;
+        macos::set_visible(&window, true).await.map_err(|error| error.to_string())?;
         screenshot.map_err(|error| error.to_string())?
     };
 
@@ -612,16 +619,13 @@ pub async fn translate_screenshot_cloud(
             selection.viewport_width.round() as u32,
             selection.viewport_height.round() as u32,
         );
-        window.hide().map_err(|error| error.to_string())?;
+        macos::set_visible(&window, false).await.map_err(|error| error.to_string())?;
         let screenshot = macos::capture(origin.0 + x as i32, origin.1 + y as i32, w, h).await;
         let _lifecycle = state.screenshot.lifecycle.lock().await;
         if cancel.is_cancelled() || state.screenshot.current_seq() != seq {
             return Err("截图已取消".into());
         }
-        window
-            .show()
-            .and_then(|_| window.set_focus())
-            .map_err(|error| error.to_string())?;
+        macos::set_visible(&window, true).await.map_err(|error| error.to_string())?;
         let _ = window.emit_to(WINDOW, "screenshot:captured", ());
         let png_bytes = screenshot.map_err(|error| error.to_string())?;
         tokio::task::spawn_blocking(move || -> Result<(image::RgbaImage, Option<String>)> {

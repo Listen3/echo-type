@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Vision/Vision.h>
+#import <objc/runtime.h>
 #include <stdbool.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -51,11 +52,62 @@ void echo_screenshot_explain_permission(void) {
     });
 }
 
-void echo_screenshot_disable_animation(void *window) {
-    NSWindow *overlay = (__bridge NSWindow *)window;
-    overlay.animationBehavior = NSWindowAnimationBehaviorNone;
-    overlay.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
-        | NSWindowCollectionBehaviorFullScreenAuxiliary;
+// A regular key window activates EchoType. Ordering it out for the capture
+// then promotes Settings, which can even end up in the captured pixels.
+@interface EchoScreenshotPanel : NSPanel
+@property(nonatomic, weak) NSView *originalParent;
+@end
+
+@implementation EchoScreenshotPanel
+- (BOOL)canBecomeKeyWindow { return YES; } // Escape belongs to the selection.
+- (BOOL)canBecomeMainWindow { return NO; }
+@end
+
+static char screenshotPanelKey;
+
+bool echo_screenshot_set_visible(void *webview, bool visible) {
+    NSView *view = (__bridge NSView *)webview;
+    NSWindow *host = view.window;
+    if (!host) return false;
+    if ([host isKindOfClass:EchoScreenshotPanel.class]) {
+        if (visible) return true;
+        EchoScreenshotPanel *panel = (EchoScreenshotPanel *)host;
+        [panel orderOut:nil];
+        NSView *parent = panel.originalParent;
+        if (!parent) return false;
+        [parent addSubview:view];
+        view.frame = parent.bounds;
+        return true;
+    }
+    if (!visible) return true;
+
+    // Keep Tauri's window hidden. Borrow just its WebView while the panel is
+    // on screen and return it before Tauri can reclaim the idle window.
+    EchoScreenshotPanel *panel = objc_getAssociatedObject(host, &screenshotPanelKey);
+    if (!panel) {
+        panel = [[EchoScreenshotPanel alloc] initWithContentRect:host.frame
+            styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+            backing:NSBackingStoreBuffered defer:NO];
+        panel.title = host.title;
+        panel.animationBehavior = NSWindowAnimationBehaviorNone;
+        panel.level = NSFloatingWindowLevel;
+        panel.hidesOnDeactivate = NO;
+        panel.becomesKeyOnlyIfNeeded = NO;
+        panel.opaque = NO;
+        panel.backgroundColor = NSColor.clearColor;
+        panel.hasShadow = NO;
+        panel.releasedWhenClosed = NO;
+        panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
+            | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
+        objc_setAssociatedObject(host, &screenshotPanelKey, panel, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [panel setFrame:host.frame display:NO animate:NO];
+    panel.originalParent = view.superview;
+    [panel.contentView addSubview:view];
+    view.frame = panel.contentView.bounds;
+    [panel makeFirstResponder:view];
+    [panel makeKeyAndOrderFront:nil];
+    return true;
 }
 
 bool echo_screenshot_position(void *window, int *x, int *y) {
