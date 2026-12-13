@@ -20,6 +20,8 @@ export const ipc = {
   }>("get_permissions"),
   openMacPermissions: () =>
     invoke<void>("open_macos_permission_settings"),
+  screenCapturePermission: (request = false) =>
+    invoke<boolean>("screen_capture_permission", { request }),
   getConfig: () => invoke<AppConfig>("get_config"),
   saveConfig: (nextConfig: AppConfig, activateProvider?: ProviderId) =>
     invoke<AppConfig>("save_config", { nextConfig, activateProvider }),

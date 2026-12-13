@@ -1988,6 +1988,7 @@ export function SettingsApp() {
             {tab === "screenshot" && (
               <>
                 <SectionCard title="快捷键与模式" c={c}>
+                  {isMac && <ScreenRecordingPermission c={c} onError={showToast} />}
                   <FlatRow
                     label="截图快捷键"
                     hint="框选区域后松开鼠标，译图原位显示"
@@ -3650,6 +3651,40 @@ function SectionCard({
         {children}
       </div>
     </div>
+  );
+}
+
+function ScreenRecordingPermission({ c, onError }: { c: GuiPalette; onError: (message: string) => void }) {
+  const [granted, setGranted] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    const refresh = () => {
+      void ipc.screenCapturePermission().then(setGranted).catch(() => setGranted(null));
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, []);
+
+  return (
+    <FlatRow
+      label="屏幕录制权限"
+      hint={granted ? undefined : "请在「录屏与系统录音」中允许 EchoType 截取屏幕。若已开启仍未生效，请退出并重新打开 EchoType。"}
+      c={c}
+    >
+      {granted ? (
+        <span className="text-xs shrink-0" style={{ color: c.successText }}>已授权</span>
+      ) : (
+        <button
+          type="button"
+          className="shrink-0 px-2.5 py-1.5 rounded-md text-xs cursor-pointer"
+          style={{ background: c.btnBg, color: c.btnText }}
+          onClick={() => void ipc.screenCapturePermission(true).then(setGranted).catch((err) => onError(String(err)))}
+        >
+          前往授权
+        </button>
+      )}
+    </FlatRow>
   );
 }
 

@@ -13,7 +13,7 @@ fn main() {
             ])
             .flag("-fobjc-arc")
             .compile("echotype_macos");
-        for framework in ["AppKit", "ApplicationServices", "Carbon", "Vision"] {
+        for framework in ["AppKit", "ApplicationServices", "Carbon", "CoreGraphics", "Vision"] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }

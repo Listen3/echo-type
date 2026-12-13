@@ -1,8 +1,25 @@
 #import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <Vision/Vision.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+
+bool echo_screenshot_access(bool request) {
+    if (CGPreflightScreenCaptureAccess()) return true;
+    if (!request) return false;
+    if (CGRequestScreenCaptureAccess()) return true;
+
+    // After a denial macOS may not show the permission prompt again.
+    NSString *pane;
+    if (@available(macOS 13.0, *)) {
+        pane = @"x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture";
+    } else {
+        pane = @"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+    }
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:pane]];
+    return false;
+}
 
 void echo_screenshot_disable_animation(void *window) {
     NSWindow *overlay = (__bridge NSWindow *)window;

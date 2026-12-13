@@ -982,6 +982,7 @@ pub fn run() {
             get_runtime_status,
             test_provider_connection,
             set_trial_input_active,
+            screenshot::screen_capture_permission,
             screenshot::start_screenshot,
             screenshot::screenshot_ready,
             screenshot::crop_screenshot,

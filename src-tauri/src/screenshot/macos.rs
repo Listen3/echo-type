@@ -4,10 +4,15 @@ use anyhow::{ensure, Context, Result};
 use tauri::WebviewWindow;
 
 extern "C" {
+    fn echo_screenshot_access(request: bool) -> bool;
     fn echo_screenshot_disable_animation(window: *mut c_void);
     fn echo_screenshot_position(window: *mut c_void, x: *mut i32, y: *mut i32) -> bool;
     fn echo_screenshot_probe_text(png: *const u8, len: usize) -> *mut c_char;
     fn echo_screenshot_free_text(ptr: *mut c_char);
+}
+
+pub fn screen_capture_access(request: bool) -> bool {
+    unsafe { echo_screenshot_access(request) }
 }
 
 pub fn probe_text_png(png_bytes: &[u8]) -> Option<String> {

@@ -57,6 +57,8 @@ Turn off **Echo Mode** for on-demand translation. The floating bar supports eigh
 - **Local translation (default)** recognizes and redraws text on your device. Only the recognized text goes to your selected translation engine.
 - **Cloud image translation** uploads an image of the selected region to Alibaba Cloud Model Studio or Youdao, depending on your settings. Keep sensitive information outside the selection.
 
+On macOS, use the permission button in the screenshot translation settings to allow EchoType under **Screen & System Audio Recording** (formerly **Screen Recording**). Reopen EchoType if prompted, then take a screenshot.
+
 ## Build from source
 
 Use Node.js 20+, pnpm, Rust stable, and your platform’s [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).

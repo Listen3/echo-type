@@ -166,6 +166,19 @@ pub fn launch(app: AppHandle) {
 }
 
 #[tauri::command]
+pub fn screen_capture_permission(request: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::screen_capture_access(request)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = request;
+        true
+    }
+}
+
+#[tauri::command]
 pub async fn start_screenshot(app: AppHandle) -> Result<(), String> {
     open(&app).await.map_err(|error| error.to_string())
 }
@@ -179,6 +192,14 @@ async fn open(app: &AppHandle) -> Result<()> {
     let shot = &state.screenshot;
     let mut lifecycle = shot.lifecycle.lock().await;
     if shot.session().is_ok() {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    if !macos::screen_capture_access(false) {
+        // Permission dialogs change focus. Wait for a new capture gesture after granting.
+        app.run_on_main_thread(|| {
+            macos::screen_capture_access(true);
+        })?;
         return Ok(());
     }
     if let Some(timer) = lifecycle.take() {
