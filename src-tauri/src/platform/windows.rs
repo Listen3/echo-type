@@ -1,12 +1,14 @@
 use anyhow::{anyhow, Context, Result};
 use arboard::Clipboard;
 use std::cell::RefCell;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
+use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::{
@@ -54,6 +56,8 @@ const IA2_EVENT_TEXT_UPDATED: u32 = 0x010D;
 static SIGNAL_TX: OnceLock<Sender<InputSignal>> = OnceLock::new();
 static CTRL_EPOCH: OnceLock<Instant> = OnceLock::new();
 static INPUT_GENERATION: AtomicU64 = AtomicU64::new(0);
+static FOCUS_GENERATION: AtomicU64 = AtomicU64::new(0);
+static ACCEPT_ENTER_MODS: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     static CTRL_TAP: RefCell<CtrlTap> = RefCell::default();
@@ -130,6 +134,85 @@ impl WindowsBridge {
             overlay_host: NativeOverlayHost::new(),
         }
     }
+
+    fn read_clipboard_input(&self, select_all: bool) -> Result<Option<FocusedInputContext>> {
+        let _guard = self
+            .clipboard_lock
+            .lock()
+            .map_err(|_| anyhow!("Clipboard lock poisoned"))?;
+
+        let target = focus_id(true);
+        let generation = INPUT_GENERATION.load(Ordering::Relaxed);
+        let current = || target != 0 && focus_id(true) == target
+            && generation == INPUT_GENERATION.load(Ordering::Relaxed);
+        let (fg_pid, app_id) = unsafe { foreground_process_info() };
+        let focused = self.get_focused_context()
+            .map_err(|_| anyhow!("无法确认输入框，请选中文字后使用划词翻译"))?;
+        if focused.as_ref().is_some_and(|c| c.is_password) {
+            return Ok(None);
+        }
+        let fallback_rect = focused
+            .and_then(|c| c.input_rect)
+            .or_else(|| unsafe { foreground_window_rect() });
+
+        let mut clipboard = Clipboard::new().context("Failed to open clipboard")?;
+        let previous_text = clipboard.get_text().ok();
+        let before = unsafe { GetClipboardSequenceNumber() };
+        thread::sleep(Duration::from_millis(30));
+        if !current() || unsafe { GetClipboardSequenceNumber() != before
+            || !release_modifiers_and_send_combo(VIRTUAL_KEY(0x43), select_all) } {
+            return Ok(None);
+        }
+        let Some(text) = Self::read_copy(&mut clipboard, previous_text, before, fg_pid, current) else {
+            return Ok(None);
+        };
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(FocusedInputContext {
+            app_id,
+            focus_id: target,
+            text,
+            placeholder_hint: None,
+            input_rect: fallback_rect,
+            is_password: false,
+            is_editable: true,
+            capability: ReadCapability::FullText,
+        }))
+    }
+
+    fn read_copy(
+        clipboard: &mut Clipboard,
+        previous: Option<String>,
+        before: u32,
+        pid: u32,
+        current: impl Fn() -> bool,
+    ) -> Option<String> {
+        for _ in 0..19 {
+            if !current() {
+                return None;
+            }
+            let copied = unsafe { GetClipboardSequenceNumber() };
+            if copied == before {
+                thread::sleep(Duration::from_millis(12));
+                continue;
+            }
+            if !unsafe { clipboard_belongs_to(pid) } {
+                return None;
+            }
+            let text = clipboard.get_text().ok();
+            if unsafe { GetClipboardSequenceNumber() } != copied {
+                return None;
+            }
+            // Cancellation invalidates the result, but our copy still needs cleanup.
+            if let Some(prev) = previous {
+                let _ = clipboard.set_text(prev);
+            }
+            return if current() { text } else { None };
+        }
+        None
+    }
 }
 
 unsafe fn inspect_uia_element(
@@ -159,6 +242,7 @@ unsafe fn inspect_uia_element(
         return (
             FocusedInputContext {
                 app_id,
+                focus_id: 0,
                 text: String::new(),
                 placeholder_hint: None,
                 input_rect: rect,
@@ -270,6 +354,7 @@ unsafe fn inspect_uia_element(
     (
         FocusedInputContext {
             app_id,
+            focus_id: 0,
             text,
             placeholder_hint: matched_hint,
             input_rect: rect,
@@ -342,6 +427,7 @@ unsafe fn query_selection_uia(uia: &IUIAutomation) -> Result<Option<FocusedInput
     if is_password {
         return Ok(Some(FocusedInputContext {
             app_id,
+            focus_id: 0,
             text: String::new(),
             placeholder_hint: None,
             input_rect: None,
@@ -383,6 +469,7 @@ unsafe fn query_selection_uia(uia: &IUIAutomation) -> Result<Option<FocusedInput
             if !collected.trim().is_empty() {
                 return Ok(Some(FocusedInputContext {
                     app_id,
+                    focus_id: 0,
                     text: collected,
                     placeholder_hint: None,
                     input_rect: cursor_rect.or(elem_rect),
@@ -393,6 +480,7 @@ unsafe fn query_selection_uia(uia: &IUIAutomation) -> Result<Option<FocusedInput
             }
             return Ok(Some(FocusedInputContext {
                 app_id,
+                focus_id: 0,
                 text: String::new(),
                 placeholder_hint: None,
                 input_rect: None,
@@ -477,10 +565,6 @@ unsafe fn foreground_process_info() -> (u32, String) {
     (pid, process_name_from_pid(pid).unwrap_or_default())
 }
 
-unsafe fn foreground_process_name() -> String {
-    foreground_process_info().1
-}
-
 pub(crate) unsafe fn foreground_window_rect() -> Option<ScreenRect> {
     let hwnd = GetForegroundWindow();
     if hwnd.0.is_null() {
@@ -513,6 +597,9 @@ unsafe extern "system" fn win_event_proc(
             && super::windows_overlay::is_overlay_menu_suppressing_focus()
         {
             return;
+        }
+        if matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_FOCUS) {
+            FOCUS_GENERATION.fetch_add(1, Ordering::Relaxed);
         }
         if event == EVENT_SYSTEM_FOREGROUND {
             INPUT_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -561,6 +648,29 @@ unsafe fn other_modifiers_down_for_alt() -> bool {
         .any(|key| key_is_down(key))
 }
 
+fn accept_enter_mask(key: &str) -> u32 {
+    key.parse::<Shortcut>().ok()
+        .filter(|s| s.key == Code::Enter)
+        .map_or(0, |s| s.mods.bits())
+}
+
+pub(crate) fn set_accept_shortcut(key: &str) {
+    ACCEPT_ENTER_MODS.store(accept_enter_mask(key), Ordering::Relaxed);
+}
+
+unsafe fn accept_enter_pressed() -> bool {
+    let registered = ACCEPT_ENTER_MODS.load(Ordering::Relaxed);
+    if registered == 0 {
+        return false;
+    }
+    let mut held = Modifiers::empty();
+    held.set(Modifiers::CONTROL, key_is_down(VK_CONTROL));
+    held.set(Modifiers::ALT, key_is_down(VK_MENU));
+    held.set(Modifiers::SHIFT, key_is_down(VK_SHIFT));
+    held.set(Modifiers::SUPER, key_is_down(VK_LWIN) || key_is_down(VK_RWIN));
+    held.bits() == registered
+}
+
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let msg = wparam.0 as u32;
@@ -603,6 +713,9 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     if let Some(tx) = SIGNAL_TX.get() {
                         let signal = match vk {
                             VK_ESCAPE => Some(InputSignal::EscapePressed),
+                            // Tauri handles the registered combination. Treating it
+                            // as plain Enter would also start the send/dismiss timer.
+                            VK_RETURN if accept_enter_pressed() => None,
                             VK_RETURN => Some(InputSignal::EnterPressed),
                             VK_BACK | VK_DELETE => Some(InputSignal::DeleteActivity),
                             VIRTUAL_KEY(0x58) | VIRTUAL_KEY(0x5A) if ctrl_held != 0 => {
@@ -671,26 +784,30 @@ fn make_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
     }
 }
 
-unsafe fn release_modifiers_and_send_combo(vk_key: VIRTUAL_KEY) {
-    let inputs = [
+unsafe fn release_modifiers_and_send_combo(vk_key: VIRTUAL_KEY, select_all: bool) -> bool {
+    let mut inputs = vec![
         // Release Alt/Shift/Ctrl first in case user pressed Alt+Enter or Alt+T
         make_key_input(VK_MENU, true),
         make_key_input(VK_LMENU, true),
         make_key_input(VK_RMENU, true),
         make_key_input(VK_SHIFT, true),
         make_key_input(VK_CONTROL, true),
-        // Ctrl + A
-        make_key_input(VK_CONTROL, false),
-        make_key_input(VIRTUAL_KEY(0x41), false), // 'A'
-        make_key_input(VIRTUAL_KEY(0x41), true),
-        make_key_input(VK_CONTROL, true),
-        // Ctrl + vk_key ('C' or 'V')
+    ];
+    if select_all {
+        inputs.extend([
+            make_key_input(VK_CONTROL, false),
+            make_key_input(VIRTUAL_KEY(0x41), false),
+            make_key_input(VIRTUAL_KEY(0x41), true),
+            make_key_input(VK_CONTROL, true),
+        ]);
+    }
+    inputs.extend([
         make_key_input(VK_CONTROL, false),
         make_key_input(vk_key, false),
         make_key_input(vk_key, true),
         make_key_input(VK_CONTROL, true),
-    ];
-    SendInput(&inputs, size_of::<INPUT>() as i32);
+    ]);
+    SendInput(&inputs, size_of::<INPUT>() as i32) == inputs.len() as u32
 }
 
 unsafe fn send_selection_copy() -> bool {
@@ -717,16 +834,56 @@ unsafe fn selection_focus() -> (HWND, HWND) {
     (foreground, info.hwndFocus)
 }
 
+// Browser fields can share a native window. A focus event also invalidates the
+// old target, even if the next field contains exactly the same text.
+fn focus_id(clipboard: bool) -> u64 {
+    let (window, control) = unsafe { selection_focus() };
+    if window.0.is_null() {
+        return 0;
+    }
+    let mut id = DefaultHasher::new();
+    (window.0, control.0, FOCUS_GENERATION.load(Ordering::Relaxed), clipboard).hash(&mut id);
+    id.finish()
+}
+
+fn matches_replacement(ctx: &FocusedInputContext, app: &str, target: u64, source: &str) -> bool {
+    target != 0
+        && ctx.focus_id == target
+        && !app.is_empty()
+        && ctx.app_id == app
+        && ctx.is_editable
+        && !ctx.is_password
+        && ctx.capability == ReadCapability::FullText
+        && !source.is_empty()
+        && ctx.text == source
+}
+
+unsafe fn clipboard_belongs_to(pid: u32) -> bool {
+    let Ok(owner) = GetClipboardOwner() else {
+        return false;
+    };
+    let mut owner_pid = 0;
+    GetWindowThreadProcessId(owner, Some(&mut owner_pid));
+    pid != 0 && (owner_pid == pid
+        || (pid == std::process::id() && process_name_from_pid(owner_pid)
+            .as_deref().is_some_and(|name| name.eq_ignore_ascii_case("msedgewebview2.exe"))))
+}
+
 impl PlatformBridge for WindowsBridge {
     fn get_focused_context(&self) -> Result<Option<FocusedInputContext>> {
         let _guard = self.uia_lock.lock().map_err(|_| anyhow!("UIA lock poisoned"))?;
+        let target = focus_id(false);
         let (reply_tx, reply_rx) = std_mpsc::channel();
         self.uia_tx
             .try_send((UiaQueryKind::Focused, reply_tx))
             .map_err(|_| anyhow!("UIA worker busy or unavailable"))?;
-        reply_rx
+        let mut focused = reply_rx
             .recv_timeout(Duration::from_millis(350))
-            .map_err(|_| anyhow!("UIA query timed out"))?
+            .map_err(|_| anyhow!("UIA query timed out"))??;
+        if let Some(ctx) = &mut focused {
+            ctx.focus_id = target;
+        }
+        Ok(focused)
     }
 
     fn start_watcher(&self, tx: Sender<InputSignal>) -> Result<()> {
@@ -834,7 +991,27 @@ impl PlatformBridge for WindowsBridge {
         self.overlay_host.start(action_tx)
     }
 
-    fn replace_text(&self, translated: &str) -> Result<()> {
+    fn replace_text_checked(&self, translated: &str, source: &str, app_id: &str, target: u64) -> Result<()> {
+        const CHANGED: &str = "输入框或原文已变化，已停止替换";
+        let generation = INPUT_GENERATION.load(Ordering::Relaxed);
+        let fallback = target == focus_id(true);
+        let current = || {
+            target != 0 && focus_id(fallback) == target
+                && INPUT_GENERATION.load(Ordering::Relaxed) == generation
+        };
+        anyhow::ensure!(current(), CHANGED);
+
+        // A clipboard capture already selected the original. Recheck only that
+        // selection; never select all again after the user may have edited it.
+        let live = if fallback {
+            self.read_clipboard_input(false)?
+        } else {
+            self.get_focused_context()?
+        };
+        anyhow::ensure!(
+            live.as_ref().is_some_and(|ctx| matches_replacement(ctx, app_id, target, source)),
+            CHANGED
+        );
         let _guard = self
             .clipboard_lock
             .lock()
@@ -842,69 +1019,30 @@ impl PlatformBridge for WindowsBridge {
 
         let mut clipboard = Clipboard::new().context("Failed to open clipboard")?;
         let previous_text = clipboard.get_text().ok();
-
+        anyhow::ensure!(current(), CHANGED);
         clipboard
             .set_text(translated.to_string())
             .context("Failed to write translation to clipboard")?;
 
-        thread::sleep(Duration::from_millis(35));
-        unsafe {
-            release_modifiers_and_send_combo(VIRTUAL_KEY(0x56)); // 'V'
+        let written = unsafe { GetClipboardSequenceNumber() };
+        let sent = current() && unsafe {
+            GetClipboardSequenceNumber() == written
+                && release_modifiers_and_send_combo(VIRTUAL_KEY(0x56), !fallback)
+        };
+        if sent {
+            thread::sleep(Duration::from_millis(160));
         }
-        thread::sleep(Duration::from_millis(160));
-
-        if let Some(prev) = previous_text {
-            let _ = clipboard.set_text(prev);
+        if unsafe { GetClipboardSequenceNumber() } == written {
+            if let Some(prev) = previous_text {
+                let _ = clipboard.set_text(prev);
+            }
         }
+        anyhow::ensure!(sent, "焦点或剪贴板已改变，或当前应用未接受粘贴");
         Ok(())
     }
 
     fn capture_via_clipboard(&self) -> Result<Option<FocusedInputContext>> {
-        let _guard = self
-            .clipboard_lock
-            .lock()
-            .map_err(|_| anyhow!("Clipboard lock poisoned"))?;
-
-        let app_id = unsafe { foreground_process_name() };
-        let fallback_rect = self
-            .get_focused_context()
-            .ok()
-            .flatten()
-            .and_then(|c| c.input_rect)
-            .or_else(|| unsafe { foreground_window_rect() });
-
-        let mut clipboard = Clipboard::new().context("Failed to open clipboard")?;
-        let previous_text = clipboard.get_text().ok();
-        let sentinel = "__ECHOTYPE_EMPTY__";
-        let _ = clipboard.set_text(sentinel.to_string());
-
-        thread::sleep(Duration::from_millis(30));
-        unsafe {
-            release_modifiers_and_send_combo(VIRTUAL_KEY(0x43)); // 'C'
-        }
-        thread::sleep(Duration::from_millis(110));
-
-        let captured = clipboard.get_text().ok();
-        if let Some(prev) = previous_text {
-            let _ = clipboard.set_text(prev);
-        }
-
-        let Some(text) = captured else {
-            return Ok(None);
-        };
-        if text == sentinel || text.trim().is_empty() {
-            return Ok(None);
-        }
-
-        Ok(Some(FocusedInputContext {
-            app_id,
-            text,
-            placeholder_hint: None,
-            input_rect: fallback_rect,
-            is_password: false,
-            is_editable: true,
-            capability: ReadCapability::FullText,
-        }))
+        self.read_clipboard_input(true)
     }
 
     fn capture_selected_text(&self) -> Result<Option<FocusedInputContext>> {
@@ -964,39 +1102,7 @@ impl PlatformBridge for WindowsBridge {
             return Ok(None);
         }
 
-        let mut captured = None;
-        for _ in 0..18 {
-            thread::sleep(Duration::from_millis(12));
-            if !current() {
-                return Ok(None);
-            }
-            let sequence = unsafe { GetClipboardSequenceNumber() };
-            if sequence == seq_before {
-                continue;
-            }
-            let Ok(owner) = (unsafe { GetClipboardOwner() }) else {
-                return Ok(None);
-            };
-            let mut owner_pid = 0;
-            unsafe { GetWindowThreadProcessId(owner, Some(&mut owner_pid)) };
-            let own_webview_copy = fg_pid == std::process::id()
-                && unsafe { process_name_from_pid(owner_pid) }
-                    .as_deref()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("msedgewebview2.exe"));
-            if owner_pid != fg_pid && !own_webview_copy {
-                return Ok(None);
-            }
-            captured = clipboard.get_text().ok();
-            if !current() || unsafe { GetClipboardSequenceNumber() } != sequence {
-                return Ok(None);
-            }
-            if let Some(prev) = previous_text {
-                let _ = clipboard.set_text(prev);
-            }
-            break;
-        }
-
-        let Some(raw) = captured else {
+        let Some(raw) = Self::read_copy(&mut clipboard, previous_text, seq_before, fg_pid, current) else {
             return Ok(None);
         };
         let clean = sanitize_uia_text(&raw);
@@ -1006,6 +1112,7 @@ impl PlatformBridge for WindowsBridge {
 
         Ok(Some(FocusedInputContext {
             app_id: fg_name,
+            focus_id: 0,
             text: clean,
             placeholder_hint: None,
             input_rect: cursor_rect,
@@ -1216,6 +1323,45 @@ pub fn compute_overlay_geometry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_bound_enter_combinations_suppress_the_plain_enter_signal() {
+        assert_eq!(accept_enter_mask("Alt+Enter"), Modifiers::ALT.bits());
+        assert_eq!(accept_enter_mask("Ctrl+Shift+Enter"), (Modifiers::CONTROL | Modifiers::SHIFT).bits());
+        assert_eq!(accept_enter_mask("Ctrl+T"), 0);
+        assert_eq!(accept_enter_mask(""), 0);
+    }
+
+    #[test]
+    fn replacement_requires_the_same_editable_field_and_entire_original() {
+        let mut ctx = FocusedInputContext {
+            app_id: "editor.exe".into(),
+            focus_id: 11,
+            text: "  开会\r\n十点 ".into(),
+            placeholder_hint: None,
+            input_rect: None,
+            is_password: false,
+            is_editable: true,
+            capability: ReadCapability::FullText,
+        };
+        let source = ctx.text.clone();
+        let matches = |live: &FocusedInputContext| matches_replacement(live, "editor.exe", 11, &source);
+        assert!(matches(&ctx));
+        assert!(!matches_replacement(&ctx, "editor.exe", 11, source.trim()));
+        assert!(!matches_replacement(&ctx, "editor.exe", 12, &source));
+        assert!(!matches_replacement(&ctx, "other.exe", 11, &source));
+        ctx.is_password = true;
+        assert!(!matches(&ctx));
+        ctx.is_password = false;
+        ctx.is_editable = false;
+        assert!(!matches(&ctx));
+        ctx.is_editable = true;
+        ctx.capability = ReadCapability::Unsupported;
+        assert!(!matches(&ctx));
+        ctx.capability = ReadCapability::FullText;
+        ctx.text.push_str("改到下午");
+        assert!(!matches(&ctx));
+    }
 
     #[test]
     fn missed_keyup_does_not_block_the_next_ctrl_tap() {

@@ -259,12 +259,10 @@ static NSString *clipboard_edit(pid_t pid, id focus, NSString *translation, bool
     NSArray *saved = snapshot(board);
     if (!saved || original != board.changeCount) return nil;
     if (select_all) {
-        if (!still_focused(pid, focus) || !post_command(pid, kVK_ANSI_A)) return nil;
+        if (!selection_is_current(pid, focus, generation) || !post_command(pid, kVK_ANSI_A)) return nil;
         [NSThread sleepForTimeInterval:0.055];
-        if (original != board.changeCount || !still_focused(pid, focus)) return nil;
-    } else if (!selection_is_current(pid, focus, generation) || board.changeCount != original) {
-        return nil;
     }
+    if (!selection_is_current(pid, focus, generation) || board.changeCount != original) return nil;
 
     NSInteger restore_if_count = original;
     NSString *result = nil;
@@ -276,31 +274,28 @@ static NSString *clipboard_edit(pid_t pid, id focus, NSString *translation, bool
         [temporary setString:@"" forType:@"org.nspasteboard.ConcealedType"];
         bool written = [board writeObjects:@[temporary]];
         restore_if_count = board.changeCount;
-        if (written && still_focused(pid, focus) && post_command(pid, kVK_ANSI_V)) {
+        if (written && selection_is_current(pid, focus, generation) && post_command(pid, kVK_ANSI_V)) {
             // Let the target dispatch the paste command before restoring the data.
             [NSThread sleepForTimeInterval:0.30];
             result = translation;
         }
     } else if (post_command(pid, kVK_ANSI_C)) {
         for (unsigned attempt = 0; attempt < 35; ++attempt) {
-            [NSThread sleepForTimeInterval:0.012];
-            if (select_all ? !still_focused(pid, focus) : !selection_is_current(pid, focus, generation)) break;
+            if (attempt) [NSThread sleepForTimeInterval:0.012];
+            if (!selection_is_current(pid, focus, generation)) break;
             NSInteger current = board.changeCount;
             if (current == original) continue;
             NSString *copied = [board stringForType:NSPasteboardTypeString];
-            if (board.changeCount == current
-                && (select_all ? still_focused(pid, focus) : selection_is_current(pid, focus, generation))) {
+            if (board.changeCount == current) {
                 restore_if_count = current;
-                result = copied;
+                if (selection_is_current(pid, focus, generation)) result = copied;
             }
             break;
         }
     }
 
     // A clipboard write during the transaction belongs to the user.
-    if (restore_if_count != original
-        && (select_all || selection_is_current(pid, focus, generation))
-        && board.changeCount == restore_if_count) {
+    if (restore_if_count != original && board.changeCount == restore_if_count) {
         [board clearContents];
         if (saved.count) [board writeObjects:saved];
     }
@@ -318,6 +313,10 @@ bool echo_system_dark(void) {
     }
 }
 
+static uint64_t focus_id(pid_t pid, id focus) {
+    return focus ? ((uint64_t)(uint32_t)pid << 32) | (uint32_t)[focus hash] : 0;
+}
+
 bool echo_read_input(EchoInput *out, bool copy) {
     @autoreleasepool {
         if (!AXIsProcessTrusted()) return false;
@@ -325,9 +324,11 @@ bool echo_read_input(EchoInput *out, bool copy) {
         pid_t pid = app.processIdentifier;
         if (pid <= 0) return false;
         id focus = focused_element(pid);
+        if (copy && !focus) return false;
         NSArray *chain = ancestors(focus);
         out->secure = secure_chain(chain);
         id editor = out->secure ? nil : editable_node(chain);
+        out->focus_id = focus_id(pid, focus);
         NSString *app_id = app.bundleIdentifier ?: app.localizedName ?: @"";
         if (pid == getpid()) app_id = NSBundle.mainBundle.bundleIdentifier ?: @"echotype";
         AXUIElementRef anchor = ax_element(editor ?: focus);
@@ -343,7 +344,10 @@ bool echo_read_input(EchoInput *out, bool copy) {
         NSString *placeholder = nil;
         if (!out->secure && !IsSecureEventInputEnabled()) {
             if (copy) {
-                if (can_use_clipboard(focus, editor)) text = clipboard_edit(pid, focus, nil, true, 0);
+                if (can_use_clipboard(focus, editor)) {
+                    uint64_t generation = atomic_load_explicit(&input_generation, memory_order_relaxed);
+                    text = clipboard_edit(pid, focus, nil, true, generation);
+                }
                 if (!text.length) return false;
             } else {
                 text = editor_text(ax_element(editor));
@@ -461,15 +465,19 @@ void echo_free_input(EchoInput *input) {
 }
 
 bool echo_replace_input(const uint8_t *text, size_t length,
-                        const uint8_t *expected, size_t expected_length, const char *expected_app) {
+                        const uint8_t *expected, size_t expected_length, const char *expected_app,
+                        uint64_t expected_focus) {
     @autoreleasepool {
+        uint64_t generation = atomic_load_explicit(&input_generation, memory_order_relaxed);
         if (!AXIsProcessTrusted() || IsSecureEventInputEnabled()) return false;
         NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
         pid_t pid = app.processIdentifier;
         if (pid <= 0) return false;
         NSString *appID = app.bundleIdentifier ?: app.localizedName;
-        if (expected_app && ![appID isEqualToString:[NSString stringWithUTF8String:expected_app]]) return false;
+        if (pid == getpid()) appID = NSBundle.mainBundle.bundleIdentifier ?: @"echotype";
+        if (![appID isEqualToString:[NSString stringWithUTF8String:expected_app]]) return false;
         id focus = focused_element(pid);
+        if (!expected_focus || expected_focus != focus_id(pid, focus)) return false;
         NSArray *chain = ancestors(focus);
         if (secure_chain(chain)) return false;
         id editor = editable_node(chain);
@@ -478,20 +486,22 @@ bool echo_replace_input(const uint8_t *text, size_t length,
             encoding:NSUTF8StringEncoding];
         if (!translation || !still_focused(pid, focus)) return false;
         NSString *value = editor_text(element);
-        NSString *original = expected ? [[NSString alloc] initWithBytes:expected
-            length:expected_length encoding:NSUTF8StringEncoding] : nil;
-        if (original && value && ![clean_text(value) isEqualToString:original]) return false;
-        if (element && (!original || value) && settable(element, kAXValueAttribute)
-            && still_focused(pid, focus) && AXUIElementSetAttributeValue(element, kAXValueAttribute,
+        NSString *original = [[NSString alloc] initWithBytes:expected
+            length:expected_length encoding:NSUTF8StringEncoding];
+        if (!original.length || (value && ![clean_text(value) isEqualToString:original])) return false;
+        if (element && value && settable(element, kAXValueAttribute)
+            && selection_is_current(pid, focus, generation) && AXUIElementSetAttributeValue(element, kAXValueAttribute,
                 (__bridge CFStringRef)translation) == kAXErrorSuccess) {
             return true;
         }
         if (!can_use_clipboard(focus, editor)) return false;
-        if (original && !value) {
-            NSString *copied = clipboard_edit(pid, focus, nil, true, 0);
+        if (!value) {
+            // The manual capture already selected the source. Do not select
+            // newly typed text while checking that the selection still matches.
+            NSString *copied = clipboard_edit(pid, focus, nil, false, generation);
             if (![clean_text(copied) isEqualToString:original]) return false;
         }
-        return clipboard_edit(pid, focus, translation, true, 0) != nil;
+        return clipboard_edit(pid, focus, translation, value != nil, generation) != nil;
     }
 }
 

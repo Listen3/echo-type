@@ -15,6 +15,7 @@ typedef struct {
     EchoRect rect;
     bool secure;
     bool editable;
+    uint64_t focus_id;
 } EchoInput;
 
 enum EchoSignal {
@@ -47,7 +48,8 @@ int32_t echo_has_selection(void);
 bool echo_copy_clipboard(const uint8_t *text, size_t length);
 void echo_free_input(EchoInput *input);
 bool echo_replace_input(const uint8_t *text, size_t length,
-                        const uint8_t *expected, size_t expected_length, const char *expected_app);
+                        const uint8_t *expected, size_t expected_length, const char *expected_app,
+                        uint64_t expected_focus);
 void echo_overlay_start(EchoActionCallback callback);
 void echo_overlay_render(const EchoOverlay *overlay);
 void echo_overlay_hide(bool fade);

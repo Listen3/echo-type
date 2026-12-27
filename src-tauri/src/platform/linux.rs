@@ -27,7 +27,7 @@ impl PlatformBridge for LinuxBridge {
         Ok(())
     }
 
-    fn replace_text(&self, _translated: &str) -> Result<()> {
+    fn replace_text_checked(&self, _: &str, _: &str, _: &str, _: u64) -> Result<()> {
         Err(anyhow!("Linux replace_text planned for Phase 4"))
     }
 

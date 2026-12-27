@@ -475,6 +475,7 @@ mod tests {
     fn sample_ctx(app_id: &str, text: &str, is_password: bool) -> FocusedInputContext {
         FocusedInputContext {
             app_id: app_id.to_string(),
+            focus_id: 1,
             text: text.to_string(),
             placeholder_hint: None,
             input_rect: None,

@@ -1,8 +1,17 @@
-import { lineUnits, wrapLines } from "./wrap";
+import { lineUnits, wrapLines } from "./wrap.ts";
 
 export interface Rect { x: number; y: number; width: number; height: number }
 export interface Glyph { text: string; rect: Rect }
-export interface TextLine { text: string; rect: Rect; words: Rect[]; glyphs: Glyph[]; startsList?: boolean; icon?: Rect }
+export interface TextLine {
+  text: string;
+  rect: Rect;
+  words: Rect[];
+  glyphs: Glyph[];
+  startsList?: boolean;
+  icon?: Rect;
+  separatorBefore?: boolean;
+  nearRightEdge?: boolean;
+}
 export interface TextBlock extends TextLine { lines?: TextLine[] }
 type RGB = [number, number, number];
 
@@ -80,6 +89,7 @@ function styleFor(image: ImageData, block: TextBlock) {
   let ink: RGB = background[0] + background[1] + background[2] > 382 ? [20, 20, 20] : [245, 245, 245];
   const histogram = new Map<number, { count: number; color: RGB }>();
   let inkPixels = 0;
+  let faint = 12;
   let strokes = 0;
   let sampled = 0;
   for (const box of block.words) {
@@ -88,7 +98,14 @@ function styleFor(image: ImageData, block: TextBlock) {
       for (let x = box.x; x < box.x + box.width; x++) {
         const color = pixel(image, x, y);
         sampled++;
-        if (difference(color, background) < 45) {
+        const contrast = difference(color, background);
+        if (contrast < 45) {
+          // Keep a faint stroke sample for muted labels. It must not change
+          // the stroke density or color histogram of ordinary text.
+          if (!inkPixels && contrast > faint) {
+            faint = contrast;
+            ink = color;
+          }
           inStroke = false;
           continue;
         }
@@ -133,6 +150,21 @@ function mix(from: RGB, to: RGB, fraction: number): RGB {
   return from.map((value, i) => value + (to[i] - value) * fraction) as RGB;
 }
 
+// Lift weak contrast for painting only. Keep the sampled ink for erasure.
+function labelInk({ background, ink }: ReturnType<typeof styleFor>): RGB {
+  const luma = ([r, g, b]: RGB) => (r + 2 * g + b) / 4;
+  const bg = luma(background);
+  const light = bg < 128;
+  const minimum = light ? 110 : Math.min(bg, 138);
+  // Keep saturated links and normal text. Blend toward white or black so
+  // muted colored labels never overshoot an individual RGB channel.
+  if (difference(ink, background) >= minimum) return ink;
+  const end = light ? 255 : 0;
+  const target = light ? bg + minimum : bg - minimum;
+  const fg = luma(ink);
+  return mix(ink, [end, end, end], (target - fg) / (end - fg));
+}
+
 function matchesInk(color: RGB, fill: RGB, ink: RGB, delta: number) {
   const opacity = Math.min(1, delta / Math.max(1, difference(ink, fill)));
   return difference(color, mix(fill, ink, opacity)) <= 29;
@@ -162,6 +194,8 @@ function includeUnderline(source: ImageData, box: Rect): Rect {
   return box;
 }
 
+const maxRepairRadius = 5;
+
 function restoreBackground(source: ImageData, context: CanvasRenderingContext2D, box: Rect, glyphs: Glyph[],
   { background, ink }: ReturnType<typeof styleFor>) {
   // In tight paragraphs padded samples can fall on neighboring text. A clean
@@ -175,7 +209,7 @@ function restoreBackground(source: ImageData, context: CanvasRenderingContext2D,
     context.fillRect(box.x, box.y, box.width, box.height);
     return;
   }
-  const radius = Math.min(5, Math.max(3, Math.ceil(box.height / 6)));
+  const radius = Math.min(maxRepairRadius, Math.max(3, Math.ceil(box.height / 6)));
   const padding = radius + 2;
   const left = Math.max(0, box.x - padding);
   const top = Math.max(0, box.y - padding);
@@ -518,7 +552,8 @@ export function createTranslationRenderer(original: HTMLCanvasElement, blocks: T
   const source = context.getImageData(0, 0, original.width, original.height);
   const overflow: string[] = [];
   const menus = menuRows(blocks);
-  const obstacles = blocks.flatMap(b => b.icon ? [b.rect, b.icon] : [b.rect]);
+  const icons = blocks.flatMap(b => b.lines ?? [b]).flatMap(line => line.icon ? [line.icon] : []);
+  const obstacles = [...blocks.map(b => b.rect), ...icons];
   const layouts = new Map<number, NonNullable<ReturnType<typeof prepare>>>();
 
   function prepare(index: number, replacement: string) {
@@ -567,6 +602,8 @@ export function createTranslationRenderer(original: HTMLCanvasElement, blocks: T
     if (canExpand) {
       const margin = Math.ceil(font.inkHeight * 0.65);
       const last = widths.length - 1;
+      const firstX = origin ?? originalLines[0].rect.x;
+      const lastX = origin ?? originalLines[last].rect.x;
       const extra = block.lines && targetWidth > width * originalLines.length ? font.inkHeight : 0;
       let start = Math.max(0, top - margin), end = Math.min(source.height, bottom + margin + extra);
       if (menu) {
@@ -574,12 +611,17 @@ export function createTranslationRenderer(original: HTMLCanvasElement, blocks: T
         end = Math.min(end, Math.floor(font.center + menu.pitch / 2) - 1);
       }
       for (const rect of obstacles) {
-        if (rect.y + rect.height <= y) start = Math.max(start, Math.ceil((rect.y + rect.height + y) / 2) + 2);
-        if (rect.y >= y + height) end = Math.min(end, Math.floor((rect.y + y + height) / 2) - 2);
+        // Allow the first and last row to expand independently of other columns.
+        if (rect.y + rect.height <= y && rect.x < firstX + widths[0] && rect.x + rect.width > firstX) {
+          start = Math.max(start, Math.ceil((rect.y + rect.height + y) / 2) + 2);
+        }
+        if (rect.y >= y + height && rect.x < lastX + widths[last] && rect.x + rect.width > lastX) {
+          end = Math.min(end, Math.floor((rect.y + y + height) / 2) - 2);
+        }
       }
-      while (top > start && isBlank(source, styles[0].background, origin ?? originalLines[0].rect.x, top - 1, widths[0], 1)) top--;
+      while (top > start && isBlank(source, styles[0].background, firstX, top - 1, widths[0], 1)) top--;
       bottom = Math.max(bottom, repairs[last].y + repairs[last].height);
-      while (bottom < end && isBlank(source, styles[last].background, origin ?? originalLines[last].rect.x, bottom, widths[last], 1)) bottom++;
+      while (bottom < end && isBlank(source, styles[last].background, lastX, bottom, widths[last], 1)) bottom++;
     } else if (isolated) {
       const background = styles[0].background;
       while (top > 0 && isBlank(source, background, x, top - 1, widths[0], 1)) top--;
@@ -609,8 +651,16 @@ export function createTranslationRenderer(original: HTMLCanvasElement, blocks: T
       return null;
     }
     originalLines.forEach((line, i) => restoreBackground(source, context, repairs[i], line.glyphs, styles[i]));
+    // A dim icon against a gradient can look like a fringe of the adjacent
+    // glyph. Restore only icons within reach of this repair, once per block.
+    for (const icon of icons) {
+      if (repairs.some(r => r.x < icon.x + icon.width + maxRepairRadius && icon.x < r.x + r.width + maxRepairRadius &&
+          r.y < icon.y + icon.height + maxRepairRadius && icon.y < r.y + r.height + maxRepairRadius)) {
+        context.putImageData(source, 0, 0, icon.x, icon.y, icon.width, icon.height);
+      }
+    }
     const centered = !!pad || (control && layout.lines.length === 1);
-    const ink = median(styles.map((style) => style.ink));
+    const ink = median(styles.map(labelInk));
     if (menu && layout.lines.length === 1) menu.fitted = Math.min(menu.fitted, layout.px);
     const center = isolated || menu ? font.center - (layout.lines.length - 1) * layout.lineHeight / 2 : font.center;
     return { ...layout, ink, y: top, origin, originalLines, widths, center, bottom, centered, originalWidth: width + 2 * pad };

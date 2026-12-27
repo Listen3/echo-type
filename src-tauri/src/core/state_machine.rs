@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::async_runtime::JoinHandle;
@@ -86,7 +86,7 @@ pub struct LiveOverlayStyle {
 
 #[derive(Debug, Clone, Copy)]
 struct ScheduleOpts {
-    force_immediate: bool,
+    immediate_seq: Option<u64>,
     from_key_activity: bool,
     from_delete: bool,
     triggered_at: Instant,
@@ -95,33 +95,35 @@ struct ScheduleOpts {
 impl ScheduleOpts {
     fn normal() -> Self {
         Self {
-            force_immediate: false,
+            immediate_seq: None,
             from_key_activity: false,
             from_delete: false,
             triggered_at: Instant::now(),
         }
     }
 
-    fn immediate() -> Self {
+    fn immediate(seq: u64) -> Self {
         Self {
-            force_immediate: true,
-            from_key_activity: false,
-            from_delete: false,
-            triggered_at: Instant::now(),
+            immediate_seq: Some(seq),
+            ..Self::normal()
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ReadyReplacement {
-    Direct { translation: String, source: String },
-    TruncatedNeedsFull {
-        full_text: String,
-        full_char_count: usize,
-        source_lang: String,
-        target_lang: String,
-        input_rect: Option<ScreenRect>,
-    },
+#[derive(Debug, Clone)]
+struct ReadyReplacement {
+    input: FocusedInputContext,
+    // A truncated preview needs a full translation before it can be applied.
+    translation: Option<String>,
+}
+
+impl ReadyReplacement {
+    fn new(input: &FocusedInputContext, sliced: &SlicedText, translation: &str) -> Self {
+        Self {
+            input: input.clone(),
+            translation: (!sliced.truncated).then(|| translation.to_owned()),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -129,7 +131,6 @@ struct MachineData {
     request_seq: u64,
     in_flight_cancel: Option<CancellationToken>,
     full_replace_cancel: Option<CancellationToken>,
-    full_replace_source_text: Option<String>,
     debounce_task: Option<JoinHandle<()>>,
     debounce_started_at: Option<Instant>,
     key_settle_task: Option<JoinHandle<()>>,
@@ -163,6 +164,65 @@ struct MachineData {
 }
 
 impl MachineData {
+    fn input_changed(&self, ctx: &FocusedInputContext) -> bool {
+        ctx.text != self.last_observed_text || ctx.app_id != self.last_observed_app
+            || self.pending_ctx.as_ref().is_some_and(|prev| prev.focus_id != ctx.focus_id)
+    }
+
+    fn can_accept(&self) -> bool {
+        self.overlay_visible && !self.is_preview_mode && !self.is_selection_mode
+            && !self.is_ime_composing_active(Instant::now())
+            && self.last_payload.as_ref().is_some_and(|p| p.status == OverlayStatus::Ready)
+            && self.current_replacement.as_ref().is_some_and(|rep| !self.input_changed(&rep.input))
+    }
+
+    // Invalidate before yielding. A provider may still return after cancellation.
+    fn invalidate_request(&mut self) {
+        self.request_seq += 1;
+        self.current_replacement = None;
+        if let Some(task) = self.debounce_task.take() {
+            task.abort();
+        }
+        self.debounce_started_at = None;
+        if let Some(token) = self.in_flight_cancel.take() {
+            token.cancel();
+        }
+        if let Some(token) = self.full_replace_cancel.take() {
+            token.cancel();
+        }
+    }
+
+    fn apply_overlay(
+        &mut self,
+        seq: u64,
+        payload: OverlayPayload,
+        replacement: Option<ReadyReplacement>,
+        failed_seq: &AtomicU64,
+    ) -> bool {
+        // Check and commit under the same lock, including failures from slow requests.
+        if self.request_seq != seq {
+            return false;
+        }
+        if payload.status != OverlayStatus::Translating {
+            self.in_flight_cancel = None;
+            self.full_replace_cancel = None;
+        }
+        if payload.status == OverlayStatus::Error {
+            failed_seq.store(seq, Ordering::Release);
+            self.last_translated_text = None;
+        }
+        if let Some(rep) = &replacement {
+            self.last_translated_text = Some(rep.input.text.clone());
+        }
+        self.cancel_empty_dismiss();
+        self.overlay_visible = true;
+        self.last_displayed_translation = (payload.status == OverlayStatus::Ready)
+            .then(|| payload.translated_text.clone());
+        self.current_replacement = replacement;
+        self.last_payload = Some(payload);
+        true
+    }
+
     fn visible_translation_for(&self, next: &OverlayPayload) -> Option<&OverlayPayload> {
         if !self.overlay_visible || self.is_preview_mode {
             return None;
@@ -260,23 +320,7 @@ impl MachineData {
         }
     }
 
-    fn cancel_full_replace_if_text_changed(&mut self, current_text: &str) -> bool {
-        if let Some(ref src) = self.full_replace_source_text {
-            if src != current_text {
-                if let Some(cancel) = self.full_replace_cancel.take() {
-                    cancel.cancel();
-                }
-                self.full_replace_source_text = None;
-                return true;
-            }
-        }
-        false
-    }
-
     fn should_active_watch_dispatch(&self, text: &str, app_id: &str) -> bool {
-        if self.full_replace_cancel.is_some() {
-            return self.full_replace_source_text.as_deref() != Some(text);
-        }
         if self.ime_suppressed
             && text == self.last_observed_text
             && app_id == self.last_observed_app
@@ -297,6 +341,9 @@ pub struct StateMachine {
     bridge: Arc<Box<dyn PlatformBridge>>,
     data: Arc<Mutex<MachineData>>,
     trial_input_active: AtomicBool,
+    // The watcher still detects edits. Repeated observations of the same
+    // failed request are passive until a manual retry or config change.
+    failed_seq: AtomicU64,
 }
 
 impl StateMachine {
@@ -317,6 +364,7 @@ impl StateMachine {
             bridge,
             data: Arc::new(Mutex::new(MachineData::default())),
             trial_input_active: AtomicBool::new(false),
+            failed_seq: AtomicU64::new(u64::MAX),
         })
     }
 
@@ -546,12 +594,7 @@ impl StateMachine {
                     self.trigger_selection_translate().await;
                 }
             }
-            InputSignal::EscapePressed => {
-                let is_vis = self.data.lock().await.overlay_visible;
-                if is_vis {
-                    self.dismiss().await;
-                }
-            }
+            InputSignal::EscapePressed => self.dismiss().await,
             InputSignal::OutsideClick => {
                 if self.data.lock().await.is_selection_mode {
                     self.dismiss().await;
@@ -766,17 +809,14 @@ impl StateMachine {
             }
             InputSignal::ImeComposing => {
                 let mut data = self.data.lock().await;
+                if data.is_selection_mode || data.full_replace_cancel.is_some() {
+                    self.dismiss_overlay(&mut data, false);
+                } else if data.debounce_task.is_some() || data.in_flight_cancel.is_some() {
+                    data.invalidate_request();
+                    data.ime_suppressed = true;
+                }
                 data.ime_composing = true;
                 data.ime_last_event_at = Some(Instant::now());
-                if let Some(handle) = data.debounce_task.take() {
-                    handle.abort();
-                    data.debounce_started_at = None;
-                    data.ime_suppressed = true;
-                }
-                if let Some(cancel) = data.in_flight_cancel.take() {
-                    cancel.cancel();
-                    data.ime_suppressed = true;
-                }
             }
             InputSignal::ImeChanged => {
                 let mut data = self.data.lock().await;
@@ -837,6 +877,10 @@ impl StateMachine {
                 }
                 let now = Instant::now();
                 let mut data = self.data.lock().await;
+                // Enter can confirm an IME candidate or be part of the accept shortcut.
+                if data.is_ime_composing_active(now) || data.full_replace_cancel.is_some() {
+                    return;
+                }
                 data.last_key_activity = Some(now);
                 data.ime_composing = false;
                 data.ime_last_event_at = None;
@@ -875,7 +919,7 @@ impl StateMachine {
             };
 
             let make_opts = || ScheduleOpts {
-                force_immediate: false,
+                immediate_seq: None,
                 from_key_activity,
                 from_delete,
                 triggered_at,
@@ -976,20 +1020,8 @@ impl StateMachine {
             return;
         }
 
-        // Leave the old translation visible, but retire its request and replacement.
-        data.request_seq += 1;
-        if let Some(handle) = data.debounce_task.take() {
-            handle.abort();
-        }
-        data.debounce_started_at = None;
-        if let Some(cancel) = data.in_flight_cancel.take() {
-            cancel.cancel();
-        }
-        if let Some(cancel) = data.full_replace_cancel.take() {
-            cancel.cancel();
-        }
-        data.full_replace_source_text = None;
-        data.current_replacement = None;
+        // Keep the old translation visible but retire its request and replacement.
+        data.invalidate_request();
         data.pending_ctx = None;
 
         let sm = Arc::clone(self);
@@ -1038,7 +1070,8 @@ impl StateMachine {
                     }
                     let should_dispatch = {
                         let d = sm.data.lock().await;
-                        d.should_active_watch_dispatch(&ctx.text, &ctx.app_id)
+                        d.input_changed(&ctx) || (sm.failed_seq.load(Ordering::Acquire) != d.request_seq
+                            && d.should_active_watch_dispatch(&ctx.text, &ctx.app_id))
                     };
                     if should_dispatch {
                         Box::pin(sm.schedule_from_context(ctx, ScheduleOpts::normal())).await;
@@ -1054,12 +1087,15 @@ impl StateMachine {
         opts: ScheduleOpts,
     ) {
         let config = self.config_store.get();
+        let force_immediate = opts.immediate_seq.is_some();
 
         // Check cooldown, baseline hint, unchanged text, filters, and IME composition state
-        let (text_shrunk, resumed_input) = {
+        let (text_shrunk, resumed_input, revision) = {
             let now = Instant::now();
             let mut data = self.data.lock().await;
-            if data.is_selection_mode && !opts.force_immediate {
+            // Esc, a new selection or another request can supersede a slow focus read.
+            if opts.immediate_seq.is_some_and(|seq| seq != data.request_seq) { return; }
+            if data.is_selection_mode && !force_immediate {
                 if !opts.from_key_activity && !opts.from_delete {
                     return;
                 }
@@ -1069,23 +1105,37 @@ impl StateMachine {
                     return;
                 }
             }
-            if cfg!(target_os = "macos") && ctx.capability == ReadCapability::Unsupported
-                && ctx.app_id == data.last_observed_app && !ctx.is_password && !opts.force_immediate
+            if ctx.is_password || !config.enabled {
+                self.dismiss_overlay(&mut data, false);
+                return;
+            }
+            // Notifications from selecting/pasting in the target must not
+            // invalidate the pending write result (including a refusal).
+            if data.should_skip_for_cooldown(&ctx.text, now) {
+                return;
+            }
+            data.last_replaced_text = None;
+            if ctx.capability == ReadCapability::Unsupported
+                && ctx.app_id == data.last_observed_app && !force_immediate
                 && (data.overlay_visible || data.in_flight_cancel.is_some() || data.full_replace_cancel.is_some())
             {
-                // Passive AX reads have no value for editors captured through Copy.
+                // Passive UIA/AX reads have no value for editors captured through Copy.
                 // A subsequent editing key invalidates the clipboard preview.
-                let edited = opts.from_key_activity || opts.from_delete;
-                drop(data);
-                if edited {
-                    self.dismiss().await;
+                if opts.from_key_activity || opts.from_delete {
+                    self.dismiss_overlay(&mut data, false);
                 }
                 return;
             }
-            if !opts.force_immediate && data.overlay_visible && !data.is_preview_mode
-                && !data.is_selection_mode && ctx.is_editable && !ctx.is_password
+            let changed = data.input_changed(&ctx);
+            if changed {
+                data.invalidate_request();
+                data.last_translated_text = None;
+            } else if !force_immediate && self.failed_seq.load(Ordering::Acquire) == data.request_seq {
+                return;
+            }
+            if !force_immediate && data.overlay_visible && !data.is_preview_mode
+                && !data.is_selection_mode && ctx.is_editable
                 && ctx.capability == ReadCapability::FullText && ctx.app_id == data.last_observed_app
-                && config.enabled
                 && is_app_allowed_with_trial(
                     &ctx.app_id,
                     &config,
@@ -1107,61 +1157,24 @@ impl StateMachine {
             }
             let resumed_input = data.cancel_empty_dismiss_for_new_input(&ctx.text, &ctx.app_id);
 
-            let cancelled_full_replace = data.cancel_full_replace_if_text_changed(&ctx.text);
-            if cancelled_full_replace {
-                data.last_translated_text = None;
-            }
-
-            if !config.echo_mode && !opts.force_immediate {
-                if cancelled_full_replace {
-                    data.last_observed_app = ctx.app_id.clone();
-                    data.last_observed_text = ctx.text.clone();
+            if !config.echo_mode && !force_immediate {
+                if changed {
+                    data.last_observed_app = ctx.app_id;
+                    data.last_observed_text = ctx.text;
                     data.last_anchor_rect = ctx.input_rect;
-                    drop(data);
-                    self.dismiss().await;
-                    return;
-                }
-                if ctx.text != data.last_observed_text || ctx.app_id != data.last_observed_app {
-                    data.last_observed_app = ctx.app_id.clone();
-                    data.last_observed_text = ctx.text.clone();
-                    data.last_anchor_rect = ctx.input_rect;
-                    data.last_translated_text = None;
-                    let should_dismiss = (data.overlay_visible && !data.is_preview_mode)
-                        || data.in_flight_cancel.is_some()
-                        || data.debounce_task.is_some();
-                    if should_dismiss {
-                        drop(data);
-                        self.dismiss().await;
+                    if !data.is_preview_mode {
+                        self.dismiss_overlay(&mut data, false);
                     }
                 }
                 return;
             }
 
             let shrunk = ctx.text.chars().count() < data.last_observed_text.chars().count();
-            if let Some(ref replaced) = data.last_replaced_text {
-                let lock_expired = data
-                    .replace_lock_until
-                    .map(|until| now >= until)
-                    .unwrap_or(true);
-                if lock_expired && ctx.text.trim() != replaced.trim() {
-                    data.last_replaced_text = None;
-                }
-            }
-            if data.should_skip_for_cooldown(&ctx.text, now) {
-                return;
-            }
-            if !opts.force_immediate && data.is_focus_baseline_hint(&ctx.text) {
+            if !force_immediate && data.is_focus_baseline_hint(&ctx.text) {
                 let should_fade = data.overlay_visible && !data.is_preview_mode;
                 data.last_observed_app = ctx.app_id.clone();
                 data.last_observed_text = ctx.text.clone();
                 data.last_translated_text = None;
-                if let Some(handle) = data.debounce_task.take() {
-                    handle.abort();
-                    data.debounce_started_at = None;
-                }
-                if let Some(cancel) = data.in_flight_cancel.take() {
-                    cancel.cancel();
-                }
                 if should_fade {
                     self.schedule_empty_fade_dismiss(&mut data, SHORT_TEXT_FADE_DELAY);
                 } else {
@@ -1179,7 +1192,7 @@ impl StateMachine {
                     }
                 }
             }
-            if !opts.force_immediate && data.is_text_unchanged_and_handled(&ctx.text, &ctx.app_id) {
+            if !force_immediate && data.is_text_unchanged_and_handled(&ctx.text, &ctx.app_id) {
                 // Only extend the debounce timer if the key activity actually occurred AFTER the timer started.
                 let is_newer_typing = opts.from_key_activity
                     && !opts.from_delete
@@ -1190,13 +1203,14 @@ impl StateMachine {
                         .unwrap_or(false);
                 if is_newer_typing {
                     if let Some(pending) = data.pending_ctx.clone() {
+                        let revision = data.request_seq;
                         drop(data);
-                        self.start_debounce_task(pending, false, false).await;
+                        self.start_debounce_task(revision, pending, false, false).await;
                     }
                 }
                 return;
             }
-            (shrunk, resumed_input)
+            (shrunk, resumed_input, data.request_seq)
         };
 
         let is_deletion = text_shrunk || opts.from_delete;
@@ -1211,13 +1225,8 @@ impl StateMachine {
                     self.router.warmup_connection_async(&config, &self.secrets);
                 }
                 let mut data = self.data.lock().await;
-                if let Some(handle) = data.debounce_task.take() {
-                    handle.abort();
-                    data.debounce_started_at = None;
-                }
-                if let Some(cancel) = data.in_flight_cancel.take() {
-                    cancel.cancel();
-                }
+                if data.request_seq != revision { return; }
+                data.invalidate_request();
                 data.ime_composing = false;
                 data.ime_last_event_at = None;
                 data.ime_suppressed = false;
@@ -1243,9 +1252,10 @@ impl StateMachine {
         {
             let now = Instant::now();
             let mut data = self.data.lock().await;
+            if data.request_seq != revision { return; }
             data.cancel_empty_dismiss();
 
-            if !opts.force_immediate && data.is_ime_composing_active(now) {
+            if !force_immediate && data.is_ime_composing_active(now) {
                 let han_committed = count_han_chars(&ctx.text) > count_han_chars(&data.last_observed_text)
                     && !is_unambiguous_pinyin_composition(&ctx.text);
                 let looks_like_pinyin_now = is_unambiguous_pinyin_composition(&ctx.text)
@@ -1259,20 +1269,14 @@ impl StateMachine {
                     data.last_anchor_rect = ctx.input_rect;
                     data.pending_ctx = Some(ctx.clone());
                     data.ime_suppressed = true;
-                    if let Some(handle) = data.debounce_task.take() {
-                        handle.abort();
-                        data.debounce_started_at = None;
-                    }
-                    if let Some(cancel) = data.in_flight_cancel.take() {
-                        cancel.cancel();
-                    }
+                    data.invalidate_request();
                     return;
                 }
             }
 
             let allow_inline_pinyin_bypass =
                 is_deletion && !data.is_ime_composing_active(now) && !ctx.text.contains('\'');
-            if !opts.force_immediate
+            if !force_immediate
                 && !allow_inline_pinyin_bypass
                 && is_unambiguous_pinyin_composition(&ctx.text)
             {
@@ -1281,13 +1285,7 @@ impl StateMachine {
                 data.last_anchor_rect = ctx.input_rect;
                 data.pending_ctx = Some(ctx.clone());
                 data.ime_suppressed = true;
-                if let Some(handle) = data.debounce_task.take() {
-                    handle.abort();
-                    data.debounce_started_at = None;
-                }
-                if let Some(cancel) = data.in_flight_cancel.take() {
-                    cancel.cancel();
-                }
+                data.invalidate_request();
                 return;
             }
 
@@ -1315,28 +1313,16 @@ impl StateMachine {
                 &sliced.slice_to_translate,
             );
             if let Some(cached) = self.session_cache.get(&cache_key) {
-                {
+                let seq = {
                     let mut data = self.data.lock().await;
-                    if let Some(handle) = data.debounce_task.take() {
-                        handle.abort();
-                        data.debounce_started_at = None;
-                    }
-                    if let Some(cancel) = data.in_flight_cancel.take() {
-                        cancel.cancel();
-                    }
-                    data.request_seq += 1;
+                    if data.request_seq != revision || data.input_changed(&ctx) { return; }
+                    data.invalidate_request();
                     data.is_preview_mode = false;
-                    data.last_translated_text = Some(ctx.text.clone());
-                }
-                let replacement = build_ready_replacement(
-                    &sliced,
-                    &ctx.text,
-                    &cached,
-                    &pair.source_lang,
-                    &pair.target_lang,
-                    ctx.input_rect,
-                );
+                    data.request_seq
+                };
+                let replacement = ReadyReplacement::new(&ctx, &sliced, &cached);
                 self.present_overlay(
+                    seq,
                     ctx.input_rect,
                     OverlayPayload {
                         status: OverlayStatus::Ready,
@@ -1347,19 +1333,20 @@ impl StateMachine {
                         provider_name: config.active_provider.display_name().to_string(),
                         error_message: None,
                     },
-                    Some((cached, replacement)),
+                    Some(replacement),
                 )
                 .await;
                 return;
             }
         }
 
-        self.start_debounce_task(ctx, opts.force_immediate, is_deletion)
+        self.start_debounce_task(revision, ctx, force_immediate, is_deletion)
             .await;
     }
 
     async fn start_debounce_task(
         self: &Arc<Self>,
+        revision: u64,
         ctx: FocusedInputContext,
         force_immediate: bool,
         is_deletion: bool,
@@ -1369,14 +1356,9 @@ impl StateMachine {
 
         let (seq, loading_payload) = {
             let mut data = self.data.lock().await;
-            if let Some(handle) = data.debounce_task.take() {
-                handle.abort();
-            }
+            if data.request_seq != revision || data.input_changed(&ctx) { return; }
+            data.invalidate_request();
             data.debounce_started_at = Some(Instant::now());
-            if let Some(cancel) = data.in_flight_cancel.take() {
-                cancel.cancel();
-            }
-            data.request_seq += 1;
             if !data.is_preview_mode && data.active_watch_task.is_none() {
                 data.active_watch_task = Some(self.spawn_active_watch_task());
             }
@@ -1414,23 +1396,24 @@ impl StateMachine {
         };
 
         if let Some(payload) = loading_payload {
-            self.present_overlay(ctx.input_rect, payload, None).await;
+            self.present_overlay(seq, ctx.input_rect, payload, None).await;
         }
 
+        let mut data = self.data.lock().await;
+        if data.request_seq != seq { return; }
         let sm = Arc::clone(self);
-        let handle = tauri::async_runtime::spawn(async move {
+        data.debounce_task = Some(tauri::async_runtime::spawn(async move {
             if debounce_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(debounce_ms)).await;
             }
             {
                 let mut data = sm.data.lock().await;
+                if data.request_seq != seq { return; }
                 data.debounce_task = None;
                 data.debounce_started_at = None;
             }
             sm.run_translation(seq, ctx, force_immediate).await;
-        });
-
-        self.data.lock().await.debounce_task = Some(handle);
+        }));
     }
 
     async fn run_translation(
@@ -1473,22 +1456,9 @@ impl StateMachine {
         );
 
         if let Some(cached) = self.cache.get(&cache_key) {
-            {
-                let mut data = self.data.lock().await;
-                if data.request_seq != seq {
-                    return;
-                }
-                data.last_translated_text = Some(ctx.text.clone());
-            }
-            let replacement = build_ready_replacement(
-                &sliced,
-                &ctx.text,
-                &cached,
-                &pair.source_lang,
-                &pair.target_lang,
-                ctx.input_rect,
-            );
+            let replacement = ReadyReplacement::new(&ctx, &sliced, &cached);
             self.present_overlay(
+                seq,
                 ctx.input_rect,
                 OverlayPayload {
                     status: OverlayStatus::Ready,
@@ -1499,7 +1469,7 @@ impl StateMachine {
                     provider_name: config.active_provider.display_name().to_string(),
                     error_message: None,
                 },
-                Some((cached, replacement)),
+                Some(replacement),
             )
             .await;
             return;
@@ -1511,10 +1481,8 @@ impl StateMachine {
         {
             Ok(p) => p,
             Err(e) => {
-                if self.data.lock().await.request_seq != seq {
-                    return;
-                }
                 self.present_overlay(
+                    seq,
                     ctx.input_rect,
                     OverlayPayload {
                         status: OverlayStatus::Error,
@@ -1560,8 +1528,7 @@ impl StateMachine {
         };
 
         if show_loading {
-            self.present_overlay(ctx.input_rect, loading_payload.clone(), None)
-                .await;
+            self.present_overlay(seq, ctx.input_rect, loading_payload.clone(), None).await;
         }
 
         let req = TranslateRequest {
@@ -1572,49 +1539,19 @@ impl StateMachine {
         loading_payload.translated_text.clear();
         let on_chunk = self.stream_overlay_callback(seq, ctx.input_rect, loading_payload, false);
 
-        let result = match tokio::time::timeout(
-            PREVIEW_TRANSLATE_TIMEOUT,
-            provider.translate_stream(req, on_chunk, cancel.clone()),
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(_) => {
-                cancel.cancel();
-                Err(anyhow::anyhow!(
-                    "翻译请求超时（{}s）",
-                    PREVIEW_TRANSLATE_TIMEOUT.as_secs()
-                ))
-            }
-        };
-
-        let still_latest = {
-            let mut data = self.data.lock().await;
-            if data.request_seq == seq {
-                data.in_flight_cancel = None;
-                true
-            } else {
-                false
-            }
-        };
-        if !still_latest {
+        let result = translation_timeout(
+            PREVIEW_TRANSLATE_TIMEOUT, "翻译请求", provider.translate_stream(req, on_chunk, cancel.clone()),
+        ).await;
+        if cancel.is_cancelled() || self.data.lock().await.request_seq != seq {
             return;
         }
-
         match result {
             Ok(translated) => {
-                self.data.lock().await.last_translated_text = Some(ctx.text.clone());
                 self.session_cache.put(cache_key.clone(), translated.clone());
                 self.cache.put(cache_key, translated.clone());
-                let replacement = build_ready_replacement(
-                    &sliced,
-                    &ctx.text,
-                    &translated,
-                    &pair.source_lang,
-                    &pair.target_lang,
-                    ctx.input_rect,
-                );
+                let replacement = ReadyReplacement::new(&ctx, &sliced, &translated);
                 self.present_overlay(
+                    seq,
                     ctx.input_rect,
                     OverlayPayload {
                         status: OverlayStatus::Ready,
@@ -1625,16 +1562,13 @@ impl StateMachine {
                         provider_name: provider.display_name().to_string(),
                         error_message: None,
                     },
-                    Some((translated, replacement)),
+                    Some(replacement),
                 )
                 .await;
             }
             Err(err) => {
-                let msg = err.to_string();
-                if msg.contains("已取消") {
-                    return;
-                }
                 self.present_overlay(
+                    seq,
                     ctx.input_rect,
                     OverlayPayload {
                         status: OverlayStatus::Error,
@@ -1643,7 +1577,7 @@ impl StateMachine {
                         original_text: sliced.slice_to_translate,
                         translated_text: String::new(),
                         provider_name: provider.display_name().to_string(),
-                        error_message: Some(msg),
+                        error_message: Some(err.to_string()),
                     },
                     None,
                 )
@@ -1697,44 +1631,34 @@ impl StateMachine {
             );
             guard.overlay_visible = true;
             guard.last_payload = Some(payload);
-            drop(guard);
             let _ = bridge.render_overlay(render_state);
         })
     }
 
     async fn present_overlay(
         self: &Arc<Self>,
+        seq: u64,
         anchor: Option<ScreenRect>,
         payload: OverlayPayload,
-        ready_state: Option<(String, ReadyReplacement)>,
+        replacement: Option<ReadyReplacement>,
     ) {
         let cfg = self.config_store.get();
-        let render_state = {
-            let mut data = self.data.lock().await;
-            data.cancel_empty_dismiss();
-            data.overlay_visible = true;
-            data.last_payload = Some(payload.clone());
-            if let Some((displayed, replacement)) = ready_state {
-                data.current_replacement = Some(replacement);
-                data.last_displayed_translation = Some(displayed);
-            } else if payload.status == OverlayStatus::Error {
-                data.current_replacement = None;
-            }
-            if !data.is_preview_mode && !data.is_selection_mode && data.active_watch_task.is_none() {
-                data.active_watch_task = Some(self.spawn_active_watch_task());
-            }
-            let placement = OverlayPlacement::new(data.user_pinned_pos, anchor);
-            let menu_app = resolve_menu_app_id(data.is_preview_mode, &data.last_observed_app);
-            build_render_state(
-                &cfg,
-                &data.live_style,
-                &payload,
-                placement,
-                data.is_selection_mode,
-                menu_app,
-            )
-        };
-
+        let mut data = self.data.lock().await;
+        if !data.apply_overlay(seq, payload.clone(), replacement, &self.failed_seq) {
+            return;
+        }
+        if !data.is_preview_mode && !data.is_selection_mode && data.active_watch_task.is_none() {
+            data.active_watch_task = Some(self.spawn_active_watch_task());
+        }
+        let render_state = build_render_state(
+            &cfg,
+            &data.live_style,
+            &payload,
+            OverlayPlacement::new(data.user_pinned_pos, anchor),
+            data.is_selection_mode,
+            resolve_menu_app_id(data.is_preview_mode, &data.last_observed_app),
+        );
+        // Serialize enqueue with dismiss_overlay so Esc cannot race a late frame.
         let _ = self.bridge.render_overlay(render_state);
     }
 
@@ -1839,20 +1763,18 @@ impl StateMachine {
         if !cfg.enabled {
             return Ok(());
         }
-        let (full_replacing, is_selection, can_accept) = {
-            let data = self.data.lock().await;
-            (
-                data.full_replace_cancel.is_some(),
-                data.is_selection_mode,
-                data.overlay_visible
-                    && !data.is_preview_mode
-                    && !data.is_selection_mode
-                    && data.current_replacement.is_some(),
-            )
+        let (can_accept, seq) = {
+            let mut data = self.data.lock().await;
+            if data.full_replace_cancel.is_some() || data.is_selection_mode
+                || data.is_ime_composing_active(Instant::now())
+            {
+                return Ok(());
+            }
+            if let Some(settle) = data.key_settle_task.take() {
+                settle.abort();
+            }
+            (data.can_accept(), data.request_seq)
         };
-        if full_replacing || is_selection {
-            return Ok(());
-        }
         if can_accept {
             return self.accept_current().await;
         }
@@ -1872,7 +1794,7 @@ impl StateMachine {
                 }
                 if ctx.capability == ReadCapability::FullText {
                     if !ctx.text.trim().is_empty() {
-                        self.schedule_from_context(ctx, ScheduleOpts::immediate()).await;
+                        self.schedule_from_context(ctx, ScheduleOpts::immediate(seq)).await;
                     }
                     return Ok(());
                 }
@@ -1882,13 +1804,16 @@ impl StateMachine {
         };
 
         if should_fallback_clipboard {
-            self.trigger_fallback_capture().await;
+            self.capture_for_request(seq).await;
         }
         Ok(())
     }
 
     pub async fn on_config_updated(&self, cfg: &AppConfig) {
-        if !cfg.echo_mode {
+        self.failed_seq.store(u64::MAX, Ordering::Release);
+        if !cfg.enabled {
+            self.dismiss().await;
+        } else if !cfg.echo_mode {
             let mut data = self.data.lock().await;
             if let Some(handle) = data.debounce_task.take() {
                 handle.abort();
@@ -1898,353 +1823,139 @@ impl StateMachine {
     }
 
     pub async fn accept_current(self: &Arc<Self>) -> Result<(), String> {
-        let (replacement, expected_app) = {
+        let (seq, replacement, mut payload) = {
             let mut data = self.data.lock().await;
-            if data.is_selection_mode {
-                return Err("划词翻译仅支持只读查看与复制".to_string());
+            if !data.can_accept() {
+                return Err("当前没有可替换的译文".into());
             }
-            let Some(rep) = data.current_replacement.take() else {
-                return Err("当前没有可替换的译文".to_string());
-            };
-            (rep, data.last_observed_app.clone())
+            let rep = data.current_replacement.take().unwrap();
+            (data.request_seq, rep, data.last_payload.clone().unwrap())
         };
-
-        match replacement {
-            ReadyReplacement::Direct { translation: tr, source } => {
-                {
-                    let mut data = self.data.lock().await;
-                    data.overlay_visible = false;
-                    data.is_preview_mode = false;
-                    data.ime_composing = false;
-                    data.ime_last_event_at = None;
-                    data.ime_suppressed = false;
-                    data.last_displayed_translation = None;
-                    data.last_payload = None;
-                    data.last_translated_text = None;
-                    data.user_pinned_pos = None;
-                    data.pending_ctx = None;
-                    data.replace_lock_until = Some(Instant::now() + REPLACE_LOCK_DURATION);
-                    data.last_replaced_text = Some(tr.clone());
-                    data.last_observed_text = tr.clone();
-                    if let Some(cancel) = data.in_flight_cancel.take() {
-                        cancel.cancel();
-                    }
-                    if let Some(cancel) = data.full_replace_cancel.take() {
-                        cancel.cancel();
-                    }
-                    data.full_replace_source_text = None;
-                    if let Some(handle) = data.debounce_task.take() {
-                        handle.abort();
-                    }
-                    data.debounce_started_at = None;
-                    if let Some(handle) = data.key_settle_task.take() {
-                        handle.abort();
-                    }
-                    if let Some(handle) = data.selection_settle_task.take() {
-                        handle.abort();
-                    }
-                    data.cancel_empty_dismiss();
-                    if let Some(handle) = data.active_watch_task.take() {
-                        handle.abort();
-                    }
-                }
-
-                let _ = self.bridge.hide_native_overlay(false);
-
-                let bridge = Arc::clone(&self.bridge);
-                tokio::task::spawn_blocking(move || bridge.replace_text_checked(&tr, &source, &expected_app))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| e.to_string())
-            }
-            ReadyReplacement::TruncatedNeedsFull {
-                mut full_text,
-                mut full_char_count,
-                source_lang: _,
-                target_lang: _,
-                mut input_rect,
-            } => {
-                if let Some(live) = self.query_context_async().await {
-                    if live.capability == ReadCapability::FullText {
-                        if live.text.trim().is_empty() {
-                            self.dismiss().await;
-                            return Err("当前输入框为空".to_string());
-                        }
-                        if live.text != full_text {
-                            full_text = live.text;
-                            full_char_count = full_text.chars().count();
-                        }
-                        if live.input_rect.is_some() {
-                            input_rect = live.input_rect;
-                        }
-                    }
-                }
-
-                let cfg = self.config_store.get();
-                let pair = resolve_lang_pair(
-                    &full_text,
-                    &cfg.source_lang,
-                    &cfg.target_lang,
-                    &cfg.secondary_lang,
-                    cfg.auto_bidirectional,
-                );
-
-                if let Err(msg) = validate_full_replace_length(full_char_count) {
-                    self.present_overlay(
-                        input_rect,
-                        OverlayPayload {
-                            status: OverlayStatus::Error,
-                            source_lang: pair.source_lang,
-                            target_lang: pair.target_lang,
-                            original_text: String::new(),
-                            translated_text: String::new(),
-                            provider_name: cfg.active_provider.display_name().to_string(),
-                            error_message: Some(msg.clone()),
-                        },
-                        None,
-                    )
-                    .await;
-                    return Err(msg);
-                }
-
-                let cancel = CancellationToken::new();
-                let seq = {
-                    let mut data = self.data.lock().await;
-                    if let Some(handle) = data.debounce_task.take() {
-                        handle.abort();
-                    }
-                    data.debounce_started_at = None;
-                    if let Some(c) = data.in_flight_cancel.take() {
-                        c.cancel();
-                    }
-                    if let Some(c) = data.full_replace_cancel.take() {
-                        c.cancel();
-                    }
-                    data.request_seq += 1;
-                    data.is_preview_mode = false;
-                    data.full_replace_cancel = Some(cancel.clone());
-                    data.full_replace_source_text = Some(full_text.clone());
-                    data.last_observed_text = full_text.clone();
-                    if data.active_watch_task.is_none() {
-                        data.active_watch_task = Some(self.spawn_active_watch_task());
-                    }
-                    data.request_seq
-                };
-
-                self.present_overlay(
-                    input_rect,
-                    OverlayPayload {
-                        status: OverlayStatus::Translating,
-                        source_lang: pair.source_lang.clone(),
-                        target_lang: pair.target_lang.clone(),
-                        original_text: String::new(),
-                        translated_text: format!(
-                            "正在翻译全文（{} 字），完成后自动替换…",
-                            full_char_count
-                        ),
-                        provider_name: cfg.active_provider.display_name().to_string(),
-                        error_message: None,
-                    },
-                    None,
-                )
-                .await;
-
-                let sm = Arc::clone(self);
-                tauri::async_runtime::spawn(async move {
-                    sm.run_full_text_replace(
-                        seq,
-                        full_text,
-                        pair.source_lang,
-                        pair.target_lang,
-                        input_rect,
-                        expected_app,
-                        cancel,
-                    )
-                    .await;
-                });
-
-                Ok(())
-            }
+        let input = replacement.input;
+        if input.focus_id == 0 {
+            let msg = "无法确认原输入框，未替换".to_string();
+            payload.status = OverlayStatus::Error;
+            payload.error_message = Some(msg.clone());
+            self.present_overlay(seq, input.input_rect, payload, None).await;
+            return Err(msg);
         }
+        if let Some(text) = replacement.translation {
+            return self.apply_replacement(seq, input, text).await;
+        }
+
+        // Never switch to whatever happens to be focused after the preview.
+        let count = input.text.chars().count();
+        if let Err(msg) = validate_full_replace_length(count) {
+            payload.status = OverlayStatus::Error;
+            payload.error_message = Some(msg.clone());
+            self.present_overlay(seq, input.input_rect, payload, None).await;
+            return Err(msg);
+        }
+        let cancel = CancellationToken::new();
+        let seq = {
+            let mut data = self.data.lock().await;
+            if data.request_seq != seq || data.input_changed(&input) || data.is_ime_composing_active(Instant::now()) {
+                return Err("输入内容或焦点已变化，未替换".into());
+            }
+            data.invalidate_request();
+            data.full_replace_cancel = Some(cancel.clone());
+            data.request_seq
+        };
+        payload.status = OverlayStatus::Translating;
+        payload.translated_text = format!("正在翻译全文（{} 字），完成后自动替换…", count);
+        self.present_overlay(seq, input.input_rect, payload.clone(), None).await;
+        let sm = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            sm.run_full_text_replace(seq, input, payload, cancel).await;
+        });
+        Ok(())
     }
 
     async fn run_full_text_replace(
         self: &Arc<Self>,
         seq: u64,
-        full_text: String,
-        source_lang: String,
-        target_lang: String,
-        input_rect: Option<ScreenRect>,
-        expected_app: String,
+        input: FocusedInputContext,
+        mut payload: OverlayPayload,
         cancel: CancellationToken,
     ) {
         let cfg = self.config_store.get();
-        if !cfg.enabled || cancel.is_cancelled() {
-            return;
-        }
-
-        let cache_key = CacheKey::new(&cfg, &source_lang, &target_lang, &full_text);
-
-        let result = if let Some(cached) = self.cache.get(&cache_key) {
+        if cancel.is_cancelled() { return; }
+        let pair = resolve_lang_pair(
+            &input.text, &cfg.source_lang, &cfg.target_lang,
+            &cfg.secondary_lang, cfg.auto_bidirectional,
+        );
+        let key = CacheKey::new(&cfg, &pair.source_lang, &pair.target_lang, &input.text);
+        let result = if let Some(cached) = self.cache.get(&key) {
             Ok(cached)
         } else {
-            match self
-                .router
-                .build_provider(&cfg, &self.config_store, &self.secrets)
-            {
-                Ok(p) => {
+            match self.router.build_provider(&cfg, &self.config_store, &self.secrets) {
+                Ok(provider) => {
                     let req = TranslateRequest {
-                        text: full_text.clone(),
-                        source_lang: source_lang.clone(),
-                        target_lang: target_lang.clone(),
+                        text: input.text.clone(),
+                        source_lang: pair.source_lang,
+                        target_lang: pair.target_lang,
                     };
-                    match tokio::time::timeout(
-                        FULL_REPLACE_TRANSLATE_TIMEOUT,
-                        p.translate(req, cancel.clone()),
-                    )
-                    .await
-                    {
-                        Ok(r) => r,
-                        Err(_) => {
-                            cancel.cancel();
-                            Err(anyhow::anyhow!(
-                                "全文翻译超时（{}s）",
-                                FULL_REPLACE_TRANSLATE_TIMEOUT.as_secs()
-                            ))
-                        }
-                    }
+                    translation_timeout(
+                        FULL_REPLACE_TRANSLATE_TIMEOUT, "全文翻译",
+                        provider.translate(req, cancel.clone()),
+                    ).await
                 }
-                Err(e) => Err(e),
+                Err(err) => Err(err),
             }
         };
-
-        if cancel.is_cancelled() {
-            return;
-        }
-
-        let still_active = {
-            let data = self.data.lock().await;
-            data.request_seq == seq
-                && data.full_replace_source_text.as_deref() == Some(full_text.as_str())
-        };
-        if !still_active {
-            return;
-        }
-
+        if cancel.is_cancelled() || self.data.lock().await.request_seq != seq { return; }
         match result {
             Ok(translated) => {
-                // Final UIA safety check right before overwriting input box
-                if let Some(live) = self.query_context_async().await {
-                    if live.capability == ReadCapability::FullText && live.text != full_text {
-                        {
-                            let mut data = self.data.lock().await;
-                            if data.request_seq == seq {
-                                data.full_replace_cancel = None;
-                                data.full_replace_source_text = None;
-                                data.last_translated_text = None;
-                            }
-                        }
-                        if cfg.echo_mode {
-                            self.schedule_from_context(live, ScheduleOpts::normal()).await;
-                        } else {
-                            let mut data = self.data.lock().await;
-                            data.last_observed_app = live.app_id;
-                            data.last_observed_text = live.text;
-                            drop(data);
-                            self.dismiss().await;
-                        }
-                        return;
-                    }
-                }
-
-                let should_replace = {
-                    let mut data = self.data.lock().await;
-                    if cancel.is_cancelled()
-                        || data.request_seq != seq
-                        || data.full_replace_source_text.as_deref() != Some(full_text.as_str())
-                    {
-                        false
-                    } else {
-                        data.full_replace_cancel = None;
-                        data.full_replace_source_text = None;
-                        data.overlay_visible = false;
-                        data.is_preview_mode = false;
-                        data.ime_composing = false;
-                        data.ime_last_event_at = None;
-                        data.ime_suppressed = false;
-                        data.current_replacement = None;
-                        data.last_displayed_translation = None;
-                        data.last_payload = None;
-                        data.last_translated_text = None;
-                        data.user_pinned_pos = None;
-                        data.pending_ctx = None;
-                        data.replace_lock_until = Some(Instant::now() + REPLACE_LOCK_DURATION);
-                        data.last_replaced_text = Some(translated.clone());
-                        data.last_observed_text = translated.clone();
-                        if let Some(c) = data.in_flight_cancel.take() {
-                            c.cancel();
-                        }
-                        if let Some(handle) = data.debounce_task.take() {
-                            handle.abort();
-                        }
-                        data.debounce_started_at = None;
-                        if let Some(handle) = data.key_settle_task.take() {
-                            handle.abort();
-                        }
-                        if let Some(handle) = data.selection_settle_task.take() {
-                            handle.abort();
-                        }
-                        data.cancel_empty_dismiss();
-                        if let Some(handle) = data.active_watch_task.take() {
-                            handle.abort();
-                        }
-                        true
-                    }
-                };
-
-                if !should_replace {
-                    return;
-                }
-
-                self.cache.put(cache_key, translated.clone());
-                let _ = self.bridge.hide_native_overlay(false);
-                let bridge = Arc::clone(&self.bridge);
-                let replacement = tokio::task::spawn_blocking(move || {
-                    bridge.replace_text_checked(&translated, &full_text, &expected_app)
-                })
-                .await;
-                if let Ok(Err(error)) = replacement {
-                    log::warn!("Full-text replacement skipped: {error}");
-                }
+                self.cache.put(key, translated.clone());
+                let _ = self.apply_replacement(seq, input, translated).await;
             }
             Err(err) => {
-                let msg = err.to_string();
-                {
-                    let mut data = self.data.lock().await;
-                    if data.request_seq == seq {
-                        data.full_replace_cancel = None;
-                        data.full_replace_source_text = None;
-                    }
-                }
-                if msg.contains("已取消") || cancel.is_cancelled() {
-                    return;
-                }
-                self.present_overlay(
-                    input_rect,
-                    OverlayPayload {
-                        status: OverlayStatus::Error,
-                        source_lang,
-                        target_lang,
-                        original_text: String::new(),
-                        translated_text: String::new(),
-                        provider_name: cfg.active_provider.display_name().to_string(),
-                        error_message: Some(msg),
-                    },
-                    None,
-                )
-                .await;
+                payload.status = OverlayStatus::Error;
+                payload.error_message = Some(err.to_string());
+                self.present_overlay(seq, input.input_rect, payload, None).await;
             }
         }
+    }
+
+    async fn apply_replacement(
+        self: &Arc<Self>,
+        seq: u64,
+        input: FocusedInputContext,
+        translated: String,
+    ) -> Result<(), String> {
+        let (write_seq, mut payload) = {
+            let mut data = self.data.lock().await;
+            if data.request_seq != seq || data.input_changed(&input)
+                || data.is_ime_composing_active(Instant::now()) || !self.config_store.get().enabled
+            {
+                return Err("输入内容或焦点已变化，未替换".into());
+            }
+            let payload = data.last_payload.clone().ok_or("当前没有可替换的译文")?;
+            self.dismiss_overlay(&mut data, false);
+            data.replace_lock_until = Some(Instant::now() + REPLACE_LOCK_DURATION);
+            data.last_replaced_text = Some(translated.clone());
+            data.last_observed_text = translated.clone();
+            (data.request_seq, payload)
+        };
+
+        let bridge = Arc::clone(&self.bridge);
+        let target = input.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            bridge.replace_text_checked(&translated, &target.text, &target.app_id, target.focus_id)
+        }).await.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string()));
+        if let Err(msg) = &result {
+            let mut data = self.data.lock().await;
+            if data.request_seq != write_seq { return result; }
+            data.replace_lock_until = None;
+            data.last_replaced_text = None;
+            data.last_observed_text = input.text.clone();
+            data.pending_ctx = Some(input.clone());
+            drop(data);
+            payload.status = OverlayStatus::Error;
+            payload.error_message = Some(msg.clone());
+            self.present_overlay(write_seq, input.input_rect, payload, None).await;
+        }
+        result
     }
 
     pub async fn dismiss(&self) {
@@ -2253,17 +1964,7 @@ impl StateMachine {
     }
 
     fn dismiss_overlay(&self, data: &mut MachineData, fade: bool) {
-        if let Some(cancel) = data.in_flight_cancel.take() {
-            cancel.cancel();
-        }
-        if let Some(cancel) = data.full_replace_cancel.take() {
-            cancel.cancel();
-        }
-        data.full_replace_source_text = None;
-        if let Some(handle) = data.debounce_task.take() {
-            handle.abort();
-        }
-        data.debounce_started_at = None;
+        data.invalidate_request();
         if let Some(handle) = data.key_settle_task.take() {
             handle.abort();
         }
@@ -2274,7 +1975,7 @@ impl StateMachine {
         if let Some(handle) = data.active_watch_task.take() {
             handle.abort();
         }
-        data.current_replacement = None;
+
         data.is_preview_mode = false;
         data.is_selection_mode = false;
         data.selection_started_at = None;
@@ -2300,25 +2001,42 @@ impl StateMachine {
     }
 
     pub async fn trigger_fallback_capture(self: &Arc<Self>) {
+        let seq = self.data.lock().await.request_seq;
+        self.capture_for_request(seq).await;
+    }
+
+    async fn capture_for_request(self: &Arc<Self>, seq: u64) {
         let cfg = self.config_store.get();
-        if !cfg.enabled {
+        if !cfg.enabled || self.data.lock().await.request_seq != seq {
             return;
         }
         let bridge = Arc::clone(&self.bridge);
-        let ctx_opt = tokio::task::spawn_blocking(move || bridge.capture_via_clipboard().ok().flatten())
-            .await
-            .ok()
-            .flatten();
-
-        if let Some(ctx) = ctx_opt {
-            if !is_app_allowed_with_trial(
-                &ctx.app_id,
-                &cfg,
-                self.trial_input_active.load(Ordering::Acquire),
-            ) {
+        let capture = tokio::task::spawn_blocking(move || bridge.capture_via_clipboard()).await;
+        if self.data.lock().await.request_seq != seq {
+            return;
+        }
+        let ctx = match capture {
+            Ok(Ok(Some(ctx))) => ctx,
+            Ok(Ok(None)) => return,
+            _ => {
+                self.present_overlay(seq, None, OverlayPayload {
+                    status: OverlayStatus::Error,
+                    source_lang: cfg.source_lang.clone(),
+                    target_lang: cfg.target_lang.clone(),
+                    original_text: String::new(),
+                    translated_text: String::new(),
+                    provider_name: cfg.active_provider.display_name().to_string(),
+                    error_message: Some("无法读取当前输入框，请选中文字后使用划词翻译".into()),
+                }, None).await;
                 return;
             }
-            self.schedule_from_context(ctx, ScheduleOpts::immediate()).await;
+        };
+        if is_app_allowed_with_trial(
+            &ctx.app_id,
+            &cfg,
+            self.trial_input_active.load(Ordering::Acquire),
+        ) {
+            self.schedule_from_context(ctx, ScheduleOpts::immediate(seq)).await;
         }
     }
 
@@ -2327,13 +2045,12 @@ impl StateMachine {
         if !cfg.enabled || cfg.selection_trigger_mode == SelectionTriggerMode::Off {
             return;
         }
-        {
+        let capture_seq = {
             let mut data = self.data.lock().await;
-            if data.selection_capturing {
-                return;
-            }
+            if data.selection_capturing { return; }
             data.selection_capturing = true;
-        }
+            data.request_seq
+        };
 
         let bridge = Arc::clone(&self.bridge);
         let captured = tokio::task::spawn_blocking(move || bridge.capture_selected_text())
@@ -2341,7 +2058,11 @@ impl StateMachine {
             .ok()
             .and_then(|res| res.ok().flatten());
 
-        self.data.lock().await.selection_capturing = false;
+        {
+            let mut data = self.data.lock().await;
+            data.selection_capturing = false;
+            if data.request_seq != capture_seq { return; }
+        }
 
         let Some(ctx) = captured else {
             return;
@@ -2364,7 +2085,7 @@ impl StateMachine {
     ) {
         let cfg = self.config_store.get();
         let trimmed = raw_text.trim();
-        if trimmed.is_empty() {
+        if !cfg.enabled || trimmed.is_empty() {
             return;
         }
 
@@ -2395,10 +2116,7 @@ impl StateMachine {
                     loading_payload.translated_text.clone_from(&previous.translated_text);
                 }
             }
-            if let Some(handle) = data.debounce_task.take() {
-                handle.abort();
-            }
-            data.debounce_started_at = None;
+            data.invalidate_request();
             if let Some(handle) = data.key_settle_task.take() {
                 handle.abort();
             }
@@ -2409,14 +2127,7 @@ impl StateMachine {
             if let Some(handle) = data.active_watch_task.take() {
                 handle.abort();
             }
-            if let Some(c) = data.in_flight_cancel.take() {
-                c.cancel();
-            }
-            if let Some(c) = data.full_replace_cancel.take() {
-                c.cancel();
-            }
-            data.full_replace_source_text = None;
-            data.request_seq += 1;
+
             let seq = data.request_seq;
             let cancel = CancellationToken::new();
             data.in_flight_cancel = Some(cancel.clone());
@@ -2426,7 +2137,7 @@ impl StateMachine {
             data.ime_composing = false;
             data.ime_last_event_at = None;
             data.ime_suppressed = false;
-            data.current_replacement = None;
+
             data.last_displayed_translation = None;
             data.user_pinned_pos = None;
             data.pending_ctx = None;
@@ -2438,8 +2149,8 @@ impl StateMachine {
         };
 
         if let Err(msg) = validate_selection_length(char_count) {
-            self.data.lock().await.in_flight_cancel = None;
             self.present_overlay(
+                seq,
                 input_rect,
                 OverlayPayload {
                     status: OverlayStatus::Error,
@@ -2457,8 +2168,8 @@ impl StateMachine {
         }
 
         if !is_provider_configured(&cfg, &self.secrets) {
-            self.data.lock().await.in_flight_cancel = None;
             self.present_overlay(
+                seq,
                 input_rect,
                 OverlayPayload {
                     status: OverlayStatus::Error,
@@ -2485,15 +2196,8 @@ impl StateMachine {
             .or_else(|| self.cache.get(&cache_key))
         {
             self.session_cache.put(cache_key, cached.clone());
-            {
-                let mut data = self.data.lock().await;
-                if data.request_seq != seq || !data.is_selection_mode {
-                    return;
-                }
-                data.in_flight_cancel = None;
-                data.last_displayed_translation = Some(cached.clone());
-            }
             self.present_overlay(
+                seq,
                 input_rect,
                 OverlayPayload {
                     status: OverlayStatus::Ready,
@@ -2510,7 +2214,7 @@ impl StateMachine {
             return;
         }
 
-        self.present_overlay(input_rect, loading_payload, None).await;
+        self.present_overlay(seq, input_rect, loading_payload, None).await;
 
         let sm = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
@@ -2545,13 +2249,8 @@ impl StateMachine {
         {
             Ok(p) => p,
             Err(err) => {
-                let mut data = self.data.lock().await;
-                if data.request_seq != seq {
-                    return;
-                }
-                data.in_flight_cancel = None;
-                drop(data);
                 self.present_overlay(
+                    seq,
                     input_rect,
                     OverlayPayload {
                         status: OverlayStatus::Error,
@@ -2590,34 +2289,11 @@ impl StateMachine {
             true,
         );
 
-        let result = match tokio::time::timeout(
-            FULL_REPLACE_TRANSLATE_TIMEOUT,
+        let result = translation_timeout(
+            FULL_REPLACE_TRANSLATE_TIMEOUT, "划词翻译",
             provider.translate_stream(req, on_chunk, cancel.clone()),
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(_) => {
-                cancel.cancel();
-                Err(anyhow::anyhow!(
-                    "划词翻译超时（{}s）",
-                    FULL_REPLACE_TRANSLATE_TIMEOUT.as_secs()
-                ))
-            }
-        };
-
-        let still_latest = {
-            let mut data = self.data.lock().await;
-            if data.request_seq == seq && data.is_selection_mode {
-                data.in_flight_cancel = None;
-                true
-            } else {
-                false
-            }
-        };
-        if !still_latest {
-            return;
-        }
+        ).await;
+        if cancel.is_cancelled() || self.data.lock().await.request_seq != seq { return; }
 
         match result {
             Ok(translated) => {
@@ -2625,8 +2301,8 @@ impl StateMachine {
                 self.session_cache
                     .put(cache_key.clone(), translated.clone());
                 self.cache.put(cache_key, translated.clone());
-                self.data.lock().await.last_displayed_translation = Some(translated.clone());
                 self.present_overlay(
+                    seq,
                     input_rect,
                     OverlayPayload {
                         status: OverlayStatus::Ready,
@@ -2642,10 +2318,8 @@ impl StateMachine {
                 .await;
             }
             Err(err) => {
-                if cancel.is_cancelled() {
-                    return;
-                }
                 self.present_overlay(
+                    seq,
                     input_rect,
                     OverlayPayload {
                         status: OverlayStatus::Error,
@@ -2664,7 +2338,7 @@ impl StateMachine {
     }
 
     pub async fn retranslate_current(self: &Arc<Self>) {
-        let (is_preview, is_selection, text, app_id, rect) = {
+        let (is_preview, is_selection, text, app_id, rect, ctx, seq) = {
             let data = self.data.lock().await;
             if !data.overlay_visible {
                 return;
@@ -2675,6 +2349,8 @@ impl StateMachine {
                 data.last_observed_text.clone(),
                 data.last_observed_app.clone(),
                 data.last_anchor_rect,
+                data.pending_ctx.as_ref().filter(|ctx| !data.input_changed(ctx)).cloned(),
+                data.request_seq,
             )
         };
         if is_preview {
@@ -2688,16 +2364,9 @@ impl StateMachine {
             self.start_selection_translation(text, app_id, rect).await;
             return;
         }
-        let ctx = FocusedInputContext {
-            app_id,
-            text,
-            placeholder_hint: None,
-            input_rect: rect,
-            is_password: false,
-            is_editable: true,
-            capability: crate::platform::ReadCapability::FullText,
-        };
-        self.schedule_from_context(ctx, ScheduleOpts::immediate()).await;
+        if let Some(ctx) = ctx {
+            self.schedule_from_context(ctx, ScheduleOpts::immediate(seq)).await;
+        }
     }
 
     pub async fn is_overlay_visible(&self) -> bool {
@@ -2721,13 +2390,14 @@ impl StateMachine {
     }
 
     pub fn clear_cache(&self) {
+        self.failed_seq.store(u64::MAX, Ordering::Release);
         self.cache.clear();
         self.session_cache.clear();
     }
 
     pub async fn reset_translation(&self) {
         let mut data = self.data.lock().await;
-        data.request_seq += 1;
+
         self.dismiss_overlay(&mut data, false);
         self.clear_cache();
     }
@@ -2772,13 +2442,16 @@ impl StateMachine {
             None
         };
 
-        {
+        let seq = {
             let mut data = self.data.lock().await;
+            data.invalidate_request();
             data.is_preview_mode = true;
             data.last_anchor_rect = anchor;
-        }
+            data.request_seq
+        };
 
         self.present_overlay(
+            seq,
             anchor,
             OverlayPayload {
                 status: OverlayStatus::Ready,
@@ -2866,28 +2539,15 @@ pub fn is_ime_overlay_process(app_id: &str) -> bool {
         || lower.contains("iflyime")
 }
 
-fn build_ready_replacement(
-    sliced: &SlicedText,
-    full_text: &str,
-    translated: &str,
-    source_lang: &str,
-    target_lang: &str,
-    input_rect: Option<ScreenRect>,
-) -> ReadyReplacement {
-    if !sliced.truncated {
-        ReadyReplacement::Direct {
-            translation: translated.to_string(),
-            source: full_text.to_string(),
-        }
-    } else {
-        ReadyReplacement::TruncatedNeedsFull {
-            full_text: full_text.to_string(),
-            full_char_count: full_text.chars().count(),
-            source_lang: source_lang.to_string(),
-            target_lang: target_lang.to_string(),
-            input_rect,
-        }
-    }
+// Dropping a timed-out future stops its work. Reserve the cancellation token
+// for caller-initiated cancellation so the timeout reaches the error UI.
+async fn translation_timeout<T>(
+    limit: Duration,
+    operation: &str,
+    request: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::time::timeout(limit, request).await
+        .map_err(|_| anyhow::anyhow!("{}超时（{}s）", operation, limit.as_secs()))?
 }
 
 pub fn validate_selection_length(char_count: usize) -> Result<(), String> {
@@ -3309,28 +2969,113 @@ mod tests {
         assert!(!data.is_text_unchanged_and_handled("hello", "antigravity.exe"));
     }
 
-    #[test]
-    fn build_ready_replacement_requires_full_translation_when_truncated() {
-        let not_truncated = slice_for_translation("你好世界", 10, true);
-        assert_eq!(
-            build_ready_replacement(&not_truncated, "你好世界", "Hello world", "zh", "en", None),
-            ReadyReplacement::Direct {
-                translation: "Hello world".to_string(),
-                source: "你好世界".to_string(),
-            }
-        );
+    fn input(text: &str) -> FocusedInputContext {
+        FocusedInputContext {
+            app_id: "editor".into(),
+            focus_id: 42,
+            text: text.into(),
+            is_password: false,
+            is_editable: true,
+            placeholder_hint: None,
+            input_rect: None,
+            capability: ReadCapability::FullText,
+        }
+    }
 
-        let truncated = slice_for_translation("1234567890", 4, true);
-        assert_eq!(
-            build_ready_replacement(&truncated, "1234567890", "7890-tr", "en", "zh", None),
-            ReadyReplacement::TruncatedNeedsFull {
-                full_text: "1234567890".to_string(),
-                full_char_count: 10,
-                source_lang: "en".to_string(),
-                target_lang: "zh".to_string(),
-                input_rect: None,
-            }
-        );
+    #[test]
+    fn replacement_keeps_exact_source_and_original_target() {
+        let ctx = input(" 你好世界  ");
+        for len in [3, 20] {
+            let sliced = slice_for_translation(&ctx.text, len, true);
+            let rep = ReadyReplacement::new(&ctx, &sliced, "Hello");
+            assert_eq!(rep.translation.as_deref(), (len == 20).then_some("Hello"));
+            assert_eq!(rep.input.text, ctx.text);
+            assert_eq!(rep.input.app_id, ctx.app_id);
+            assert_eq!(rep.input.focus_id, 42);
+        }
+    }
+
+    #[test]
+    fn only_ready_current_input_can_replace() {
+        let ctx = input("你好");
+        let mut data = MachineData {
+            overlay_visible: true,
+            last_observed_app: ctx.app_id.clone(),
+            last_observed_text: ctx.text.clone(),
+            pending_ctx: Some(ctx.clone()),
+            current_replacement: Some(ReadyReplacement::new(&ctx, &slice_for_translation(&ctx.text, 10, true), "Hi")),
+            last_payload: Some(OverlayPayload {
+                status: OverlayStatus::Ready, source_lang: "zh".into(), target_lang: "en".into(),
+                original_text: ctx.text, translated_text: "Hi".into(), provider_name: "test".into(),
+                error_message: None,
+            }),
+            ..Default::default()
+        };
+        assert!(data.can_accept());
+        data.ime_composing = true;
+        data.ime_last_event_at = Some(Instant::now());
+        assert!(!data.can_accept());
+        data.ime_last_event_at = Some(Instant::now() - IME_COMPOSING_MAX_AGE);
+        assert!(data.can_accept());
+        data.last_payload.as_mut().unwrap().status = OverlayStatus::Translating;
+        assert!(!data.can_accept());
+        data.last_payload.as_mut().unwrap().status = OverlayStatus::Ready;
+        data.is_selection_mode = true;
+        assert!(!data.can_accept());
+        data.is_selection_mode = false;
+        data.pending_ctx.as_mut().unwrap().focus_id += 1;
+        assert!(!data.can_accept());
+        data.pending_ctx.as_mut().unwrap().focus_id -= 1;
+        data.last_observed_app = "another".into();
+        assert!(!data.can_accept());
+        data.last_observed_app = "editor".into();
+        data.last_observed_text.push('！');
+        assert!(!data.can_accept());
+        data.invalidate_request();
+        assert!(data.current_replacement.is_none());
+    }
+
+    #[test]
+    fn errors_release_the_current_request_without_waking_stale_ones() {
+        let failed = AtomicU64::new(u64::MAX);
+        let mut data = MachineData {
+            request_seq: 9,
+            full_replace_cancel: Some(CancellationToken::new()),
+            ..Default::default()
+        };
+        let payload = OverlayPayload {
+            status: OverlayStatus::Error,
+            source_lang: "en".into(),
+            target_lang: "zh".into(),
+            original_text: "old".into(),
+            translated_text: String::new(),
+            provider_name: "test".into(),
+            error_message: Some("timeout".into()),
+        };
+        assert!(!data.apply_overlay(8, payload.clone(), None, &failed));
+        assert!(data.full_replace_cancel.is_some());
+        assert!(!data.overlay_visible);
+        assert!(data.apply_overlay(9, payload.clone(), None, &failed));
+        assert!(data.full_replace_cancel.is_none());
+        assert_eq!(failed.load(Ordering::Acquire), data.request_seq);
+        data.invalidate_request();
+        assert_ne!(failed.load(Ordering::Acquire), data.request_seq);
+        data.in_flight_cancel = Some(CancellationToken::new());
+        data.is_selection_mode = true;
+        assert!(!data.apply_overlay(9, payload.clone(), None, &failed));
+        assert!(data.in_flight_cancel.is_some());
+        assert!(data.apply_overlay(10, payload, None, &failed));
+        assert!(data.in_flight_cancel.is_none());
+        assert!(data.is_selection_mode && !data.can_accept());
+    }
+
+    #[tokio::test]
+    async fn timeout_is_distinct_from_user_cancellation() {
+        let result = translation_timeout(
+            Duration::ZERO, "划词翻译", std::future::pending::<anyhow::Result<()>>(),
+        ).await;
+        assert!(result.unwrap_err().to_string().contains("划词翻译超时"));
+        assert!(translation_timeout(Duration::from_secs(1), "翻译", async { Ok(()) }).await.is_ok());
     }
 
     #[test]
@@ -3349,21 +3094,19 @@ mod tests {
         let mut data = MachineData::default();
         let token = CancellationToken::new();
         data.full_replace_cancel = Some(token.clone());
-        data.full_replace_source_text = Some("original long text".to_string());
         data.last_observed_app = "antigravity.exe".to_string();
         data.last_observed_text = "original long text".to_string();
 
         // Same text: watcher stays quiet and cancellation does not fire
         assert!(!data.should_active_watch_dispatch("original long text", "antigravity.exe"));
-        assert!(!data.cancel_full_replace_if_text_changed("original long text"));
+        assert!(!data.input_changed(&FocusedInputContext { app_id: "antigravity.exe".into(), ..input("original long text") }));
         assert!(!token.is_cancelled());
 
         // Edited text: watcher immediately dispatches and cancellation fires
         assert!(data.should_active_watch_dispatch("original long text edited", "antigravity.exe"));
-        assert!(data.cancel_full_replace_if_text_changed("original long text edited"));
+        data.invalidate_request();
         assert!(token.is_cancelled());
         assert!(data.full_replace_cancel.is_none());
-        assert!(data.full_replace_source_text.is_none());
     }
 
     #[test]

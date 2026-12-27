@@ -10,11 +10,11 @@ function screen(...strokes) {
     canvas,
     getImageData(x, y, width, height) {
       const data = new Uint8ClampedArray(4 * width * height).fill(255);
-      for (const [left, top, right, bottom] of strokes) {
+      for (const [left, top, right, bottom, shade = 0] of strokes) {
         for (let j = Math.max(y, top); j < Math.min(y + height, bottom); j++) {
           for (let i = Math.max(x, left); i < Math.min(x + width, right); i++) {
             const p = ((j - y) * width + i - x) * 4;
-            data.fill(0, p, p + 3);
+            data.fill(shade, p, p + 3);
           }
         }
       }
@@ -36,6 +36,47 @@ test("crop to the current line, retain mixed content and measure the first word"
   assert.ok(line.words[0].width < line.rect.width);
 });
 
+test("ink bounds recover clipped ascenders and descenders without crossing blank rows", () => {
+  const row = label("Workspace");
+  row.rect.y = 17;
+  row.rect.height = 14;
+  const [line] = textLines(screen([8, 15, 104, 34], [8, 36, 104, 40]), [row]);
+  assert.deepEqual(line.rect, { x: 8, y: 15, width: 96, height: 19 });
+});
+
+test("a menu highlight fading outside the detector box does not become the ink", () => {
+  const image = screen([0, 7, 500, 8, 251], [8, 14, 105, 31]);
+  const [line] = textLines(image, [label("Workspace")]);
+  assert.deepEqual(line.rect, { x: 8, y: 14, width: 97, height: 17 });
+});
+
+test("full one- and two-pixel dividers separate rows, short strokes do not", () => {
+  const a = label("Change settings"), b = label("for your account");
+  b.rect.y += 30;
+  for (const [end, thickness, expected] of [[149, 1, true], [149, 2, true], [30, 2, false]]) {
+    const image = screen([8, 15, 140, 30], [8, 45, 140, 60], [3, 38, end, 38 + thickness]);
+    assert.equal(textLines(image, [a, b])[1].separatorBefore, expected);
+  }
+});
+
+test("the final word of a neighboring column is not an icon", () => {
+  const image = screen([5, 14, 90, 31], [98, 14, 117, 31], [139, 14, 226, 31]);
+  const left = label("Select file");
+  const right = label("another", [144, 155, 166, 177, 188, 199, 211]);
+  right.rect = { x: 136, y: 10, width: 96, height: 24 };
+  assert.equal(textLines(image, [right])[0].icon.x, 98);
+  assert.equal(textLines(image, [left, right])[1].icon, undefined);
+});
+
+test("large padded boxes still split the compact icon gutter", () => {
+  const image = screen([16, 9, 37, 28], [42, 9, 174, 28], [16, 49, 37, 68], [42, 49, 174, 68]);
+  const rows = [
+    { ...label("Edit", [50, 62, 76, 90]), rect: { x: 9, y: 4, width: 165, height: 30 } },
+    { ...label("器View", [30, 53, 61, 74, 93]), rect: { x: 9, y: 44, width: 165, height: 31 } },
+  ];
+  assert.deepEqual(textLines(image, rows).map(l => [l.text, l.rect.x]), [["Edit", 42], ["View", 42]]);
+});
+
 test("a glyph in the icon gutter must not be erased with a menu label", () => {
   const image = screen([6, 14, 21, 31], [42, 14, 140, 31]);
   for (const name of ["□ File > Open", "凶 File > Save", "← Account"]) {
@@ -51,6 +92,21 @@ test("wide monospaced spaces do not detach a real first character", () => {
   for (const name of ["不 支持手动备份", "用 Python 编写", "C language", "# save settings"]) {
     assert.equal(textLines(image, [label(name)])[0].text, name);
   }
+});
+
+test("a color change after a single character is not evidence of an icon column", () => {
+  const image = screen([10, 10, 25, 29], [30, 10, 120, 29, 75], [10, 48, 25, 67], [30, 48, 120, 67, 75]);
+  const rows = ["用 Python", "用 Docker"].map((text, i) => ({
+    ...label(text, [18, 28, 36, 48, 60, 72, 84, 96]),
+    rect: { x: 7, y: 6 + 38 * i, width: 123, height: 26 },
+  }));
+  assert.deepEqual(textLines(image, rows).map(l => [l.text, l.icon]), rows.map(r => [r.text, undefined]));
+
+  // If the detector omits the first icon, its repeated column is meaningful.
+  rows[0].text = "Python";
+  rows[0].centers = rows[0].centers.slice(2);
+  rows[1].text = "凶 Docker";
+  assert.deepEqual(textLines(image, rows).map(l => [l.text, l.icon?.x]), [["Python", 10], ["Docker", 10]]);
 });
 
 test("keep list numbers on the bitmap and avoid treating prices as list markers", () => {

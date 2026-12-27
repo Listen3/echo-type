@@ -42,7 +42,9 @@ function candidate(ctx: CanvasRenderingContext2D, row: Recognition): IconLabel |
   const w = Math.min(ctx.canvas.width - x, 5 * h);
   if (w < 1) return;
   const image = ctx.getImageData(x, y, w, Math.round(0.86 * h));
-  const runs = inkRuns(image, Math.round(h * 0.24));
+  // The detector box includes vertical padding. A compact, repeated icon
+  // column can have a gap of just one sixth of that padded height.
+  const runs = inkRuns(image, Math.max(3, Math.round(h / 6)));
   for (let i = 1; i < runs.length; i++) {
     const { left, end, contrast } = runs[i - 1];
     const label = x + runs[i].left;
@@ -57,8 +59,12 @@ function candidate(ctx: CanvasRenderingContext2D, row: Recognition): IconLabel |
     // A real single-letter prefix such as "C language" or "用 Python"
     // can also precede a wide monospace space. Check the subsequent pitch.
     const advance = (centers[text.length - 1] - centers[from]) / Math.max(1, text.length - from - 1);
-    const spaced = gap > h * 0.45 && (from < 2 || gap > 1.4 * advance);
-    const strong = !from || /^[\s□←→✓✔]/u.test(text) || Math.abs(contrast - runs[i].contrast) > 42 || spaced;
+    const wideGap = gap > h * 0.45;
+    const spaced = wideGap && (from < 2 || gap > 1.4 * advance);
+    // A colored word after a single letter and a normal space needs an
+    // independently detected icon in the same column.
+    const distinct = Math.abs(contrast - runs[i].contrast) > 42 && (from < 2 || wideGap);
+    const strong = !from || /^[\s□←→✓✔]/u.test(text) || distinct || spaced;
 
     const { data, height } = image;
     const bg = data[(runs[i].left - 1) * 4 + 1];
@@ -72,13 +78,24 @@ function candidate(ctx: CanvasRenderingContext2D, row: Recognition): IconLabel |
     }
     if (bottom - top < 0.2 * h) continue;
     const icon = { x: x + left, y: y + top, width, height: bottom - top };
-    return { icon, start: cut, from, strong, isolated: strong && gap > h * 0.45 && width <= h };
+    return { icon, start: cut, from, strong, isolated: strong && wideGap && width <= h };
   }
 }
 
 // A narrower gap needs a second aligned icon in the same menu or toolbar.
 export function menuIcons(ctx: CanvasRenderingContext2D, rows: Recognition[]) {
-  const candidates = rows.map(row => candidate(ctx, row));
+  const candidates = rows.map(row => {
+    const label = candidate(ctx, row);
+    if (!label) return;
+    // A word at the end of the left column can look like an icon beside
+    // the right column. Keep it attached to its own text box.
+    const { x, y, width, height } = label.icon;
+    const cx = x + width / 2, cy = y + height / 2;
+    if (rows.some(other => other !== row && other.text.trim().length > 2 &&
+        other.rect.x <= cx && cx < other.rect.x + other.rect.width &&
+        other.rect.y <= cy && cy < other.rect.y + other.rect.height)) return;
+    return label;
+  });
   return candidates.map((a, i) => {
     if (!a || a.isolated) return a;
     const h = rows[i].rect.height;

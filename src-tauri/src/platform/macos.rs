@@ -48,6 +48,7 @@ struct NativeInput {
     rect: NativeRect,
     secure: bool,
     editable: bool,
+    focus_id: u64,
 }
 
 extern "C" {
@@ -68,6 +69,7 @@ extern "C" {
         expected: *const u8,
         expected_length: usize,
         expected_app: *const c_char,
+        expected_focus: u64,
     ) -> bool;
 }
 
@@ -138,23 +140,23 @@ impl MacosBridge {
     fn write_input(
         &self,
         translated: &str,
-        source: Option<&str>,
-        app_id: Option<&str>,
+        source: &str,
+        app_id: &str,
+        focus_id: u64,
     ) -> Result<()> {
         let _guard = self
             .clipboard
             .lock()
             .map_err(|_| anyhow!("macOS 剪贴板暂不可用"))?;
-        let app_id = app_id.map(CString::new).transpose()?;
-        let (expected, expected_length) =
-            source.map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+        let app_id = CString::new(app_id)?;
         let replaced = unsafe {
             echo_replace_input(
                 translated.as_ptr(),
                 translated.len(),
-                expected,
-                expected_length,
-                app_id.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
+                source.as_ptr(),
+                source.len(),
+                app_id.as_ptr(),
+                focus_id,
             )
         };
         if replaced {
@@ -189,6 +191,7 @@ impl MacosBridge {
         let rect = &input.rect;
         Some(FocusedInputContext {
             app_id: read(input.app_id).unwrap_or_default(),
+            focus_id: input.focus_id,
             text: read(input.text).unwrap_or_default(),
             placeholder_hint: read(input.placeholder),
             input_rect: (rect.width > 0 && rect.height > 0).then_some(ScreenRect {
@@ -225,12 +228,8 @@ impl PlatformBridge for MacosBridge {
         macos_overlay::start(action_tx)
     }
 
-    fn replace_text(&self, translated: &str) -> Result<()> {
-        self.write_input(translated, None, None)
-    }
-
-    fn replace_text_checked(&self, translated: &str, source: &str, app_id: &str) -> Result<()> {
-        self.write_input(translated, Some(source), Some(app_id))
+    fn replace_text_checked(&self, translated: &str, source: &str, app_id: &str, focus_id: u64) -> Result<()> {
+        self.write_input(translated, source, app_id, focus_id)
     }
 
     fn capture_via_clipboard(&self) -> Result<Option<FocusedInputContext>> {

@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -39,12 +39,16 @@ struct TranslationOptions<'a> {
 
 #[derive(Deserialize)]
 struct ChatCompletionResponse {
-    choices: Vec<ChatChoice>,
+    choices: Option<Vec<ChatChoice>>,
+    error: Option<serde_json::Value>,
+    usage: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
 struct ChatChoice {
     message: Option<ChatMessageOut>,
+    delta: Option<ChatMessageOut>,
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -52,19 +56,107 @@ struct ChatMessageOut {
     content: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct StreamChunk {
-    choices: Vec<StreamChoice>,
+// Even a successful HTTP response can contain a provider error or truncated text.
+fn parse_choice(data: &str) -> Result<Option<ChatChoice>> {
+    let response: ChatCompletionResponse =
+        serde_json::from_str(data).context("解析 AI 响应 JSON 失败")?;
+    if let Some(error) = response.error {
+        let message = error
+            .get("message")
+            .and_then(|v| v.as_str())
+            .or_else(|| error.as_str())
+            .unwrap_or("服务未能完成翻译");
+        bail!(
+            "AI 接口错误：{}",
+            message.chars().take(180).collect::<String>()
+        );
+    }
+    let Some(choices) = response.choices else {
+        ensure!(response.usage.is_some(), "AI 响应缺少翻译结果");
+        return Ok(None);
+    };
+    let choice = choices.into_iter().next();
+    match choice.as_ref().and_then(|c| c.finish_reason.as_deref()) {
+        None | Some("stop") => Ok(choice),
+        Some("length") => bail!("AI 译文达到长度上限，结果不完整（length）"),
+        Some("content_filter") => bail!("AI 译文被内容过滤，结果不完整（content_filter）"),
+        Some(reason) => bail!("AI 翻译未正常结束（{reason}）"),
+    }
 }
 
-#[derive(Deserialize)]
-struct StreamChoice {
-    delta: Option<StreamDelta>,
-}
-
-#[derive(Deserialize)]
-struct StreamDelta {
-    content: Option<String>,
+async fn read_chat_stream<B: AsRef<[u8]>>(
+    mut stream: impl futures_util::Stream<Item = reqwest::Result<B>> + Unpin,
+    cumulative: bool,
+    mut on_chunk: impl FnMut(String),
+    cancel: CancellationToken,
+) -> Result<String> {
+    let mut pending = Vec::new();
+    let mut text = String::new();
+    'stream: loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("翻译请求已取消"),
+            next = stream.next() => next.transpose().context("读取 AI 流数据失败")?,
+        };
+        // CR, LF and CRLF are all valid. Decode only complete lines, including
+        // an unterminated final line at EOF, so packet boundaries can split UTF-8.
+        let bytes = chunk.as_ref().map(AsRef::as_ref).unwrap_or(b"\n");
+        for &byte in bytes {
+            if !matches!(byte, b'\r' | b'\n') {
+                pending.push(byte);
+                continue;
+            }
+            if pending.is_empty() {
+                continue;
+            }
+            let raw = std::mem::take(&mut pending);
+            let line = std::str::from_utf8(&raw)
+                .context("AI 流式响应不是有效的 UTF-8")?
+                .trim();
+            let data = match line.split_once(':') {
+                Some(("data", data)) => data.trim(),
+                Some(("event", event)) if event.trim() == "error" => bail!("AI 流式接口返回错误"),
+                // Some gateways send a plain JSON error even for a streaming request.
+                _ if line.starts_with('{') => {
+                    parse_choice(line)?;
+                    bail!("AI 接口未返回流式数据，请尝试关闭流式输出");
+                }
+                _ => continue,
+            };
+            if data == "[DONE]" {
+                break 'stream;
+            }
+            if data.is_empty() {
+                continue;
+            }
+            let Some(choice) = parse_choice(data)? else {
+                continue;
+            };
+            if let Some(content) = choice
+                .delta
+                .and_then(|d| d.content)
+                .filter(|s| !s.is_empty())
+            {
+                if cumulative {
+                    text.clear();
+                }
+                text.push_str(&content);
+                on_chunk(text.clone());
+                ensure!(!cancel.is_cancelled(), "翻译请求已取消");
+            }
+            // The last delta may share the stop event. Some servers keep
+            // the connection open indefinitely without sending [DONE].
+            if choice.finish_reason.as_deref() == Some("stop") {
+                break 'stream;
+            }
+        }
+        if chunk.is_none() {
+            bail!("AI 流式响应中断，未收到完整结束事件，请重试");
+        }
+    }
+    let result = text.trim();
+    ensure!(!result.is_empty(), "AI 流式返回译文为空");
+    Ok(result.to_owned())
 }
 
 impl OpenAiCompatProvider {
@@ -214,21 +306,17 @@ impl TranslatorProvider for OpenAiCompatProvider {
         };
 
         let status = resp.status();
-        let text_body = tokio::select! {
+        let bytes = tokio::select! {
             _ = cancel.cancelled() => return Err(anyhow!("翻译请求已取消")),
-            res = resp.text() => res.context("读取 AI 响应失败")?,
+            res = resp.bytes() => res.context("读取 AI 响应失败")?,
         };
+        let text_body = std::str::from_utf8(&bytes).context("AI 响应不是有效的 UTF-8")?;
 
         if !status.is_success() {
             return Err(anyhow!("AI 接口错误 ({}): {}", status, text_body));
         }
 
-        let parsed: ChatCompletionResponse =
-            serde_json::from_str(&text_body).context("解析 AI 响应 JSON 失败")?;
-        parsed
-            .choices
-            .into_iter()
-            .next()
+        parse_choice(text_body)?
             .and_then(|c| c.message)
             .and_then(|m| m.content)
             .map(|s| s.trim().to_string())
@@ -261,67 +349,14 @@ impl TranslatorProvider for OpenAiCompatProvider {
 
         let status = resp.status();
         if !status.is_success() {
-            let err_body = resp.text().await.unwrap_or_default();
+            let err_body = tokio::select! {
+                _ = cancel.cancelled() => bail!("翻译请求已取消"),
+                res = resp.text() => res.unwrap_or_default(),
+            };
             return Err(anyhow!("AI 流式接口错误 ({}): {}", status, err_body));
         }
 
-        let mut stream = resp.bytes_stream();
-        let mut buffer = Vec::new();
-        let mut accumulated = String::new();
-
-        loop {
-            let chunk_opt = tokio::select! {
-                _ = cancel.cancelled() => return Err(anyhow!("翻译请求已取消")),
-                next = stream.next() => next,
-            };
-
-            let Some(chunk_res) = chunk_opt else {
-                break;
-            };
-            let bytes = chunk_res.context("读取 AI 流数据失败")?;
-            buffer.extend_from_slice(&bytes);
-
-            while let Some(newline_pos) = buffer.iter().position(|&byte| byte == b'\n') {
-                let line: Vec<_> = buffer.drain(..=newline_pos).collect();
-                let line = String::from_utf8_lossy(&line);
-                let Some(data) = line.trim().strip_prefix("data:") else {
-                    continue;
-                };
-                let data = data.trim();
-                if data == "[DONE]" {
-                    let final_text = accumulated.trim().to_string();
-                    if final_text.is_empty() {
-                        return Err(anyhow!("AI 流式返回译文为空"));
-                    }
-                    return Ok(final_text);
-                }
-
-                if let Ok(parsed) = serde_json::from_str::<StreamChunk>(data) {
-                    if let Some(delta) = parsed
-                        .choices
-                        .into_iter()
-                        .next()
-                        .and_then(|c| c.delta)
-                        .and_then(|d| d.content)
-                    {
-                        if !delta.is_empty() {
-                            if cumulative {
-                                accumulated.clear();
-                            }
-                            accumulated.push_str(&delta);
-                            on_chunk(accumulated.clone());
-                        }
-                    }
-                }
-            }
-        }
-
-        let final_text = accumulated.trim().to_string();
-        if final_text.is_empty() {
-            Err(anyhow!("AI 流式返回译文为空"))
-        } else {
-            Ok(final_text)
-        }
+        read_chat_stream(resp.bytes_stream(), cumulative, on_chunk, cancel).await
     }
 }
 
@@ -573,6 +608,166 @@ mod tests {
         let (text, seen, _) = mock_stream("qwen-mt-plus", &["你", "你好"], "Hello").await;
         assert_eq!(text, "你好");
         assert_eq!(seen, ["你", "你好"]);
+    }
+
+    const FIRST: &str = r#"data: {"choices":[{"delta":{"content":"本周"},"finish_reason":null}]}"#;
+    const LAST: &str = r#"data: {"choices":[{"delta":{"content":"五发布"}}]}"#;
+    const LAST_STOP: &str =
+        r#"data: {"choices":[{"delta":{"content":"五发布"},"finish_reason":"stop"}]}"#;
+    const STOP: &str = r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+    const DONE: &str = "data: [DONE]";
+
+    #[tokio::test]
+    async fn stream_accepts_done_or_stop_across_split_utf8_and_line_endings() {
+        for newline in ["\n", "\r\n", "\r"] {
+            for tail in [
+                vec![LAST, DONE],
+                vec![LAST, STOP],
+                vec![LAST, STOP, r#"data: {"choices":[],"usage":{}}"#, DONE],
+                vec![LAST_STOP],
+            ] {
+                let mut events = vec![
+                    ": heartbeat",
+                    "data: ",
+                    r#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#,
+                    FIRST,
+                    r#"data: {"usage":{"total_tokens":12}}"#,
+                ];
+                events.extend(tail);
+                let bytes = events.join(&newline.repeat(2));
+                let mut seen = Vec::new();
+                let result = read_chat_stream(
+                    futures_util::stream::iter(bytes.as_bytes().chunks(1).map(Ok)),
+                    false,
+                    |t| seen.push(t),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(result, "本周五发布");
+                assert_eq!(seen, ["本周", "本周五发布"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_with_final_delta_finishes_even_if_connection_stays_open() {
+        use futures_util::stream;
+        let reply = [FIRST, LAST_STOP, ""].join("\n\n");
+        let stream = stream::iter([Ok(reply.as_bytes())]).chain(stream::pending());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            read_chat_stream(stream, false, |_| {}, CancellationToken::new()),
+        )
+        .await
+        .expect("finish_reason=stop should not wait for EOF")
+        .unwrap();
+        assert_eq!(result, "本周五发布");
+    }
+
+    #[tokio::test]
+    async fn stream_never_returns_a_partial_translation_as_success() {
+        let error = r#"data: {"error":{"message":"capacity exhausted"}}"#;
+        let length = r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#;
+        let filtered = r#"data: {"choices":[{"finish_reason":"content_filter"}]}"#;
+        for (lines, expected) in [
+            (vec![FIRST, error, DONE], "capacity exhausted"),
+            (vec![error, DONE], "capacity exhausted"),
+            (
+                vec![r#"{"error":"capacity exhausted"}"#],
+                "capacity exhausted",
+            ),
+            (vec![FIRST, "event: error", DONE], "错误"),
+            (vec![FIRST, r#"data: {"choices":"#, DONE], "JSON"),
+            (vec![FIRST, length, DONE], "length"),
+            (vec![FIRST, filtered, DONE], "content_filter"),
+            (vec![FIRST, ""], "中断"),
+            (vec![FIRST, LAST], "中断"),
+            (vec![DONE], "为空"),
+        ] {
+            let reply = lines.join("\n\n");
+            let result = read_chat_stream(
+                futures_util::stream::iter([Ok(reply.as_bytes())]),
+                false,
+                |_| {},
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+            assert!(result.to_string().contains(expected), "{reply}: {result}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_rejects_invalid_utf8_instead_of_substituting_characters() {
+        let mut bytes = [FIRST, LAST, DONE].join("\n\n").into_bytes();
+        let index = bytes.iter().position(|b| !b.is_ascii()).unwrap();
+        bytes[index] = 0xff;
+        let result = read_chat_stream(
+            futures_util::stream::iter([Ok(bytes)]),
+            false,
+            |_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(result.to_string().contains("UTF-8"));
+    }
+
+    #[tokio::test]
+    async fn cancellation_wins_over_done_in_the_same_chunk() {
+        let reply = [FIRST, LAST, DONE, ""].join("\n\n");
+        let cancel = CancellationToken::new();
+        let mut seen = Vec::new();
+        let error = read_chat_stream(
+            futures_util::stream::iter([Ok(reply.as_bytes())]),
+            false,
+            |t| {
+                seen.push(t);
+                cancel.cancel();
+            },
+            cancel.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("已取消"));
+        assert_eq!(seen, ["本周"]);
+    }
+
+    #[tokio::test]
+    async fn non_streaming_checks_provider_errors_and_finish_reason() {
+        for (response, expected) in [
+            (json!({"error": "rate limited"}), "rate limited"),
+            (
+                json!({"choices":[{"message":{"content":"半句"},"finish_reason":"length"}]}),
+                "length",
+            ),
+            (
+                json!({"choices":[{"message":{"content":"半句"},"finish_reason":"content_filter"}]}),
+                "content_filter",
+            ),
+            (
+                json!({"choices":[{"message":{"content":"完整译文"},"finish_reason":"stop"}]}),
+                "",
+            ),
+            (json!({"choices":[{"message":{"content":"完整译文"}}]}), ""),
+        ] {
+            let (url, server) =
+                crate::translator::tests::mock_endpoint("application/json", response.to_string())
+                    .await;
+            let mut p = provider("custom-chat");
+            p.http = reqwest::Client::builder().no_proxy().build().unwrap();
+            p.config.base_url = url;
+            let result = p
+                .translate(translation_request("en", "zh"), CancellationToken::new())
+                .await;
+            server.await.unwrap();
+            if expected.is_empty() {
+                assert_eq!(result.unwrap(), "完整译文");
+            } else {
+                assert!(result.unwrap_err().to_string().contains(expected));
+            }
+        }
     }
 
     #[tokio::test]

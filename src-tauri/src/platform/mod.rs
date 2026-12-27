@@ -65,6 +65,8 @@ pub enum ReadCapability {
 #[derive(Debug, Clone)]
 pub struct FocusedInputContext {
     pub app_id: String,
+    // Identity of the editing target at capture time, never a cache key.
+    pub focus_id: u64,
     pub text: String,
     pub placeholder_hint: Option<String>,
     pub input_rect: Option<ScreenRect>,
@@ -144,10 +146,7 @@ pub trait PlatformBridge: Send + Sync {
     fn get_focused_context(&self) -> Result<Option<FocusedInputContext>>;
     fn start_watcher(&self, tx: Sender<InputSignal>) -> Result<()>;
     fn start_overlay_host(&self, action_tx: Sender<OverlayAction>) -> Result<()>;
-    fn replace_text(&self, translated: &str) -> Result<()>;
-    fn replace_text_checked(&self, translated: &str, _source: &str, _app_id: &str) -> Result<()> {
-        self.replace_text(translated)
-    }
+    fn replace_text_checked(&self, translated: &str, source: &str, app_id: &str, focus_id: u64) -> Result<()>;
     fn capture_via_clipboard(&self) -> Result<Option<FocusedInputContext>>;
     fn capture_selected_text(&self) -> Result<Option<FocusedInputContext>> {
         Ok(None)

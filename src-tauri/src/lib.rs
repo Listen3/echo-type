@@ -159,6 +159,8 @@ fn set_shortcuts_paused(app: AppHandle, state: State<'_, AppState>, paused: bool
     let was_paused = state.shortcuts_paused.swap(paused, Ordering::SeqCst);
     if paused {
         let _ = app.global_shortcut().unregister_all();
+        #[cfg(windows)]
+        platform::windows::set_accept_shortcut("");
     } else if was_paused {
         let cfg = state.config_store.get();
         register_shortcuts(&app, &cfg);
@@ -263,9 +265,12 @@ async fn test_provider_connection(
         target_lang: "en".to_string(),
     };
     let started = Instant::now();
-    let res = provider
-        .translate_stream(req, Box::new(|_| {}), CancellationToken::new())
-        .await;
+    let res = tokio::time::timeout(
+        Duration::from_secs(30),
+        provider.translate_stream(req, Box::new(|_| {}), CancellationToken::new()),
+    )
+    .await
+    .map_err(|_| "测试请求超时，请检查网络或配置".to_string())?;
     let latency_ms = started.elapsed().as_millis();
 
     match res {
@@ -352,11 +357,13 @@ async fn list_openai_models(
 ) -> Result<Vec<String>, String> {
     let api_key = openai_api_key(profile_id, draft_api_key.as_deref(), &state.secrets);
 
-    state
-        .router
-        .list_openai_models(&base_url, &api_key)
-        .await
-        .map_err(|e| e.to_string())
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        state.router.list_openai_models(&base_url, &api_key),
+    )
+    .await
+    .map_err(|_| "获取模型列表超时，请检查网络或配置".to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -688,6 +695,8 @@ fn screenshot_shortcut_conflicts(config: &AppConfig) -> bool {
 fn register_shortcuts(app: &AppHandle, config: &AppConfig) {
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
+    #[cfg(windows)]
+    platform::windows::set_accept_shortcut("");
 
     let accept_key = config.accept_shortcut.clone();
     if !accept_key.trim().is_empty() {
@@ -701,6 +710,9 @@ fn register_shortcuts(app: &AppHandle, config: &AppConfig) {
             }
         }) {
             log::warn!("Failed to register accept shortcut {}: {}", accept_key, e);
+        } else {
+            #[cfg(windows)]
+            platform::windows::set_accept_shortcut(&accept_key);
         }
     }
 

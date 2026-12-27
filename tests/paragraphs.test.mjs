@@ -6,6 +6,99 @@ function line(text, y, width, x = 20, height = 20) {
   return { text, rect: { x, y, width, height }, words: [], glyphs: [] };
 }
 
+test("a narrow column can end with a short word at half the normal ink height", () => {
+  const rows = [
+    { ...line("Make a backup of", 10, 142, 19, 18), nearRightEdge: true },
+    line("the project before", 41, 143, 18, 18),
+    line("you update the", 72, 121, 18, 18),
+    line("system to the next", 103, 146, 18, 18),
+    line("version.", 139, 61, 18, 9),
+  ];
+  assert.deepEqual(groupWrappedLines(rows).map(g => g.text), [rows.map(r => r.text).join(" ")]);
+});
+
+test("a cropped English paragraph can end without punctuation but distinct controls stay separate", () => {
+  const rows = ["Make a copy now", "before you update", "your system"].map((s, i) => ({
+    ...line(s, 29 * i, [140, 150, 110][i], 12, 18), nearRightEdge: i < 2,
+  }));
+  assert.deepEqual(groupWrappedLines(rows).map(g => g.text), ["Make a copy now before you update your system"]);
+  const controls = ["Open a new tab", "close other tabs", "show history"].map((text, i) => ({
+    ...rows[i], text, separatorBefore: i > 0,
+  }));
+  assert.deepEqual(groupWrappedLines(controls), controls);
+});
+
+test("two paragraphs stay in their own columns despite different ink heights", () => {
+  const left = [
+    line("Open the folder and", 22, 169, 16, 18),
+    line("select the document", 54, 171, 16, 14),
+    line("you want to export.", 87, 163, 16, 17),
+  ];
+  const right = [
+    line("Use the preview to", 22, 155, 243, 18),
+    line("check the margins", 54, 153, 242, 18),
+    line("before you print.", 86, 139, 243, 18),
+  ];
+  assert.deepEqual(groupWrappedLines([...left, ...right]).map(g => g.lines), [left, right]);
+});
+
+test("a filled CJK column uses its own right edge, not the entire screenshot", () => {
+  const rows = [
+    line("登录后请在个人资料", 12, 180),
+    line("页面确认邮件地址和", 43, 179),
+    line("联系方式。", 74, 90),
+    line("最近打开的项目", 12, 140, 290),
+    line("编辑收藏夹内容", 43, 140, 290),
+    line("管理收藏夹。", 74, 110, 290),
+  ];
+  assert.deepEqual(groupWrappedLines(rows).map(g => g.text), [
+    rows.slice(0, 3).map(l => l.text).join(""), ...rows.slice(3).map(l => l.text),
+  ]);
+});
+
+test("CJK narrow text can wrap without a comma, unlike parallel status messages", () => {
+  const rows = ["第一次打开这", "个页面时请先", "检查网络连接", "是否正常。"].map((s, i) =>
+    ({ ...line(s, 12 + 29 * i, i < 3 ? 108 : 80, 18, 18), nearRightEdge: i < 3 }));
+  assert.deepEqual(groupWrappedLines(rows).map(g => g.text), [rows.map(r => r.text).join("")]);
+  for (const labels of [
+    ["已收到订单", "商家已接单", "骑手已取餐", "订单已送达。"],
+    ["本地备份已完成", "云端同步已完成", "校验文件已完成", "所有文件已就绪。"],
+    ["Open local copy", "View sync status", "Check file size", "Download new update."],
+    ["check sync status", "view import logs", "save local copy", "show more options."],
+  ]) {
+    const lines = labels.map((s, i) => line(s, i * 31, 145));
+    assert.deepEqual(groupWrappedLines(lines), lines);
+  }
+});
+
+test("horizontal separators block otherwise plausible wrapped sentences", () => {
+  const lines = [
+    line("Choose a folder to", 0, 157),
+    { ...line("save your files and", 32, 161), separatorBefore: true },
+    { ...line("continue.", 64, 87), separatorBefore: true },
+  ];
+  assert.deepEqual(groupWrappedLines(lines), lines);
+});
+
+test("a tight crop does not turn statuses or bilingual price rows into prose", () => {
+  for (const labels of [
+    ["本地备份已完成", "云端同步已完成", "校验文件已完成", "所有文件已就绪。"],
+    ["基础版 Basic $9.99", "专业版 Pro $19.99", "团队版 Team $29.99"],
+  ]) {
+    const rows = labels.map((s, i) => ({ ...line(s, i * 32, 170), nearRightEdge: true }));
+    assert.deepEqual(groupWrappedLines(rows), rows);
+  }
+});
+
+test("equal label widths alone do not prove a column, but a wrapped comma connects clauses", () => {
+  const controls = ["编辑工作空间资料", "管理工作空间成员", "修改工作空间权限", "切换工作空间。"]
+    .map((s, i) => line(s, 15 + i * 31, i < 3 ? 145 : 112, 20, 18));
+  assert.deepEqual(groupWrappedLines(controls), controls);
+  const text = ["请按住鼠标左键将", "文件拖至空白区域", "，松开后开始搜索。"]
+    .map((s, i) => line(s, 15 + i * 29, 145, 20, 18));
+  assert.deepEqual(groupWrappedLines(text).map(g => g.text), [text.map(l => l.text).join("")]);
+});
+
 test("a clause can return to its margin after wrapping around an icon", () => {
   const rows = [
     line("更新会议日期和时间之后，", 0, 240),
@@ -211,6 +304,18 @@ test("navigation paths stay independent unless part of a wrapped instruction", (
   assert.deepEqual(groupWrappedLines(lines).map(g => g.text), [
     lines[0].text, lines[1].text, lines[2].text + " " + lines[3].text,
   ]);
+});
+
+test("a wrapped inline command stays with the instruction, unlike separate menu items", () => {
+  const lead = line("从工具栏选择", 0, 122);
+  const command = line("View > Zoom 调整大小。", 32, 235);
+  assert.deepEqual(groupWrappedLines([lead, command]).map(g => g.text), [
+    "从工具栏选择 View > Zoom 调整大小。",
+  ]);
+  for (const next of [line("View > Zoom", 32, 130), { ...command, separatorBefore: true }]) {
+    assert.equal(groupWrappedLines([lead, next]).length, 2);
+  }
+  assert.equal(groupWrappedLines([line("查看项目详情", 0, 122), command]).length, 2);
 });
 
 test("wide multi-paragraph articles wrap within each section", () => {

@@ -6,9 +6,63 @@ const code = /^(?:https?:\/\/|[\x60#>])|[{}=]|\s\|\s/iu;
 const sentenceEnd = /[.．!?。！？：:;；][”’」』"']?$/u;
 const lowerWord = /^(?:\(|\p{Sc}?\d[\d,.]*\s)?\p{Ll}/u;
 const pathSeparator = /[>＞›]/u;
+const priceEnd = /\p{Sc}\s*\d[\d,.]*$/u;
 
 function lastLine(group: TextBlock) {
   return group.lines ? group.lines[group.lines.length - 1] : group;
+}
+
+// Evaluate narrow columns as a whole. A line like "on this" or a short
+// final word has very little evidence on its own, even at a regular pitch.
+function sentenceLinks(lines: TextLine[]) {
+  const links = new Map<TextLine, TextLine>();
+  const label = (l: TextLine) => l.icon || l.startsList || list.test(l.text) ||
+    pathSeparator.test(l.text) || code.test(l.text) || priceEnd.test(l.text);
+  for (const [i, first] of lines.entries()) {
+    if (links.has(first) || label(first) || sentenceEnd.test(first.text)) continue;
+    const isCjk = cjk.test(first.text);
+    if (isCjk ? first.text.length < 6 : !/^\p{Lu}/u.test(first.text)) continue;
+    const run = [first];
+    const a = first.rect;
+    let pitch = 0, height = a.height;
+    for (let j = i + 1; j < lines.length; j++) {
+      const line = lines[j], b = line.rect;
+      const dy = b.y - run[run.length - 1].rect.y;
+      if (dy > Math.max(height, b.height) * 2.2) break;
+      if (b.x >= a.x + a.width || b.x + b.width <= a.x) continue;
+      if (line.separatorBefore || label(line) || Math.abs(b.x - a.x) > height * 0.45) break;
+      if (isCjk ? !cjk.test(line.text) : !lowerWord.test(line.text)) break;
+      height = Math.max(height, b.height);
+      pitch ||= dy;
+      if (pitch < height || Math.abs(dy - pitch) > height * 0.4) break;
+      run.push(line);
+      if (sentenceEnd.test(line.text)) break;
+    }
+    if (run.length < 3) continue;
+    // Short status labels can be equally spaced and end in a period. Look
+    // for a filled column, a clause, or a word long enough to force wrapping.
+    const body = run.slice(0, -1);
+    if (body.some(l => l.rect.height < height * 0.7)) continue;
+    const tail = run[run.length - 1];
+    const clipped = !isCjk && first.text.split(/\s+/).length >= 4 && body.some(l => l.nearRightEdge);
+    if (!clipped && !/[.!?。！？][”’」』"']?$/u.test(tail.text)) continue;
+    const clause = body.some(l => /[,，、]/u.test(l.text)) || /^[,，、]/u.test(tail.text);
+    const prose = !isCjk && body.some(l => l.text.split(/\s+/).length >= 4 ||
+      (!/\s/.test(l.text) && l.rect.width >= 4 * height));
+    const width = Math.max(...run.map(l => l.rect.width));
+    if (!clause && !prose) {
+      // In a multi-column crop the page edge is often far away. Full CJK
+      // rows sharing both margins can still establish a local column.
+      const filled = isCjk && width >= 8 * height && body.every(l => width - l.rect.width < height * 0.5) &&
+        lines.some(({ rect }) => Math.abs(rect.y - a.y) < height * 0.5 && rect.width >= 4 * height &&
+          (rect.x >= a.x + a.width || rect.x + rect.width <= a.x));
+      if ((!filled && !body.some(l => l.nearRightEdge)) || tail.rect.width >= width * 0.9) continue;
+    }
+    if (body.some((l, k) => width - l.rect.width >
+        Math.max(1.5 * height, (run[k + 1].words[0]?.width ?? 0) + height * 0.4))) continue;
+    for (let k = 1; k < run.length; k++) links.set(run[k], run[k - 1]);
+  }
+  return links;
 }
 
 function continues(group: TextBlock, next: TextLine, lines: TextLine[]) {
@@ -23,7 +77,8 @@ function continues(group: TextBlock, next: TextLine, lines: TextLine[]) {
   if (gap < -h * 0.2 || gap > maxGap || Math.min(a.height, b.height) < h * 0.7) return false;
   // A wrapped example such as "(e.g." + "123456)." is neither a full stop nor a new list item.
   const closesParen = /[(（][^()（）]*$/u.test(previous.text) && /^[^()（）]*[)）]/u.test(next.text);
-  if (next.icon || next.startsList || code.test(previous.text) || code.test(next.text)) return false;
+  if (next.separatorBefore || next.icon || next.startsList || code.test(previous.text) || code.test(next.text)) return false;
+  if (priceEnd.test(previous.text) && priceEnd.test(next.text)) return false;
   if (!closesParen && (list.test(next.text) || sentenceEnd.test(previous.text))) return false;
 
   const dx = b.x - a.x;
@@ -57,12 +112,22 @@ function continues(group: TextBlock, next: TextLine, lines: TextLine[]) {
   const nextCjk = cjk.test(next.text);
   const identifier = /^[A-Z](?:\w*\s+v?\d|\w*[a-z][A-Z])/u.test(next.text);
   const number = /^\p{Sc}?\d+\b/u.test(next.text);
+  // A menu command may start the next line of a Chinese instruction.
+  // Keep standalone paths and headings separate.
+  if (hasCjk && /(?:点击|选择|打开|进入|使用|按下)$/u.test(previous.text) &&
+      /^[A-Za-z][^>＞›]*[>＞›].*\p{Script=Han}.*[。！？]$/u.test(next.text)) return true;
   // A comma alone doesn't connect parallel translations in different scripts.
   if (!hasCjk && cjk.test(next.text[0])) return false;
   if (hasCjk && !nextCjk && !identifier && !number) return false;
   if (/[,，、（(「“]$|\p{L}[-\u00ad]$/u.test(previous.text) ||
       (clause && hasCjk && /^[A-Za-z]/.test(next.text) && nextCjk) ||
       (/[为至达约]$/u.test(previous.text) && number)) return true;
+
+  // Don't glue just the last two items of a short, evenly spaced list
+  // because only the final status has punctuation.
+  if (!group.lines && !item && !connector && a.width < 10 * h &&
+      lines.some(l => !sentenceEnd.test(l.text) && Math.abs(l.rect.x - a.x) < h * 0.5 &&
+        Math.abs(a.y - l.rect.y - (b.y - a.y)) < h * 0.35 && Math.abs(l.rect.width - a.width) < h * 2)) return false;
 
   // Compare the actual first word to the space left in this column. A long
   // English word can force a wrap even when the preceding line looks short.
@@ -81,13 +146,9 @@ function continues(group: TextBlock, next: TextLine, lines: TextLine[]) {
       (/[A-Za-z]/.test(previous.text) && (!!group.lines || /[A-Za-z]|^\d+\.\d/u.test(next.text))) ||
       (previous.text.match(/\p{Script=Han}/gu)?.length ?? 0) >= 12;
   }
-  // Very narrow columns can fit only two words. Another aligned line at
-  // the same pitch gives stronger evidence of prose than the word count.
   const words = previous.text.split(/\s+/).length;
   if (words < 2 && !group.lines) return false;
-  const paragraph = !!group.lines || lines.some(line =>
-    Math.abs(line.rect.y - b.y - (b.y - a.y)) < h * 0.35 && Math.abs(line.rect.x - b.x) < h * 0.5 &&
-    !line.startsList && lowerWord.test(line.text) && (words >= 4 || /[,.]/u.test(next.text + line.text)));
+  const paragraph = !!group.lines;
   const prose = item || paragraph || words >= 5 || (words >= 4 && a.width >= 9 * h) ||
     (words >= 3 && /[,.]/u.test(next.text));
   if (!prose && !connector) return false;
@@ -107,7 +168,9 @@ function joinLines(text: string, next: string) {
 // interleaves columns. Preserve each source line for erasure and layout.
 export function groupWrappedLines(lines: TextLine[]): TextBlock[] {
   const groups: TextBlock[] = [];
-  for (const line of [...lines].sort((a, b) => a.rect.y - b.rect.y || a.rect.x - b.rect.x)) {
+  const ordered = [...lines].sort((a, b) => a.rect.y - b.rect.y || a.rect.x - b.rect.x);
+  const links = sentenceLinks(ordered);
+  for (const line of ordered) {
     const b = line.rect;
     let index = -1;
     for (let i = 0; i < groups.length; i++) {
@@ -116,7 +179,8 @@ export function groupWrappedLines(lines: TextLine[]): TextBlock[] {
       if (index < 0 || a.y > lastLine(groups[index]).rect.y) index = i;
     }
     const match = groups[index];
-    if (!match || match.text.length + line.text.length >= 1500 || !continues(match, line, lines)) {
+    if (!match || match.text.length + line.text.length >= 1500 ||
+        (links.get(line) !== lastLine(match) && !continues(match, line, lines))) {
       groups.push(line);
       continue;
     }
