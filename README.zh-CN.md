@@ -4,7 +4,7 @@
 
 适用于 Windows 和 macOS，支持边写边译、划词翻译和截图翻译。
 
-[下载最新版](https://github.com/Listen3/echo-type/releases/latest)
+[下载最新版](https://github.com/Listen3/echo-type/releases/latest) · [更新日志](./CHANGELOG.md)
 
 ## 快速上手
 
@@ -28,7 +28,7 @@
 
 ![框选京都酒店的英文接驳指南，原位查看中文路线和发车间隔](./docs/media/screenshot-translation.gif)
 
-- **本地翻译（默认）** 在设备上识别文字，只把识别出的文字交给当前翻译引擎。
+- **本地翻译（默认）** 使用内置的 PP-OCRv6 Tiny 识别文字，再按段落排版。截图保留在本机，只有识别出的文字会发给当前翻译引擎。模型按需加载，空闲 30 秒后关闭识别线程。参见[模型来源与许可](./public/ocr/NOTICE.txt)。
 - **云端图片翻译** 将框选区域的图片发送给阿里云百炼或有道智云。请避开敏感信息。
 
 macOS 首次截图时，点击「前往授权」，在「录屏与系统录音」中开启 EchoType，按系统提示重新打开应用后再截图。

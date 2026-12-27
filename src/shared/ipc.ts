@@ -57,8 +57,6 @@ export const ipc = {
     invoke<ArrayBuffer>("translate_screenshot_cloud", { selection }),
   testImageTranslationConnection: (draft?: { config: ScreenshotTranslateConfig; apiKey?: string; appId?: string }) =>
     invoke<TestConnectionResult>("test_image_translation_connection", { draft }),
-  screenshotChineseLines: () =>
-    invoke<{ text: string; x: number; y: number; width: number; height: number }[][]>("screenshot_chinese_lines"),
   dismissScreenshot: () => invoke<void>("dismiss_screenshot"),
   translateScreenshot: async (blocks: string[], onBlock: (index: number, text: string) => void) => {
     const progress = new Channel<[number, string]>(([index, text]) => onBlock(index, text));

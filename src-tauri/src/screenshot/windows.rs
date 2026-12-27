@@ -14,42 +14,6 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
 };
 
-pub fn chinese_lines(bgra: &[u8], width: u32, height: u32) -> Result<Vec<Vec<super::Word>>> {
-    ensure!(
-        width.max(height) <= OcrEngine::MaxImageDimension()?,
-        "截图尺寸过大"
-    );
-    let language = Language::CreateLanguage(&"zh-Hans-CN".into())?;
-    let engine = OcrEngine::TryCreateFromLanguage(&language)?;
-    let writer = DataWriter::new()?;
-    writer.WriteBytes(bgra)?;
-    let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
-        &writer.DetachBuffer()?,
-        BitmapPixelFormat::Bgra8,
-        width as i32,
-        height as i32,
-        BitmapAlphaMode::Ignore,
-    )?;
-    drop(writer);
-    let result = engine.RecognizeAsync(&bitmap)?.get()?;
-    let mut lines = Vec::new();
-    for line in result.Lines()? {
-        let mut words = Vec::new();
-        for word in line.Words()? {
-            let rect = word.BoundingRect()?;
-            words.push(super::Word {
-                text: word.Text()?.to_string(),
-                x: rect.X as u32,
-                y: rect.Y as u32,
-                width: rect.Width as u32,
-                height: rect.Height as u32,
-            });
-        }
-        lines.push(words);
-    }
-    Ok(lines)
-}
-
 pub fn probe_text_bgra(bgra: &[u8], width: u32, height: u32) -> Option<String> {
     if width == 0 || height == 0 || bgra.len() != width as usize * height as usize * 4 {
         return None;

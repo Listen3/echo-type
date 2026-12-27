@@ -1,6 +1,8 @@
+import { lineUnits, wrapLines } from "./wrap";
+
 export interface Rect { x: number; y: number; width: number; height: number }
 export interface Glyph { text: string; rect: Rect }
-export interface TextLine { text: string; rect: Rect; words: Rect[]; glyphs: Glyph[] }
+export interface TextLine { text: string; rect: Rect; words: Rect[]; glyphs: Glyph[]; startsList?: boolean; icon?: Rect }
 export interface TextBlock extends TextLine { lines?: TextLine[] }
 type RGB = [number, number, number];
 
@@ -100,12 +102,17 @@ function styleFor(image: ImageData, block: TextBlock) {
       }
     }
   }
+  // A ClearType fringe can outnumber the full strokes. Among the frequent
+  // colors choose the one with the strongest contrast across all channels.
+  const colors = [...histogram.values()];
+  const peak = Math.max(...colors.map(entry => entry.count));
   let score = 0;
-  for (const entry of histogram.values()) {
-    const value = entry.count * difference(entry.color, background);
-    if (value > score) {
+  for (const entry of colors) {
+    if (entry.count * 3 < peak) continue;
+    const contrast = entry.color.reduce((sum, c, i) => sum + Math.abs(c - background[i]), 0);
+    if (contrast > score) {
       ink = entry.color;
-      score = value;
+      score = contrast;
     }
   }
   const letters = block.glyphs.filter(({ text }) => /\p{L}/u.test(text));
@@ -126,23 +133,48 @@ function mix(from: RGB, to: RGB, fraction: number): RGB {
   return from.map((value, i) => value + (to[i] - value) * fraction) as RGB;
 }
 
+function matchesInk(color: RGB, fill: RGB, ink: RGB, delta: number) {
+  const opacity = Math.min(1, delta / Math.max(1, difference(ink, fill)));
+  return difference(color, mix(fill, ink, opacity)) <= 29;
+}
+
 // A colored link's underline is sometimes just below the OCR box. Include it
 // in the repair and the layout, but leave longer rules and borders alone.
-function includeUnderline(source: ImageData, box: Rect, ink: RGB): Rect {
-  if (Math.max(...ink) - Math.min(...ink) <= 35) return box;
+function includeUnderline(source: ImageData, box: Rect): Rect {
   const { x, y, width, height } = box;
   for (let row = y + height; row < Math.min(source.height, y + height + 5); row++) {
-    const matches = (col: number) => difference(pixel(source, col, row), ink) < 30;
-    if (!matches(x + Math.floor(width / 2)) || matches(x - 4) || matches(x + width + 3)) continue;
-    let count = 0;
-    for (let col = x; col < x + width; col++) if (matches(col)) count++;
-    if (count >= width * 0.85) return { ...box, height: row - y + 1 };
+    for (let col = x; col < x + width; col++) {
+      const color = pixel(source, col, row);
+      if (Math.max(...color) - Math.min(...color) <= 35) continue;
+      const start = col;
+      while (col + 1 < x + width && difference(pixel(source, col + 1, row), color) < 10) col++;
+      if (col - start < height || difference(pixel(source, start - 4, row), color) < 10 ||
+          difference(pixel(source, col + 4, row), color) < 10) continue;
+      // Inline links can have a different color from the rest of the line.
+      // Only erase a rule if the text directly above has matching strokes.
+      for (let i = start; i <= col; i++) {
+        if (difference(pixel(source, i, y + Math.floor(height / 2)), color) < 30) {
+          return { ...box, height: row - y + 1 };
+        }
+      }
+    }
   }
   return box;
 }
 
 function restoreBackground(source: ImageData, context: CanvasRenderingContext2D, box: Rect, glyphs: Glyph[],
   { background, ink }: ReturnType<typeof styleFor>) {
+  // In tight paragraphs padded samples can fall on neighboring text. A clean
+  // perimeter lets us erase just the OCR box without touching nearby controls.
+  const clearSides = isBlank(source, background, box.x - 1, box.y, 1, box.height, 1) &&
+    isBlank(source, background, box.x + box.width, box.y, 1, box.height, 1);
+  const clearAbove = isBlank(source, background, box.x, box.y - 1, box.width, 1, 1);
+  const clearBelow = isBlank(source, background, box.x, box.y + box.height, box.width, 1, 1);
+  if (clearSides && clearAbove && clearBelow) {
+    context.fillStyle = `rgb(${background.join(" ")})`;
+    context.fillRect(box.x, box.y, box.width, box.height);
+    return;
+  }
   const radius = Math.min(5, Math.max(3, Math.ceil(box.height / 6)));
   const padding = radius + 2;
   const left = Math.max(0, box.x - padding);
@@ -170,7 +202,7 @@ function restoreBackground(source: ImageData, context: CanvasRenderingContext2D,
   ));
   // Keep original samples immutable, but only read back the patch we're about to edit.
   const output = context.getImageData(left, top, width, height);
-  const uniform = [...rows, ...columns].every(([a, b]) =>
+  const uniform = (clearSides && (clearAbove || clearBelow)) || [...rows, ...columns].every(([a, b]) =>
     (!a || difference(a, background) < 2) && (!b || difference(b, background) < 2));
   if (uniform && (width < source.width || height < source.height)) {
     for (let y = 0; y < height; y++) {
@@ -179,9 +211,11 @@ function restoreBackground(source: ImageData, context: CanvasRenderingContext2D,
       for (let x = 0; x < width; x++) {
         const dx = Math.max(box.x - left - x, left + x - box.x - box.width + 1, 0);
         if (dx > radius) continue;
-        const color = pixel(source, left + x, top + y);
-        const fringe = dx <= 2 && dy <= 1 && difference(color, ink) <= difference(ink, background);
-        if ((dx || dy) && !fringe && difference(color, background) > (dx ? 42 : 68)) continue;
+        if (dx || dy) {
+          const color = pixel(source, left + x, top + y);
+          const delta = difference(color, background);
+          if (delta > (dx ? 42 : 68) && (dx > 2 || dy > 1 || !matchesInk(color, background, ink, delta))) continue;
+        }
         output.data.set(background, (y * width + x) * 4);
       }
     }
@@ -220,8 +254,7 @@ function restoreBackground(source: ImageData, context: CanvasRenderingContext2D,
         const original = pixel(source, left + x, top + y);
         const fill = backdrop(x, y);
         const delta = difference(original, fill);
-        const opacity = Math.min(1, delta / Math.max(1, difference(ink, fill)));
-        if (delta > 13 && difference(original, mix(fill, ink, opacity)) <= 29) core[y * width + x] = 1;
+        if (delta > 13 && matchesInk(original, fill, ink, delta)) core[y * width + x] = 1;
       }
     }
   }
@@ -356,6 +389,9 @@ function measureTypography(context: CanvasRenderingContext2D, image: ImageData, 
   // does not determine the size of every subsequent line.
   const glyphs = lines.flatMap((line, index) => {
     const letters = line.glyphs.filter(({ text, rect }) => /[\p{L}\p{N}]/u.test(text) && rect.height > 2);
+    // CTC word boundaries include varying amounts of whitespace. Comparing
+    // the complete Latin line avoids mistaking a few wide words for monospace.
+    if (letters.some(g => g.text.length > 1) && letters.every(g => /^[a-z0-9]+$/i.test(g.text))) return [line];
     return glyphsOnImage(image, letters, styles[index].background, styles[index].ink);
   });
   const samples = glyphs.length ? glyphs : lines;
@@ -387,7 +423,7 @@ function measureTypography(context: CanvasRenderingContext2D, image: ImageData, 
       Math.min(32 * rect.width / context.measureText(text).width, rect.height * 1.2));
     best.size = Math.max(best.size, percentile(sizes, 0.5));
   }
-  return { ...best, center, inkHeight, weight };
+  return { family: best.family, size: best.size, center, inkHeight, weight };
 }
 
 function centeredControl(image: ImageData, rect: Rect, background: RGB) {
@@ -416,31 +452,103 @@ function centeredControl(image: ImageData, rect: Rect, background: RGB) {
   return false;
 }
 
+const middle = (rect: Rect) => rect.y + rect.height / 2;
+
+function menuRows(blocks: TextBlock[]) {
+  const groups: TextBlock[][] = [];
+  for (const row of blocks) {
+    // Long checklist paragraphs use the normal document layout.
+    if (!row.icon || row.lines || row.rect.width > row.rect.height * 18) continue;
+    const icon = row.icon;
+    const group = groups.find(rows => {
+      const last = rows[rows.length - 1], prev = last.icon!;
+      const h = Math.max(last.rect.height, row.rect.height);
+      const step = middle(icon) - middle(prev);
+      if (Math.min(last.rect.height, row.rect.height) < h * 0.68) return false;
+      if (Math.abs(step) < h * 0.3) {
+        return Math.abs(middle(icon) - middle(rows[0].icon!)) < h * 0.3 &&
+          rows.some(r => Math.abs(r.icon!.x - icon.x) < h * 15);
+      }
+      const prior = rows.length > 1 ? middle(prev) - middle(rows[rows.length - 2].icon!) : step;
+      const tolerance = Math.max(3, h * 0.25);
+      return Math.abs(icon.x + icon.width / 2 - prev.x - prev.width / 2) <= tolerance &&
+        Math.abs(row.rect.x - rows[0].rect.x) <= tolerance &&
+        step > h && step < Math.max(h, icon.height, prev.height) * 4 &&
+        Math.abs(step - prior) < Math.max(step, prior) * 0.35;
+    });
+    if (group) group.push(row);
+    else groups.push([row]);
+  }
+  const menus = new Map<TextBlock, { x?: number; pitch: number; size: number; fitted: number; weight: number }>();
+  for (const rows of groups) {
+    if (rows.length < 2) continue;
+    const h = percentile(rows.map(r => r.rect.height), 0.5);
+    const horizontal = Math.abs(middle(rows[0].icon!) - middle(rows[1].icon!)) < h;
+    const pitch = horizontal ? h * 2 : Math.min(...rows.slice(1).map((r, i) => middle(r.icon!) - middle(rows[i].icon!)));
+    const size = Math.round(horizontal ? h * 1.05 : Math.min(h * 1.3, pitch * 0.67));
+    const x = horizontal ? undefined : Math.max(...rows.map(r => Math.max(r.rect.x, r.icon!.x + r.icon!.width + 3)));
+    const menu = { x, pitch, size, fitted: size, weight: horizontal ? 500 : 600 };
+    for (const row of rows) menus.set(row, menu);
+  }
+  return menus;
+}
+
+// Center share-sheet captions under their icons. Only borrow equal blank
+// margins inside a row of evenly spaced short labels.
+function captionMargin(source: ImageData, blocks: TextBlock[], block: TextBlock, background: RGB) {
+  const { x, y, width, height: h } = block.rect;
+  if (block.lines || block.icon || width > 5 * h || y < h * 2) return 0;
+  const centers = blocks.filter(b => !b.lines && !b.icon && b.rect.width <= 5 * h &&
+    Math.abs(middle(b.rect) - middle(block.rect)) < h * 0.3)
+    .map(b => b.rect.x + b.rect.width / 2).sort((a, b) => a - b);
+  if (centers.length < 3) return 0;
+  const step = (centers[centers.length - 1] - centers[0]) / (centers.length - 1);
+  if (step < h * 4 || !centers.every((c, i) =>
+    Math.abs(c - centers[0] - i * step) < h * 0.5 &&
+    !isBlank(source, background, Math.floor(c - h / 2), y - 2 * h, h, h, 24))) return 0;
+  const max = Math.min(x, source.width - x - width, (step - width) / 2 - 3);
+  let pad = 0;
+  while (pad + 1 <= max && isBlank(source, background, x - pad - 1, y, 1, h) &&
+      isBlank(source, background, x + width + pad, y, 1, h)) pad++;
+  return pad;
+}
+
 export function createTranslationRenderer(original: HTMLCanvasElement, blocks: TextBlock[]) {
   const context = original.getContext("2d")!;
   const source = context.getImageData(0, 0, original.width, original.height);
   const overflow: string[] = [];
+  const menus = menuRows(blocks);
+  const obstacles = blocks.flatMap(b => b.icon ? [b.rect, b.icon] : [b.rect]);
   const layouts = new Map<number, NonNullable<ReturnType<typeof prepare>>>();
 
   function prepare(index: number, replacement: string) {
     const block = blocks[index];
     const originalLines = block.lines ?? [block];
     const styles = originalLines.map((line) => styleFor(source, line));
-    const repairs = originalLines.map((line, i) => includeUnderline(source, line.rect, styles[i].ink));
-    const font = measureTypography(context, source, originalLines, styles);
-    const { x, y, width, height } = block.rect;
+    const repairs = originalLines.map(line => includeUnderline(source, line.rect));
+    const menu = menus.get(block);
+    const font = menu
+      ? { family: "system-ui, sans-serif", size: menu.size, inkHeight: menu.size, center: middle(block.icon!), weight: menu.weight }
+      : measureTypography(context, source, originalLines, styles);
+    const { y, width, height } = block.rect;
+    const pad = captionMargin(source, blocks, block, styles[0].background);
+    const x = menu?.x ?? block.rect.x - pad;
+    const origin = block.lines ? undefined : x;
     context.font = `${font.weight} ${font.size}px ${font.family}`;
     const measures = context.measureText(replacement);
     const targetWidth = Math.ceil(Math.max(measures.width, measures.actualBoundingBoxRight)) + 2;
-    const control = !block.lines && centeredControl(source, block.rect, styles[0].background);
+    const control = !menu && !block.lines && centeredControl(source, block.rect, styles[0].background);
     const isolated = blocks.length === 1 && !block.lines && width >= source.width * 0.65 &&
       source.height <= height * 4 && width >= height * 6;
     const documentText = !control && !isolated;
     // A button beside a short final line must not narrow the rest of the paragraph.
     const widths = originalLines.map(({ rect }, i) => {
-      const desired = documentText ? Math.ceil(targetWidth * 1.45) : targetWidth;
-      let right = block.lines ? x + width : Math.min(source.width, x + desired);
-      for (const { rect: neighbor } of blocks) {
+      if (pad) return width + 2 * pad;
+      const desired = block.lines
+        ? Math.max(width, Math.min(width * 1.6, targetWidth * 1.2 / originalLines.length))
+        : targetWidth * (documentText ? 1.45 : 1);
+      let right = Math.min(source.width - (menu ? 8 : 0), x + Math.ceil(desired));
+      for (const neighbor of obstacles) {
         if (neighbor.x >= rect.x + rect.width && neighbor.y < rect.y + rect.height &&
             neighbor.y + neighbor.height > rect.y) {
           right = Math.min(right, neighbor.x - 2);
@@ -449,54 +557,63 @@ export function createTranslationRenderer(original: HTMLCanvasElement, blocks: T
       let edge = rect.x + rect.width;
       while (edge < right && isBlank(source, styles[i].background, edge, rect.y, 1, rect.height)) edge++;
       if (edge < right && documentText) edge = Math.max(rect.x + rect.width, edge - 3);
-      return edge - x;
+      return edge - (menu?.x ?? rect.x);
     });
     let top = y, bottom = y + height;
     const focusLine = isolated && targetWidth < width;
-    const canExpand = documentText && (block.lines || widths[0] >= targetWidth);
+    const canExpand = documentText && (menu || block.lines || widths[0] >= targetWidth);
     // Share vertical gaps at their midpoint, independent of translation arrival order.
     // Scan the full intended line width so icons and rules also stop expansion.
     if (canExpand) {
       const margin = Math.ceil(font.inkHeight * 0.65);
-      let start = Math.max(0, top - margin), end = Math.min(source.height, bottom + margin);
-      for (const { rect } of blocks) {
+      const last = widths.length - 1;
+      const extra = block.lines && targetWidth > width * originalLines.length ? font.inkHeight : 0;
+      let start = Math.max(0, top - margin), end = Math.min(source.height, bottom + margin + extra);
+      if (menu) {
+        start = Math.max(start, Math.ceil(font.center - menu.pitch / 2) + 1);
+        end = Math.min(end, Math.floor(font.center + menu.pitch / 2) - 1);
+      }
+      for (const rect of obstacles) {
         if (rect.y + rect.height <= y) start = Math.max(start, Math.ceil((rect.y + rect.height + y) / 2) + 2);
         if (rect.y >= y + height) end = Math.min(end, Math.floor((rect.y + y + height) / 2) - 2);
       }
-      while (top > start && isBlank(source, styles[0].background, x, top - 1, widths[0], 1, 12)) top--;
-      const last = widths.length - 1;
+      while (top > start && isBlank(source, styles[0].background, origin ?? originalLines[0].rect.x, top - 1, widths[0], 1)) top--;
       bottom = Math.max(bottom, repairs[last].y + repairs[last].height);
-      while (bottom < end && isBlank(source, styles[last].background, x, bottom, widths[last], 1, 12)) bottom++;
+      while (bottom < end && isBlank(source, styles[last].background, origin ?? originalLines[last].rect.x, bottom, widths[last], 1)) bottom++;
     } else if (isolated) {
       const background = styles[0].background;
-      while (top > 0 && isBlank(source, background, x, top - 1, widths[0], 1, 12)) top--;
-      while (bottom < source.height && isBlank(source, background, x, bottom, widths[0], 1, 12)) bottom++;
+      while (top > 0 && isBlank(source, background, x, top - 1, widths[0], 1)) top--;
+      while (bottom < source.height && isBlank(source, background, x, bottom, widths[0], 1)) bottom++;
     } else if (!block.lines) {
       const singleLine = widths[0] >= targetWidth;
+      let start = singleLine ? y : Math.max(0, y - Math.ceil(height * 0.65));
       let limit = singleLine
         ? Math.min(source.height, y + Math.ceil(measures.actualBoundingBoxAscent + measures.actualBoundingBoxDescent) + 2)
         : source.height;
-      // Leave a gutter before the next row, including its background repair margin.
-      for (const { rect } of blocks) {
-        if (rect.y >= bottom && rect.x < x + widths[0] && rect.x + rect.width > x) {
+      // Wrapped labels can use the padding above and below, up to the next row.
+      for (const rect of obstacles) {
+        if (rect.x >= x + widths[0] || rect.x + rect.width <= x) continue;
+        if (rect.y + rect.height <= y) start = Math.max(start, Math.ceil((rect.y + rect.height + y) / 2) + 2);
+        if (rect.y >= bottom) {
           const reserve = Math.min((rect.y - bottom) / 2, rect.height * 0.65);
           limit = Math.min(limit, rect.y - Math.ceil(reserve) - 2);
         }
       }
+      while (top > start && isBlank(source, styles[0].background, x, top - 1, widths[0], 1)) top--;
       while (bottom < limit && isBlank(source, styles[0].background, x, bottom, widths[0], 1)) bottom++;
     }
-    // A blank margin outside a dense list must not enlarge just its first or last row.
-    const roomy = canExpand && Math.min(y - top, bottom - y - height) >= font.inkHeight * 0.23;
-    const layout = fitText(context, replacement, measures, font, widths, bottom - top, block.lines, focusLine, roomy);
+    const roomy = !menu && canExpand && (block.startsList || Math.min(y - top, bottom - y - height) >= font.inkHeight * 0.23);
+    const layout = fitText(context, replacement, measures, font, widths, bottom - top, block, focusLine, roomy, !!menu);
     if (!layout) {
       overflow[index] = replacement;
       return null;
     }
     originalLines.forEach((line, i) => restoreBackground(source, context, repairs[i], line.glyphs, styles[i]));
-    const centered = control && layout.lines.length === 1;
+    const centered = !!pad || (control && layout.lines.length === 1);
     const ink = median(styles.map((style) => style.ink));
-    const center = isolated ? font.center - (layout.lines.length - 1) * layout.lineHeight / 2 : font.center;
-    return { ...layout, ink, x, y: top, width: Math.max(...widths), center, bottom, centered, originalWidth: width };
+    if (menu && layout.lines.length === 1) menu.fitted = Math.min(menu.fitted, layout.px);
+    const center = isolated || menu ? font.center - (layout.lines.length - 1) * layout.lineHeight / 2 : font.center;
+    return { ...layout, ink, y: top, origin, originalLines, widths, center, bottom, centered, originalWidth: width + 2 * pad };
   }
 
   // Restore each patch once. Composite the text in reading order so later repairs
@@ -514,18 +631,34 @@ export function createTranslationRenderer(original: HTMLCanvasElement, blocks: T
       for (let i = 0; i < blocks.length; i++) {
         const layout = layouts.get(i);
         if (!layout) continue;
-        const { x, y, width, center, bottom, font, lines, lineHeight, ascent, glyphHeight, ink } = layout;
+        const { y, center, bottom, lines, lineHeight, ink } = layout;
+        let { font, ascent, glyphHeight } = layout;
+        const menu = menus.get(blocks[i]);
+        // Each item fits independently. A later long label can reduce the
+        // shared size without repeating the background repair.
+        if (menu && lines.length === 1 && menu.fitted < layout.px) {
+          font = `${menu.weight} ${menu.fitted}px system-ui, sans-serif`;
+          context.font = font;
+          const metrics = context.measureText(lines[0]);
+          ascent = metrics.actualBoundingBoxAscent;
+          glyphHeight = ascent + metrics.actualBoundingBoxDescent;
+        }
         const usedHeight = glyphHeight + (lines.length - 1) * lineHeight;
         const top = Math.max(y, Math.min(bottom - usedHeight, center - glyphHeight / 2));
         target.save();
-        target.beginPath();
-        target.rect(x, y, width, bottom - y);
-        target.clip();
         target.font = font;
         target.fillStyle = `rgb(${ink.join(" ")})`;
         lines.forEach((line, index) => {
+          const row = Math.min(index, layout.originalLines.length - 1);
+          const x = layout.origin ?? layout.originalLines[row].rect.x;
+          const width = layout.widths[row];
           const inset = layout.centered ? Math.max(0, (layout.originalWidth - target.measureText(line).width) / 2) : 0;
-          target.fillText(line, x + Math.round(inset), Math.round(top + ascent + index * lineHeight));
+          target.save();
+          target.beginPath();
+          target.rect(x, y, width, bottom - y);
+          target.clip();
+          target.fillText(line, x + Math.max(layout.left[index], Math.round(inset)), Math.round(top + ascent + index * lineHeight));
+          target.restore();
         });
         target.restore();
       }
@@ -533,7 +666,7 @@ export function createTranslationRenderer(original: HTMLCanvasElement, blocks: T
   };
 }
 
-function isBlank(source: ImageData, background: RGB, x: number, y: number, width: number, height: number, tolerance = 30) {
+function isBlank(source: ImageData, background: RGB, x: number, y: number, width: number, height: number, tolerance = 6) {
   for (let row = y; row < y + height; row++) {
     for (let column = x; column < x + width; column++) {
       if (difference(pixel(source, column, row), background) > tolerance) return false;
@@ -544,92 +677,56 @@ function isBlank(source: ImageData, background: RGB, x: number, y: number, width
 
 function fitText(context: CanvasRenderingContext2D, text: string, target: TextMetrics,
   { size, family, inkHeight, weight }: ReturnType<typeof measureTypography>, widths: number[], height: number,
-  sourceLines?: TextLine[], focusLine = false, roomy = false) {
-  const words = text.split(/\s+/u);
+  { lines: sourceLines, startsList }: TextBlock, focusLine: boolean, roomy: boolean, menu: boolean) {
   const targetHeight = target.actualBoundingBoxAscent + target.actualBoundingBoxDescent;
-  const normal = Math.max(1, size * Math.min(1, (inkHeight + (inkHeight <= 12 ? 2 : 1)) / Math.max(1, targetHeight)));
-  const fontAt = (px: number) => roomy && px > normal * 1.15
-    ? `${Math.max(weight, 600)} ${px.toFixed(2)}px system-ui, sans-serif`
-    : `${weight} ${px.toFixed(2)}px ${family}`;
-  const preferred = roomy ? Math.min(normal * 1.75, size * 1.4, inkHeight * 1.85) : focusLine
+  const normal = menu ? size : Math.max(1, size * Math.min(1, (inkHeight + (inkHeight <= 12 ? 2 : 1)) / Math.max(1, targetHeight)));
+  // Keep list items aligned with their original numbers, even for Latin-to-CJK text.
+  const preferred = roomy && startsList ? Math.round(Math.max(size, inkHeight) * 1.05)
+    : roomy ? Math.min(normal * 1.75, size * (sourceLines ? 1.2 : 1.4), inkHeight * 1.85) : focusLine
     ? Math.max(normal, size * Math.min(1.25, (height - 2) / Math.max(1, targetHeight), (widths[0] - 2) / target.width))
     : normal;
-  const minimum = Math.min(normal, Math.max(7, normal * 0.75));
+  const minimum = Math.min(normal, Math.max(7, normal * (menu ? 0.7 : 0.75)));
   const pitch = sourceLines
     ? (sourceLines[sourceLines.length - 1].rect.y - sourceLines[0].rect.y) / (sourceLines.length - 1)
     : 0;
+  // Moving baselines around an indent or a side control could paint over it.
+  const fixedRows = sourceLines?.some(({ rect }, i) =>
+    Math.abs(rect.x - sourceLines[0].rect.x) > 3 || Math.abs(widths[i] - widths[0]) > 3);
+
+  text = text.replace(/\s+/gu, " ");
+  let parts: string[] | undefined;
   for (let px = preferred; px >= minimum - 0.01; px = px === minimum ? 0 : Math.max(minimum, px - 1)) {
-    const font = fontAt(px);
+    const enlarged = roomy && !startsList && px > normal * 1.15;
+    const font = `${enlarged ? Math.max(600, weight) : weight} ${px.toFixed(2)}px ${enlarged ? "system-ui, sans-serif" : family}`;
     context.font = font;
-    let lines = wrapText(context, words, widths);
-    if (!lines || (sourceLines && lines.length > sourceLines.length)) continue;
-    if ((focusLine || (roomy && !sourceLines && px > normal)) && lines.length > 1) continue;
-    if (sourceLines && lines.length > 1 && context.measureText(lines[lines.length - 1]).width < widths[0] * 0.35) {
-      const balancedWidth = Math.ceil(context.measureText(text).width / lines.length * 1.08);
-      const balanced = wrapText(context, words, widths.map((w) => Math.min(w, balancedWidth)));
-      if (balanced?.length === lines.length) {
-        lines = balanced;
-        // Prefer a nearby clause boundary to splitting a Chinese word across two lines.
-        for (let i = 0; i < lines.length - 1; i++) {
-          const tail = lines[i].match(/[，。！？；：]([^，。！？；：\s]{1,4})$/u)?.[1];
-          if (!tail || tail.length * 3 > lines[i].length) continue;
-          const next = tail + lines[i + 1];
-          if (context.measureText(next).width > widths[i + 1]) continue;
-          lines[i] = lines[i].slice(0, -tail.length);
-          lines[i + 1] = next;
-        }
+    const single = focusLine || (menu && px > minimum) || (roomy && !sourceLines && px > normal);
+    const measured = context.measureText(text);
+    let lines: string[] | null = [text];
+    const available = widths.slice();
+    if (Math.max(measured.width, measured.actualBoundingBoxRight) + Math.max(0, measured.actualBoundingBoxLeft) > widths[0]) {
+      if (single) continue;
+      if (!fixedRows && (!sourceLines || px <= normal * 1.05)) {
+        while (available.length < height / px) available.push(widths[widths.length - 1]);
       }
+      if (available.length === 1) continue;
+      parts ??= lineUnits(text);
+      const measure = (value: string) => context.measureText(value).width;
+      lines = wrapLines(parts, available, measure, px === minimum);
+      if (!lines) continue;
     }
+
     const metrics = lines.map((line) => context.measureText(line));
-    const ascent = Math.max(...metrics.map((metric) => metric.actualBoundingBoxAscent));
-    const descent = Math.max(...metrics.map((metric) => metric.actualBoundingBoxDescent));
+    const left = metrics.map(m => Math.max(0, Math.ceil(m.actualBoundingBoxLeft)));
+    if (metrics.some((m, i) => left[i] + Math.max(m.width, m.actualBoundingBoxRight) > available[i])) continue;
+    const ascent = Math.max(...metrics.map(m => m.actualBoundingBoxAscent));
+    const descent = Math.max(...metrics.map(m => m.actualBoundingBoxDescent));
     const glyphHeight = ascent + descent;
-    const lineHeight = Math.max(glyphHeight + (roomy && px > normal ? Math.ceil(px * 0.15) : 1), pitch || Math.ceil(px * 1.12));
+    const leading = Math.max(1, Math.round(px * 0.14));
+    const natural = Math.max(glyphHeight + leading, Math.ceil(px * 1.12));
+    const lineHeight = pitch && lines.length <= widths.length ? Math.max(pitch, glyphHeight + leading) : natural;
     if (glyphHeight + (lines.length - 1) * lineHeight <= height) {
-      return { font, lines, lineHeight, ascent, glyphHeight };
+      return { font, lines, lineHeight, ascent, glyphHeight, left, px };
     }
   }
   return null;
-}
-
-function wrapText(context: CanvasRenderingContext2D, words: string[], widths: number[]) {
-  const lines: string[] = [];
-  const fits = (text: string, row = lines.length) => {
-    const measured = context.measureText(text);
-    return Math.max(measured.width, measured.actualBoundingBoxRight) <= (widths[row] ?? widths[0]);
-  };
-  let line = "";
-  for (const word of words) {
-    const next = line ? `${line} ${word}` : word;
-    if (fits(next)) {
-      line = next;
-      continue;
-    }
-    // Keep a short parenthesized identifier such as (ACC 001) on one line.
-    const suffix = line.match(/[（(][A-Z0-9-]{1,10}$/i)?.[0];
-    if (suffix && line !== suffix && /^\d+[）)]/.test(word) && fits(`${suffix} ${word}`, lines.length + 1)) {
-      lines.push(line.slice(0, -suffix.length).trimEnd());
-      line = `${suffix} ${word}`;
-      continue;
-    }
-    if (line) lines.push(line);
-    line = "";
-    for (const char of word) {
-      if (!fits(line + char)) {
-        if (!line || !fits(char, lines.length + 1)) return null;
-        const last = Array.from(line).pop()!;
-        // Keep closing punctuation with its preceding character on a wrapped CJK line.
-        if (/[，。！？、：；）】》」』]/u.test(char) && line !== last && fits(last + char, lines.length + 1)) {
-          lines.push(line.slice(0, -last.length));
-          line = last;
-        } else {
-          lines.push(line);
-          line = "";
-        }
-      }
-      line += char;
-    }
-  }
-  if (line) lines.push(line);
-  return lines;
 }

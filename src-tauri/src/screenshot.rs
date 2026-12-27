@@ -29,15 +29,6 @@ mod windows;
 #[path = "screenshot/macos.rs"]
 mod macos;
 
-#[derive(serde::Serialize)]
-pub struct Word {
-    text: String,
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-}
-
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BeginPayload {
@@ -55,7 +46,6 @@ pub struct ScreenshotState {
     ready: watch::Sender<bool>,
     session: Mutex<Option<CaptureSession>>,
     session_seq: AtomicU64,
-    lines: Mutex<Vec<Vec<Word>>>,
     #[cfg(windows)]
     screen: Mutex<Option<image::RgbaImage>>,
     #[cfg(target_os = "macos")]
@@ -90,7 +80,6 @@ impl ScreenshotState {
         if let Some(session) = self.session.lock().expect("screenshot lock").take() {
             session.cancel.cancel();
         }
-        self.lines.lock().expect("screenshot lock").clear();
         #[cfg(windows)]
         self.screen.lock().expect("screenshot lock").take();
     }
@@ -400,7 +389,7 @@ pub async fn crop_screenshot(
     }
 
     #[cfg(windows)]
-    let (png, lines) = {
+    let png = {
         use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
         let image = state
             .screenshot
@@ -416,20 +405,13 @@ pub async fn crop_screenshot(
                 .to_image()
                 .into_raw();
             drop(image);
-            // Read BGRA directly so OCR does not need a second IPC transfer or PNG decode.
-            // Wide crops can contain a full sentence even when only one line tall.
-            let lines = if h >= 120 || w >= 480 {
-                windows::chinese_lines(&pixels, w, h).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
             for pixel in pixels.chunks_exact_mut(4) {
                 pixel.swap(0, 2);
                 pixel[3] = 255;
             }
             let mut png = Vec::new();
             PngEncoder::new(&mut png).write_image(&pixels, w, h, ExtendedColorType::Rgba8)?;
-            Ok((png, lines))
+            Ok(png)
         })
         .await
         .map_err(|error| error.to_string())?
@@ -456,27 +438,10 @@ pub async fn crop_screenshot(
     #[cfg(not(any(windows, target_os = "macos")))]
     let png: Vec<u8> = return Err("截图翻译支持 Windows 和 macOS".into());
 
-    #[cfg(windows)]
-    let mut pending = state.screenshot.lines.lock().expect("screenshot lock");
     if cancel.is_cancelled() {
         return Err("截图已取消".into());
     }
-    #[cfg(windows)]
-    {
-        *pending = lines;
-    }
     Ok(tauri::ipc::Response::new(png))
-}
-#[tauri::command]
-pub fn screenshot_chinese_lines(
-    window: WebviewWindow,
-    state: State<'_, AppState>,
-) -> Result<Vec<Vec<Word>>, String> {
-    check_window(&window)?;
-    state.screenshot.session()?;
-    Ok(std::mem::take(
-        &mut *state.screenshot.lines.lock().expect("screenshot lock"),
-    ))
 }
 
 #[tauri::command]
@@ -500,33 +465,80 @@ pub async fn translate_screenshot(
     }
     let cfg = state.config_store.get();
     let provider = configured_provider(&state, &cfg)?;
+    let requests = screenshot_requests(blocks, &cfg);
+    let cancel = state.screenshot.session()?;
+    translate_blocks(provider.as_ref(), requests, cancel, |index, text| {
+        let _ = progress.send((index, text.to_owned()));
+    })
+    .await
+}
+
+// A path like "Edit > Copy" is too short for reliable language detection.
+// Only use menu headings when their rows dominate the selected text.
+fn menu_language(rows: &[String]) -> Option<&'static str> {
+    let mut total = 0;
+    let mut scores = [0; 4];
+    for row in rows {
+        let letters = row.chars().filter(|c| c.is_alphabetic()).count();
+        total += letters;
+        let Some((heading, _)) = row.split_once(['>', '›', '»', '→', '＞']) else {
+            continue;
+        };
+        let language = match heading.trim().to_lowercase().as_str() {
+            "file" | "edit" | "view" | "tools" | "window" | "help" | "settings" | "run" => 0,
+            "fichier" | "édition" | "affichage" | "outils" | "fenêtre" | "aide" | "paramètres" => 1,
+            "datei" | "bearbeiten" | "ansicht" | "extras" | "fenster" | "hilfe" | "einstellungen" => 2,
+            "archivo" | "editar" | "ver" | "herramientas" | "ventana" | "ayuda" | "ajustes" => 3,
+            _ => continue,
+        };
+        scores[language] += letters;
+    }
+    ["en", "fr", "de", "es"]
+        .into_iter()
+        .zip(scores)
+        .find_map(|(lang, score)| (score * 2 > total).then_some(lang))
+}
+
+fn screenshot_requests(blocks: Vec<String>, cfg: &AppConfig) -> Vec<TranslateRequest> {
+    let mut source = cfg.source_lang.as_str();
+    if source == "auto" {
+        source = menu_language(&blocks).unwrap_or(source);
+    }
     let pair = resolve_lang_pair(
         &blocks.join(" "),
-        &cfg.source_lang,
+        source,
         &cfg.target_lang,
         &cfg.secondary_lang,
         cfg.auto_bidirectional,
     );
-    let cancel = state.screenshot.session()?;
-    let requests = blocks
+    blocks
         .into_iter()
         .map(|text| {
-            let source_lang = if cfg.source_lang == "auto" {
-                detect_language(&text).unwrap_or_else(|| pair.source_lang.clone())
+            let mut source_lang = if cfg.source_lang == "auto" {
+                menu_language(std::slice::from_ref(&text))
+                    .map(str::to_owned)
+                    .or_else(|| detect_language(&text))
+                    .unwrap_or_else(|| pair.source_lang.clone())
             } else {
                 pair.source_lang.clone()
             };
+            // A short mixed label may look English in isolation. If the page
+            // is Chinese, don't skip its Han text as already translated.
+            if cfg.source_lang == "auto"
+                && pair.source_lang == "zh"
+                && source_lang == "en"
+                && langs_equivalent(&source_lang, &pair.target_lang)
+                && text.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c))
+            {
+                source_lang = pair.source_lang.clone();
+            }
             TranslateRequest {
                 text,
                 source_lang,
                 target_lang: pair.target_lang.clone(),
             }
         })
-        .collect();
-    translate_blocks(provider.as_ref(), requests, cancel, |index, text| {
-        let _ = progress.send((index, text.to_owned()));
-    })
-    .await
+        .collect()
 }
 
 fn cloud_needs_probe(cfg: &AppConfig) -> bool {
@@ -763,6 +775,26 @@ mod tests {
 
     use crate::{config::ProviderId, translator::ProviderKind};
 
+    #[test]
+    fn mixed_labels_follow_the_chinese_page_but_english_names_stay_english() {
+        let mut cfg = AppConfig {
+            source_lang: "auto".into(),
+            target_lang: "en".into(),
+            secondary_lang: "zh".into(),
+            auto_bidirectional: true,
+            ..AppConfig::default()
+        };
+        let labels = || vec!["review一下".into(), "试试效果并检查设置。".into(), "Windows".into()];
+        let requests = screenshot_requests(labels(), &cfg);
+        assert_eq!(requests[0].source_lang, "zh");
+        assert_eq!(requests[0].text, "review一下");
+        assert_eq!(requests[1].source_lang, "zh");
+        assert_eq!(requests[2].source_lang, "en");
+        assert!(requests.iter().all(|r| r.target_lang == "en"));
+        cfg.source_lang = "fr".into();
+        assert!(screenshot_requests(labels(), &cfg).iter().all(|r| r.source_lang == "fr"));
+    }
+
     #[derive(Default)]
     struct MockProvider {
         calls: Mutex<Vec<String>>,
@@ -812,6 +844,66 @@ mod tests {
                 target_lang: "zh".into(),
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn english_menu_translates_to_chinese_even_with_a_clipped_chinese_heading() {
+        let cfg = AppConfig::default();
+        let labels = ["窄选区", "File > Open", "File > Save As", "Edit > Copy", "View > Layout"];
+        let route = |rows: &[&str]| {
+            screenshot_requests(rows.iter().map(|s| s.to_string()).collect(), &cfg)
+        };
+        let input = route(&labels);
+        assert_eq!(input[0].source_lang, "zh");
+        assert_eq!(input[0].target_lang, "zh");
+        assert_eq!(input[1..], requests(&labels[1..]));
+        assert_eq!(route(&labels[1..]), requests(&labels[1..]));
+        for label in &labels[1..] {
+            assert_eq!(route(&[label]), requests(&[label]));
+        }
+
+        let provider = MockProvider::default();
+        let output = translate_blocks(&provider, input, CancellationToken::new(), |_, _| {})
+            .await
+            .unwrap();
+        assert_eq!(provider.calls.lock().unwrap().len(), 4);
+        assert_eq!(output[0].as_deref(), Some("窄选区"));
+        for (line, label) in output[1..].iter().zip(&labels[1..]) {
+            assert_eq!(line, &Some(format!("译 {label}")));
+        }
+    }
+
+    #[test]
+    fn menu_direction_respects_other_languages_and_manual_settings() {
+        let mut cfg = AppConfig::default();
+        for (text, expected) in [
+            ("Fichier > Ouvrir", "fr"),
+            ("Datei > Öffnen", "de"),
+            ("Editar > Copiar", "es"),
+            ("文件 > 打开", "zh"),
+            ("Bonjour le monde", "fr"),
+        ] {
+            let req = &screenshot_requests(vec![text.into()], &cfg)[0];
+            assert_eq!(req.source_lang, expected, "{text}");
+            assert_eq!(req.target_lang, "en", "{text}");
+        }
+        assert_eq!(menu_language(&["Ver. 2.0".into(), "La file".into()]), None);
+        assert_eq!(
+            menu_language(&["File > Open".into(), "请在这个菜单中选择要打开的文件。".into()]),
+            None
+        );
+        assert_eq!(menu_language(&["EDIT › Preferences".into()]), Some("en"));
+        let menu = || vec!["Edit > Copy".into(), "View > Layout".into()];
+        std::mem::swap(&mut cfg.target_lang, &mut cfg.secondary_lang);
+        assert!(screenshot_requests(menu(), &cfg).iter().all(|r| r.target_lang == "zh"));
+        std::mem::swap(&mut cfg.target_lang, &mut cfg.secondary_lang);
+        cfg.auto_bidirectional = false;
+        assert!(screenshot_requests(menu(), &cfg).iter().all(|r| r.target_lang == "en"));
+        cfg.auto_bidirectional = true;
+        cfg.source_lang = "fr".into();
+        assert!(screenshot_requests(menu(), &cfg)
+            .iter()
+            .all(|r| r.source_lang == "fr" && r.target_lang == "en"));
     }
 
     #[tokio::test]

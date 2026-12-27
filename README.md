@@ -4,7 +4,7 @@ English · [简体中文](./README.zh-CN.md)
 
 Translate drafts, selected text, and screenshots on Windows and macOS.
 
-[Download the latest release](https://github.com/Listen3/echo-type/releases/latest)
+[Download the latest release](https://github.com/Listen3/echo-type/releases/latest) · [Changelog](./CHANGELOG.md)
 
 ## Get started
 
@@ -28,7 +28,7 @@ Supports **DeepL**, **Tencent Cloud TMT**, and **OpenAI-compatible endpoints** i
 
 ![Selecting a Kyoto hotel shuttle guide and reading the route and departure interval in Chinese](./docs/media/screenshot-translation.gif)
 
-- **Local OCR (default)** reads text on your device. Only the recognized text goes to your current translation engine.
+- **Local OCR (default)** uses the bundled PP-OCRv6 Tiny models and lays out translations by paragraph. The screenshot stays on your device. Only recognized text goes to your current translation engine. The OCR worker loads on demand and shuts down after 30 seconds of inactivity. See [model sources and licenses](./public/ocr/NOTICE.txt).
 - **Cloud image translation** sends the selected image to Alibaba Cloud Model Studio or Youdao. Keep sensitive information outside the selection.
 
 On macOS, allow EchoType under **Screen & System Audio Recording** when taking your first screenshot. Reopen the app if prompted, then try again.

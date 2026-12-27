@@ -1,25 +1,23 @@
 {
   "name": "echotype",
   "private": true,
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Type in your language, echo in any language. Cross-platform type-while-translating desktop assistant.",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "test:screenshot": "node --experimental-strip-types --test tests/*.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.0",
     "@tauri-apps/plugin-global-shortcut": "^2.3.0",
-    "@tesseract.js-data/chi_sim": "^1.0.0",
-    "@tesseract.js-data/eng": "^1.0.0",
     "lucide-react": "^0.511.0",
+    "onnxruntime-web": "1.31.1",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0",
-    "tesseract.js": "6.0.1",
-    "tesseract.js-core": "6.0.0"
+    "react-dom": "^19.1.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.0",

@@ -998,7 +998,6 @@ pub fn run() {
             screenshot::start_screenshot,
             screenshot::screenshot_ready,
             screenshot::crop_screenshot,
-            screenshot::screenshot_chinese_lines,
             screenshot::dismiss_screenshot,
             screenshot::translate_screenshot,
             screenshot::translate_screenshot_cloud,

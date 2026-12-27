@@ -1,0 +1,22 @@
+EchoType local screenshot OCR
+
+PP-OCRv6 Tiny
+Copyright (c) 2016 PaddlePaddle Authors. All rights reserved.
+Copyright (c) 2021 RapidOCR Authors. All rights reserved.
+Licensed under Apache-2.0, included in LICENSE-RapidOCR.txt.
+
+The detection and recognition models come from RapidOCR's ONNX conversion
+of PaddleOCR. The detector is unmodified. EchoType extracts dict.txt from
+the recognition model's character metadata and adds ArgMax and ReduceMax
+to that model. This returns a label and a probability per time step, with
+no changes to trained weights. See scripts/prepare-ocr.py in the source tree.
+
+https://github.com/PaddlePaddle/PaddleOCR
+https://github.com/RapidAI/RapidOCR/blob/main/python/rapidocr/default_models.yaml
+https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/det/PP-OCRv6_det_tiny.onnx
+https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_tiny.onnx
+
+ONNX Runtime Web
+Copyright (c) Microsoft Corporation.
+Licensed under MIT, included in LICENSE-ONNXRuntime.txt.
+https://github.com/microsoft/onnxruntime
