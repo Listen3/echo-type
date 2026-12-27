@@ -155,6 +155,14 @@ mod tests {
     }
 
     #[test]
+    fn chinese_prose_with_english_software_names_translates_to_english() {
+        let line = "使用 Python 在 Blender 4.2 中创建场景，共有 12 个模型、256 种材质。";
+        let pair = resolve_lang_pair(line, "auto", "en", "zh", true);
+        assert_eq!(pair.source_lang, "zh");
+        assert_eq!(pair.target_lang, "en");
+    }
+
+    #[test]
     fn bidirectional_flips_target_when_input_matches_target() {
         let pair1 = resolve_lang_pair("你好世界", "auto", "en", "zh", true);
         assert_eq!(pair1.source_lang, "zh");

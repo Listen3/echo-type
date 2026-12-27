@@ -7,7 +7,7 @@ type Candidate = TextBlock & { confidence: number };
 type OcrWord = Glyph & { confidence: number; glyphs: Glyph[]; inkHeight: number };
 const iconSymbol = /[\p{So}\p{Sm}\p{Sk}]/u;
 const han = /\p{Script=Han}/u;
-const punctuation = /^[、，。！？：；…“”‘’（）《》「」『』【】]+$/u;
+const punctuation = /^[、，。．！？：；…“”‘’（）《》「」『』【】]+$/u;
 let engine: Promise<Worker> | undefined;
 let queue: Promise<unknown> = Promise.resolve();
 let idleTimer: number | undefined;
@@ -79,11 +79,13 @@ function joinsLabel(previous: OcrWord, word: OcrWord) {
   const gap = word.rect.x - previous.rect.x - previous.rect.width;
   if (han.test(previous.text) && han.test(word.text)) return gap <= bigger * 0.85;
   if (/\w\+\w/.test(previous.text) || /\w\+\w/.test(word.text)) return gap <= Math.max(bigger, smaller * 1.25);
-  // A word like "we" can be only two-thirds as tall as "will" in the same font.
-  // Keep normal spaces within an OCR line, but split widely spaced UI labels.
+  // Full-width punctuation may be boxed separately or attached to a number.
+  if ((/^[、，。！？：；]$/u.test(previous.text) && /^[\d\p{Script=Han}]/u.test(word.text)) ||
+      (han.test(previous.text) && /^[、，：；]\d/u.test(word.text))) return gap <= bigger;
   if (punctuation.test(previous.text) || punctuation.test(word.text)) {
     return gap <= Math.max(4, bigger * 0.75);
   }
+  // A word like "we" can be only two-thirds as tall as "will" in the same font.
   const a = previous.rect.height, b = word.rect.height;
   if (bigger > smaller * 1.7 && Math.max(a, b) > Math.min(a, b) * 1.45) {
     return gap <= Math.max(4, smaller * 0.6);
@@ -96,6 +98,7 @@ function joinsLabel(previous: OcrWord, word: OcrWord) {
 
 function textBlock(group: OcrWord[]): Candidate {
   const text = group.map(word => word.text).join(" ")
+    .replace(/(\d)\s+[.．]\s*(?=\d)/gu, "$1.")
     .replace(/([\p{Script=Han}」』】）》”’])\s+(?=[\p{Script=Han}「『【（《“‘])/gu, "$1")
     .replace(/\s+([、，。！？：；…”’）》」』】])/gu, "$1")
     .replace(/([、，。！？：；…“‘（《「『【])\s+/gu, "$1");
@@ -109,9 +112,25 @@ function textBlock(group: OcrWord[]): Candidate {
   };
 }
 
-// Use native word bounds on Chinese documents. Latin pages, small labels and
-// mixed-language UIs keep the existing Tesseract path.
-async function chineseDocument() {
+// Windows may return two numeric words for a version like "5.2". Only reconnect
+// them if the narrow gap actually contains a dot at the baseline.
+function decimalPoint(image: HTMLCanvasElement, left: Rect, right: Rect) {
+  const x = left.x + left.width, gap = right.x - x;
+  const height = Math.min(left.height, right.height);
+  if (gap < 3 || gap > height * 0.55 || Math.abs(left.y - right.y) > 2) return false;
+  const { data } = image.getContext("2d")!.getImageData(x, left.y, gap, height);
+  const luma = (i: number) => (data[i] + 2 * data[i + 1] + data[i + 2]) / 4;
+  const background = luma(0);
+  let ink = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    if (Math.abs(luma(i) - background) < 60) continue;
+    if (i < data.length * 0.7) return false;
+    ink++;
+  }
+  return ink >= 2 && ink <= gap * height * 0.12;
+}
+
+async function chineseDocument(image: HTMLCanvasElement) {
   const lines = await ipc.screenshotChineseLines().catch(() => null);
   if (!lines?.length) return [];
   const blocks: Candidate[] = [];
@@ -124,6 +143,8 @@ async function chineseDocument() {
         confidence: 100, glyphs: [{ text, rect }],
       };
       const previous = group[group.length - 1];
+      if (previous && /^\d+$/.test(previous.text) && /^\d+$/.test(text) &&
+          decimalPoint(image, previous.rect, rect)) word.text = "." + text;
       if (previous && !joinsLabel(previous, word)) {
         blocks.push(textBlock(group));
         group = [];
@@ -133,8 +154,17 @@ async function chineseDocument() {
     if (group.length) blocks.push(textBlock(group));
   }
   const prose = blocks.filter(b => /\p{L}/u.test(b.text));
-  if (prose.length < 2 || prose.some(b => !han.test(b.text) || b.rect.height < 12 ||
+  if (prose.some(b => !han.test(b.text) || b.rect.height < 12 ||
       /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(b.text))) return [];
+  if (prose.length === 1) {
+    const { text, rect } = prose[0];
+    if ((text.match(/\p{Script=Han}/gu)?.length ?? 0) < 10) return [];
+    // The outermost antialiased pixels can otherwise block wrapping into empty rows.
+    if (rect.y > 0 && rect.y + rect.height < image.height) {
+      rect.y--;
+      rect.height += 2;
+    }
+  }
   return prose;
 }
 
@@ -175,7 +205,7 @@ function extractBlocks(data: Page, scale: number, padding: number, offsetX = 0, 
             });
           // A large gap usually separates controls or table columns.
           const groups: typeof words[] = [];
-          const numeric = (word?: OcrWord) => word && /^[(（]?\d[\d.,:%/]*[);；）,.]?$/.test(word.text);
+          const numeric = (word?: OcrWord) => word && /^[、，：；(（]?\d[\d.,:%/]*[、，。);；）,.]?$/.test(word.text);
           for (const [index, word] of words.entries()) {
             const previousWord = words[index - 1];
             const nextWord = words[index + 1];
@@ -379,7 +409,7 @@ function highlightLightText(image: ImageData, scale: number) {
 function recognitionScale(image: HTMLCanvasElement) {
   const { width, height } = image;
   const limit = 3200 / Math.max(width, height);
-  if (height >= 150 || limit <= 2) return Math.min(2, limit);
+  if (height >= 150 || limit <= 1) return Math.min(2, limit);
   const { data } = image.getContext("2d")!.getImageData(0, 0, width, height);
   let rows = 0;
   const luma = (i: number) => data[i] * 54 + data[i + 1] * 183 + data[i + 2] * 19;
@@ -390,7 +420,8 @@ function recognitionScale(image: HTMLCanvasElement) {
       if (Math.abs(luma(i) - luma(i - 4)) > 36 * 256) edges++;
     }
     rows = edges >= 6 ? rows + 1 : 0;
-    if (rows >= 18) return 2;
+    // Avoid fractional scaling of already legible wide lines: it can erase decimal points.
+    if (rows >= 18) return limit < 2 ? 1 : 2;
   }
   return Math.min(3, limit);
 }
@@ -425,7 +456,8 @@ async function readBlocks(worker: Worker, image: HTMLCanvasElement, canvas: HTML
   if (mode !== "original") context.putImageData(light, padding, padding);
   let region = mode === "bands" ? null : lightTextRegion(light, scale, mode === "inverted" ? 128 : 205);
   // Sparse mode is better for scattered UI labels but can omit sentence punctuation.
-  const single = image.height < 72 && image.width > image.height * 3;
+  const single = image.width > image.height * 3 &&
+    (image.height < 72 || (image.height < 150 && lines === 1));
   const page = mode !== "bands" && !region && lines >= 4;
   await worker.setParameters({ tessedit_pageseg_mode: single ? PSM.SINGLE_LINE : page ? PSM.AUTO : PSM.SPARSE_TEXT });
   const read = async (x = 0, y = 0) =>
@@ -471,8 +503,8 @@ async function readBlocks(worker: Worker, image: HTMLCanvasElement, canvas: HTML
 
 export async function recognizeScreenshot(image: HTMLCanvasElement, signal?: AbortSignal): Promise<TextBlock[]> {
   signal?.throwIfAborted();
-  if (image.height >= 120 && /Windows/.test(navigator.userAgent)) {
-    const native = await chineseDocument();
+  if (/Windows/.test(navigator.userAgent)) {
+    const native = await chineseDocument(image);
     signal?.throwIfAborted();
     if (native.length) return native;
   }

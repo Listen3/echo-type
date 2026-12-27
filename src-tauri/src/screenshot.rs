@@ -417,7 +417,8 @@ pub async fn crop_screenshot(
                 .into_raw();
             drop(image);
             // Read BGRA directly so OCR does not need a second IPC transfer or PNG decode.
-            let lines = if h >= 120 {
+            // Wide crops can contain a full sentence even when only one line tall.
+            let lines = if h >= 120 || w >= 480 {
                 windows::chinese_lines(&pixels, w, h).unwrap_or_default()
             } else {
                 Vec::new()
