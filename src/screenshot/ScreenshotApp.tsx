@@ -7,31 +7,136 @@ import { groupWrappedLines } from "./paragraphs";
 import { createTranslationRenderer, decodeScreenshot, type Rect } from "./render";
 
 type Point = { x: number; y: number };
-type Drag = { start: Point; end: Point };
+type Drag = {
+  pointerId: number;
+  bounds: DOMRect;
+  start: Point;
+  end: Point;
+  frame: number;
+  dpr: number;
+  layerSize: number;
+};
 
 function formatError(reason: unknown): string {
   if (reason instanceof Error && reason.message) return reason.message;
   return String(reason).replace(/^Error:\s*/i, "");
 }
 
-function selection({ start, end }: Drag): Rect {
+function selection(start: Point, end: Point): Rect {
   return {
     x: Math.min(start.x, end.x), y: Math.min(start.y, end.y),
     width: Math.abs(end.x - start.x), height: Math.abs(end.y - start.y),
   };
 }
 
-function point(event: PointerEvent<HTMLElement>): Point {
-  const rect = event.currentTarget.getBoundingClientRect();
+function point(event: PointerEvent<HTMLElement>, rect: DOMRect): Point {
   return {
     x: Math.max(0, Math.min(rect.width, event.clientX - rect.left)),
     y: Math.max(0, Math.min(rect.height, event.clientY - rect.top)),
   };
 }
 
+// Move solid layers instead of repainting a viewport-sized shadow on every frame.
+function drawSelection(target: HTMLElement, { bounds, start, end, dpr, layerSize }: Drag) {
+  const area = selection(start, end);
+  if (!area.width || !area.height) {
+    target.style.backgroundColor = "";
+    for (const layer of target.children) (layer as HTMLElement).style.transform = "scale(0)";
+    return;
+  }
+  target.style.backgroundColor = "transparent";
+  const x = Math.floor(area.x * dpr) / dpr, y = Math.floor(area.y * dpr) / dpr;
+  const right = Math.min(bounds.width, Math.ceil((area.x + area.width) * dpr) / dpr);
+  const bottom = Math.min(bounds.height, Math.ceil((area.y + area.height) * dpr) / dpr);
+  const width = right - x, height = bottom - y;
+  const stroke = Math.round(dpr) / dpr;
+  const place = (i: number, left: number, top: number, w: number, h: number) => {
+    const layer = target.children[i] as HTMLElement;
+    layer.style.transform = `translate3d(${left}px,${top}px,0) scale(${w / layerSize},${h / layerSize})`;
+  };
+  place(0, 0, 0, bounds.width, y);
+  place(1, 0, bottom, bounds.width, bounds.height - bottom);
+  place(2, 0, y, x, height);
+  place(3, right, y, bounds.width - right, height);
+  place(4, x, y, width, stroke);
+  place(5, x, bottom - stroke, width, stroke);
+  place(6, x, y, stroke, height);
+  place(7, right - stroke, y, stroke, height);
+}
+
+function RegionSelector({ onSelect }: { onSelect: (area: Rect, bounds: DOMRect) => void }) {
+  const drag = useRef<Drag | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (drag.current) cancelAnimationFrame(drag.current.frame);
+    };
+  }, []);
+
+  function begin(event: PointerEvent<HTMLElement>) {
+    if (event.button !== 0 || drag.current) return;
+    const target = event.currentTarget;
+    const bounds = target.getBoundingClientRect();
+    const start = point(event, bounds);
+    target.setPointerCapture(event.pointerId);
+    // The compositor snaps each layer to device pixels before scaling. A 1 CSS px
+    // layer becomes 2 physical pixels at 150%, stretching its final size by 33%.
+    const dpr = window.devicePixelRatio;
+    const layerSize = Math.round(96 * dpr) / dpr;
+    target.style.setProperty("--layer-size", `${layerSize}px`);
+    drag.current = { pointerId: event.pointerId, bounds, start, end: start, frame: 0, dpr, layerSize };
+  }
+
+  function move(event: PointerEvent<HTMLElement>) {
+    const current = drag.current;
+    if (!current || current.pointerId !== event.pointerId) return;
+    current.end = point(event, current.bounds);
+    if (current.frame) return;
+    const target = event.currentTarget;
+    current.frame = requestAnimationFrame(() => {
+      current.frame = 0;
+      drawSelection(target, current);
+    });
+  }
+
+  function finish(event: PointerEvent<HTMLElement>) {
+    const current = drag.current;
+    if (!current || current.pointerId !== event.pointerId) return;
+    drag.current = null;
+    cancelAnimationFrame(current.frame);
+    // The final pointer position can be newer than the last frame we painted.
+    const area = selection(current.start, point(event, current.bounds));
+    if (event.type === "pointerup" && area.width >= 8 && area.height >= 8) {
+      onSelect(area, current.bounds);
+    } else {
+      drawSelection(event.currentTarget, { ...current, end: current.start });
+    }
+  }
+
+  return (
+    <main
+      aria-label="框选截图区域"
+      className="relative h-full w-full overflow-hidden cursor-crosshair select-none touch-none bg-slate-950/40"
+      onPointerDown={begin}
+      onPointerMove={move}
+      onPointerUp={finish}
+      onPointerCancel={finish}
+      onLostPointerCapture={finish}
+      onContextMenu={(event) => event.preventDefault()}
+    >
+      {Array.from({ length: 8 }, (_, i) => (
+        <div
+          key={i}
+          className={`pointer-events-none absolute top-0 left-0 size-[var(--layer-size)] origin-top-left will-change-transform ${i < 4 ? "bg-[#02061770]" : "bg-sky-300"}`}
+          style={{ transform: "scale(0)" }}
+        />
+      ))}
+    </main>
+  );
+}
+
 export function ScreenshotApp() {
   const [active, setActive] = useState(false);
-  const [drag, setDrag] = useState<Drag | null>(null);
   const [rect, setRect] = useState<Rect | null>(null);
   const preview = useRef<HTMLCanvasElement>(null);
   const [partial, setPartial] = useState(false);
@@ -40,7 +145,6 @@ export function ScreenshotApp() {
   const [error, setError] = useState("");
   const [failed, setFailed] = useState(0);
   const running = useRef(false);
-  const start = useRef<Point | null>(null);
   const selected = useRef(false);
   const canBlur = useRef(false);
   const recognition = useRef<AbortController | null>(null);
@@ -52,7 +156,6 @@ export function ScreenshotApp() {
       if (!running.current) return;
       sessionSeq.current += 1;
       running.current = selected.current = canBlur.current = false;
-      start.current = null;
       recognition.current?.abort();
       recognition.current = null;
       if (preview.current) {
@@ -60,7 +163,6 @@ export function ScreenshotApp() {
         preview.current.height = 0;
       }
       setActive(false);
-      setDrag(null);
       setRect(null);
       setPartial(false);
       setOverflow([]);
@@ -102,25 +204,7 @@ export function ScreenshotApp() {
     };
   }, []);
 
-  function beginDrag(event: PointerEvent<HTMLElement>) {
-    if (event.button !== 0) return;
-    start.current = point(event);
-    event.currentTarget.setPointerCapture(event.pointerId);
-    setDrag({ start: start.current, end: start.current });
-  }
-
-  function moveDrag(event: PointerEvent<HTMLElement>) {
-    if (start.current) setDrag({ start: start.current, end: point(event) });
-  }
-
-  async function finishDrag(event: PointerEvent<HTMLElement>) {
-    if (!start.current) return;
-    const area = selection({ start: start.current, end: point(event) });
-    start.current = null;
-    setDrag(null);
-    if (area.width < 8 || area.height < 8) return;
-
-    const { width: viewportWidth, height: viewportHeight } = event.currentTarget.getBoundingClientRect();
+  async function finishDrag(area: Rect, { width: viewportWidth, height: viewportHeight }: DOMRect) {
     const controller = new AbortController();
     const seq = sessionSeq.current;
     recognition.current = controller;
@@ -202,27 +286,7 @@ export function ScreenshotApp() {
 
   if (!active) return null;
 
-  if (!rect) {
-    const outline = drag && selection(drag);
-    return (
-      <main
-        aria-label="框选截图区域"
-        className="relative h-full w-full overflow-hidden cursor-crosshair select-none touch-none"
-        onPointerDown={beginDrag}
-        onPointerMove={moveDrag}
-        onPointerUp={(event) => void finishDrag(event)}
-        onPointerCancel={() => { start.current = null; setDrag(null); }}
-        onContextMenu={(event) => event.preventDefault()}
-      >
-        {outline ? (
-          <div className="pointer-events-none absolute border border-sky-300" style={{
-            left: outline.x, top: outline.y, width: outline.width, height: outline.height,
-            boxShadow: "0 0 0 100vmax #02061770",
-          }} />
-        ) : <div className="pointer-events-none absolute inset-0 bg-slate-950/40" />}
-      </main>
-    );
-  }
+  if (!rect) return <RegionSelector onSelect={finishDrag} />;
 
   const above = rect.y;
   const below = window.innerHeight - rect.y - rect.height;
