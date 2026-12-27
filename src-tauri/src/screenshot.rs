@@ -777,13 +777,7 @@ mod tests {
 
     #[test]
     fn mixed_labels_follow_the_chinese_page_but_english_names_stay_english() {
-        let mut cfg = AppConfig {
-            source_lang: "auto".into(),
-            target_lang: "en".into(),
-            secondary_lang: "zh".into(),
-            auto_bidirectional: true,
-            ..AppConfig::default()
-        };
+        let mut cfg = AppConfig::default();
         let labels = || vec!["review一下".into(), "试试效果并检查设置。".into(), "Windows".into()];
         let requests = screenshot_requests(labels(), &cfg);
         assert_eq!(requests[0].source_lang, "zh");
